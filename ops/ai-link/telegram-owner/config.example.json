@@ -1,0 +1,16 @@
+{
+  "token_file": "/path/to/bot.token",
+  "expected_bot_id": 123456789,
+  "expected_username": "<bot_username>",
+  "allowed_user_ids": [1234567890],
+  "allowed_chat_ids": [1234567890],
+  "state_path": "/path/to/state.sqlite3",
+  "owner_key": "/path/to/ingress.key",
+  "owner_gateway": "/path/to/ai-link-owner-gateway",
+  "owner_outbox": "/path/to/owner-rpc",
+  "poll_timeout": 5,
+  "request_timeout": 45,
+  "watch_interval": 5,
+  "max_updates_per_poll": 20,
+  "max_outbound_per_tick": 32
+}

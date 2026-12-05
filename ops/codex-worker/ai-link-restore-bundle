@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Apply a handoff bundle inside one task worktree, or refuse.
+
+Called by `ai-link-codex-task restore` with the bundle on stdin and the target
+worktree as its only argument. Everything about it is deliberately narrow:
+
+* the worktree must already exist, be a Git worktree, and sit at exactly the
+  base commit the bundle names. A bundle is a diff against a specific tree; on
+  any other tree it is a corruption, not a merge;
+* every untracked path is re-validated here, on the receiving side, against the
+  worktree's own canonical root. The sender validated too, but the receiver is
+  the one that has to be right;
+* nothing is committed, nothing is pushed, no branch moves. The worktree is left
+  dirty exactly as the leaving session had it, which is the point: the receiving
+  session sees the work in progress, not a synthetic commit somebody invented;
+* `git apply` runs with `--3way` disabled and `--index` off, so a partial or
+  fuzzy application fails loudly instead of producing a tree nobody described.
+
+Exit codes: 0 applied, 64 malformed request, 65 refused, 69 wrong state, 70 the
+apply itself failed.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+MAX_BUNDLE_BYTES = 24 * 1024 * 1024
+MAX_PATCH_BYTES = 8 * 1024 * 1024
+MAX_UNTRACKED_FILES = 128
+MAX_UNTRACKED_FILE_BYTES = 2 * 1024 * 1024
+
+
+def fail(message: str, code: int = 65) -> "None":
+    print(f"ai-link-restore-bundle: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def git(worktree: Path, *args: str) -> subprocess.CompletedProcess:
+    environment = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", str(Path.home())),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ALLOW_PROTOCOL": "none",
+    }
+    return subprocess.run(  # noqa: S603 - argv list, shell=False
+        ["git", "-C", str(worktree), *args],
+        capture_output=True,
+        text=True,
+        shell=False,
+        env=environment,
+        timeout=120,
+        check=False,
+    )
+
+
+def safe_relative(raw: str, root: Path) -> Path:
+    """A repository-relative path that cannot leave the worktree."""
+    if not raw or raw.startswith(("/", "~")) or "\\" in raw or "\0" in raw:
+        fail(f"unsafe untracked path: {raw!r}")
+    candidate = Path(raw)
+    if candidate.is_absolute() or any(part in ("..", "") for part in candidate.parts):
+        fail(f"unsafe untracked path: {raw!r}")
+    target = (root / candidate).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        fail(f"untracked path escapes the worktree: {raw!r}")
+    # Refuse to write through a symlink anywhere on the way down.
+    current = root
+    for part in candidate.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            fail(f"untracked path traverses a symlink: {raw!r}")
+    if (root / candidate).is_symlink():
+        fail(f"refusing to overwrite a symlink: {raw!r}")
+    return target
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1:
+        fail("usage: ai-link-restore-bundle WORKTREE < bundle.json", 64)
+    worktree = Path(argv[0]).resolve()
+    if not (worktree / ".git").exists():
+        fail(f"not a git worktree: {worktree}", 69)
+
+    raw = sys.stdin.buffer.read(MAX_BUNDLE_BYTES + 1)
+    if not raw:
+        fail("the bundle is empty", 64)
+    if len(raw) > MAX_BUNDLE_BYTES:
+        fail("the bundle exceeds the size limit", 64)
+    try:
+        bundle = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        fail(f"the bundle is not valid UTF-8 JSON: {error}", 64)
+    if not isinstance(bundle, dict) or bundle.get("schema_version") != 1:
+        fail("the bundle must be a schema_version 1 object", 64)
+
+    base = str(bundle.get("base_sha", ""))
+    if not SHA_RE.fullmatch(base):
+        fail("the bundle names no valid base commit", 64)
+
+    head = git(worktree, "rev-parse", "HEAD")
+    if head.returncode != 0:
+        fail(f"cannot read the worktree HEAD: {head.stderr.strip()}", 69)
+    if head.stdout.strip() != base:
+        fail(
+            f"the worktree is at {head.stdout.strip()}, the bundle is against {base}; "
+            "a diff applied to a different tree is corruption, not a merge",
+            69,
+        )
+    status = git(worktree, "status", "--porcelain=v1")
+    if status.stdout.strip():
+        fail("the task worktree is not clean; refusing to apply on top of other changes", 69)
+
+    try:
+        patch = base64.b64decode(bundle.get("patch_base64", ""), validate=True)
+    except (ValueError, TypeError):
+        fail("the bundle patch is not valid base64", 64)
+    if len(patch) > MAX_PATCH_BYTES:
+        fail("the bundle patch exceeds the size limit", 64)
+
+    applied = {"patch_bytes": len(patch), "untracked": []}
+    if patch:
+        with tempfile.NamedTemporaryFile(suffix=".patch", delete=False) as handle:
+            handle.write(patch)
+            patch_path = handle.name
+        try:
+            result = git(worktree, "apply", "--whitespace=nowarn", patch_path)
+            if result.returncode != 0:
+                fail(f"the patch did not apply cleanly: {result.stderr.strip()[:800]}", 70)
+        finally:
+            os.unlink(patch_path)
+
+    untracked = bundle.get("untracked") or []
+    if not isinstance(untracked, list) or len(untracked) > MAX_UNTRACKED_FILES:
+        fail("the bundle untracked list is malformed or too long", 64)
+    for entry in untracked:
+        if not isinstance(entry, dict):
+            fail("malformed untracked entry", 64)
+        target = safe_relative(str(entry.get("path", "")), worktree)
+        try:
+            data = base64.b64decode(entry.get("content_base64", ""), validate=True)
+        except (ValueError, TypeError):
+            fail(f"untracked entry {entry.get('path')!r} is not valid base64", 64)
+        if len(data) > MAX_UNTRACKED_FILE_BYTES:
+            fail(f"untracked entry {entry.get('path')!r} exceeds the size limit", 64)
+        if target.exists():
+            fail(f"refusing to overwrite an existing file: {entry.get('path')!r}", 65)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(descriptor, data)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        applied["untracked"].append({"path": entry["path"], "bytes": len(data)})
+
+    # The worktree is now dirty on purpose: it holds the work in progress the
+    # leaving session had, at the base it had, with nothing committed for it.
+    print(json.dumps({"state": "restored", **applied}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

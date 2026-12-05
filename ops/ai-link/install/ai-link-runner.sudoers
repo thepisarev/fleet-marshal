@@ -1,0 +1,6 @@
+# Validate with visudo before installing this file as root:root 0440.
+# An extension may add only explicitly provisioned command rules.
+Defaults:ai-link-runner !requiretty
+Defaults:ai-link-runner env_reset
+Defaults:ai-link-runner secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+@private_sudoers@

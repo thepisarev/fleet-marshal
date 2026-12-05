@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Narrow login shell for the dedicated Linux SSH forced-command account.
+set -Eeuo pipefail
+
+endpoint=/usr/local/libexec/ai-link/ai-link-codex-linux-task
+
+refuse() {
+  echo "ai-link-codex-login-shell: forced endpoint only" >&2
+  exit 65
+}
+
+# sshd always asks the account shell to execute the authorized_keys command.
+# No interactive invocation, alternate -c string or caller-controlled shell
+# syntax is admitted.  The original command is split only into already
+# capability-bound endpoint operands; it is never evaluated as shell text.
+[[ $# -eq 2 && "$1" == -c && "$2" == "$endpoint" ]] || refuse
+[[ -n "${SSH_ORIGINAL_COMMAND:-}" && ${#SSH_ORIGINAL_COMMAND} -le 16384 ]] || refuse
+read -r -a original_argv <<<"$SSH_ORIGINAL_COMMAND"
+[[ ${#original_argv[@]} -ge 2 && "${original_argv[0]}" == "$endpoint" ]] || refuse
+for token in "${original_argv[@]}"; do
+  [[ "$token" =~ ^[A-Za-z0-9._:/=@+-]+$ ]] || refuse
+done
+exec "$endpoint" "${original_argv[@]:1}"

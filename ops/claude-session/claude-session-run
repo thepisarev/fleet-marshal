@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+session_id=${1:?session id is required}
+workdir=${2:?working directory is required}
+shift 2
+host_session_args=()
+if [[ -f "$HOME/.local/libexec/kzc-host.sh" ]]; then
+    source "$HOME/.local/libexec/kzc-host.sh"
+    set -- "${host_session_args[@]}" "$@"
+fi
+socket_dir="$HOME/.local/state/kzc/tmux"
+socket_path="$socket_dir/${session_id}.sock"
+tmux_conf="$HOME/.config/kzc/tmux.conf"
+claude_bin=${KZC_CLAUDE_BIN:-"$HOME/.local/bin/claude"}
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+cleanup() {
+    if [[ -n "${host_cleanup:-}" && -x "$host_cleanup" ]]; then
+        # Cleanup failure must not leave tmux alive; keep its diagnostic visible.
+        "$host_cleanup" "$session_id" || echo "session cleanup failed: $session_id" >&2
+    fi
+    tmux -S "$socket_path" kill-server >/dev/null 2>&1 || true
+    rm -f "$socket_path"
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+test -x "$claude_bin"
+test -d "$workdir"
+test -r "$tmux_conf"
+mkdir -p "$socket_dir"
+chmod 700 "$socket_dir"
+rm -f "$socket_path"
+
+printf -v claude_command \
+    'exec env HOME=%q PATH=%q LANG=C.UTF-8 LC_ALL=C.UTF-8 COLORTERM=truecolor KZC_SESSION_ID=%q KZC_WORKDIR=%q' \
+    "$HOME" "$PATH" "$session_id" "$workdir"
+if [[ -n "${KZC_TELEGRAM_DATA_DIR:-}" ]]; then
+    printf -v claude_command '%s %q' "$claude_command" "KZC_TELEGRAM_DATA_DIR=$KZC_TELEGRAM_DATA_DIR"
+fi
+if [[ -n "${host_client_variable:-}" ]]; then
+    printf -v claude_command '%s %q' "$claude_command" "$host_client_variable=${!host_client_variable:-}"
+fi
+for arg in "$claude_bin" "$@"; do
+    printf -v claude_command '%s %q' "$claude_command" "$arg"
+done
+
+tmux -f "$tmux_conf" -S "$socket_path" new-session -d -s main -x 220 -y 50 -c "$workdir" \
+    "$claude_command"
+
+while tmux -S "$socket_path" has-session -t main >/dev/null 2>&1; do
+    sleep 2
+done

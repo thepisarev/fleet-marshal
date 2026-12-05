@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "role": "owner-workstation",
+  "account": "marshal-operator",
+  "home": "/home/marshal-operator",
+  "config_dir": "/home/marshal-operator/.config/ai-link",
+  "state_dir": "/home/marshal-operator/.local/share/ai-link-owner",
+  "client_state_dir": "/home/marshal-operator/.local/share/ai-link",
+  "bin_dir": "/home/marshal-operator/.local/bin",
+  "runtime_dir": "/home/marshal-operator/.local/lib/ai-link",
+  "skill_dir": "/home/marshal-operator/.agents/skills/ai-link",
+  "owner_key": "/home/marshal-operator/.config/ai-link/owner-ingress.key",
+  "identity": "/home/marshal-operator/.ssh/ai-link-owner",
+  "known_hosts": "/home/marshal-operator/.ssh/known_hosts_ai_link_owner",
+  "control_dir": "/home/marshal-operator/.ssh/ai-link-owner-mux",
+  "mux_socket_name": "coordinator",
+  "target": "ai-link-owner@coordinator.example",
+  "ssh_port": 22,
+  "authority": "coordinator-owner",
+  "registry_source": "/etc/ai-link/registry.json"
+}

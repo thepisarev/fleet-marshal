@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+session_id=${1:?session id is required}
+workdir=${2:?working directory is required}
+shift 2
+[[ "$session_id" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ ]] || {
+    echo "Invalid session id" >&2
+    exit 65
+}
+
+host_session_args=()
+if [[ -n "${AI_LINK_SESSION_HOST_FILE:-}" ]]; then
+    [[ -f "$AI_LINK_SESSION_HOST_FILE" && -r "$AI_LINK_SESSION_HOST_FILE" ]] || {
+        echo "Cannot load requested session host file: $AI_LINK_SESSION_HOST_FILE" >&2
+        exit 69
+    }
+    # The host supplies this session configuration at runtime.
+    # shellcheck source=/dev/null
+    source "$AI_LINK_SESSION_HOST_FILE"
+    if (( ${#host_session_args[@]} )); then
+        set -- "${host_session_args[@]}" "$@"
+    fi
+fi
+
+state_dir=${AI_LINK_SESSION_STATE_DIR:-"${XDG_STATE_HOME:-$HOME/.local/state}/ai-link/sessions"}
+socket_dir="$state_dir/tmux"
+socket_path="$socket_dir/${session_id}.sock"
+tmux_conf=${AI_LINK_TMUX_CONF:-"${XDG_CONFIG_HOME:-$HOME/.config}/ai-link/tmux.conf"}
+claude_bin=${AI_LINK_CLAUDE_BIN:-"$HOME/.local/bin/claude"}
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+cleanup() {
+    if [[ -n "${host_cleanup:-}" ]]; then
+        "$host_cleanup" "$session_id" || echo "session cleanup failed: $session_id" >&2
+    fi
+    tmux -S "$socket_path" kill-server >/dev/null 2>&1 || true
+    rm -f "$socket_path"
+}
+
+[[ -x "$claude_bin" && -d "$workdir" && -r "$tmux_conf" ]]
+if [[ -n "${host_cleanup:-}" && ! -x "$host_cleanup" ]]; then
+    echo "Cannot execute configured session cleanup: $host_cleanup" >&2
+    exit 69
+fi
+mkdir -p "$socket_dir"
+chmod 700 "$socket_dir"
+rm -f "$socket_path"
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+printf -v claude_command \
+    'exec env HOME=%q PATH=%q LANG=C.UTF-8 LC_ALL=C.UTF-8 COLORTERM=truecolor AI_LINK_SESSION_ID=%q AI_LINK_SESSION_WORKDIR=%q' \
+    "$HOME" "$PATH" "$session_id" "$workdir"
+if [[ -n "${host_client_variable:-}" ]]; then
+    printf -v claude_command '%s %q' "$claude_command" "$host_client_variable=${!host_client_variable:-}"
+fi
+for arg in "$claude_bin" "$@"; do
+    printf -v claude_command '%s %q' "$claude_command" "$arg"
+done
+
+tmux -f "$tmux_conf" -S "$socket_path" new-session -d -s main -x 220 -y 50 -c "$workdir" \
+    "$claude_command"
+while tmux -S "$socket_path" has-session -t main >/dev/null 2>&1; do
+    sleep 2
+done

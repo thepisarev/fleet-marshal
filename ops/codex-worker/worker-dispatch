@@ -1,0 +1,564 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+# Direct invocations and SSH-dispatched jobs use the same installed settings.
+profile_dir=/usr/local/libexec/ai-link
+if [[ "${0##*/}" == "claude-worker-dispatch" ]]; then
+  settings="$(/usr/bin/python3 -I - "$profile_dir" "$0" <<'PY_SETTINGS'
+import os, stat, sys
+from pathlib import Path
+
+# Standalone entry points share this bootstrap before any adjacent code can run.
+def private_settings(path, role, entry, public_validator=None):
+    anchor = Path("/")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(anchor, directory_flags)
+    try:
+        for part in (*path.parent.relative_to(anchor).parts, None):
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("unsafe installation directory")
+            if part is not None:
+                if part == "..":
+                    raise ValueError("invalid installation directory")
+                child = os.open(part, directory_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+
+        def read_file(name, limit, exact_mode=True):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                mode = stat.S_IMODE(info.st_mode)
+                if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or mode & 0o022
+                        or (exact_mode and mode != 0o644)
+                        or info.st_nlink != 1 or info.st_size > limit):
+                    raise ValueError("unsafe installation file: " + name)
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("oversized installation file: " + name)
+                return data
+        if public_validator is not None:
+            return public_validator(read_file(path.name, 16384, exact_mode=False)), {}
+        reader = {"__name__": "worker_profile"}
+        exec(compile(read_file("worker-profile.py", 65536), "worker-profile.py", "exec"), reader)
+        return reader["settings_for"](read_file(path.name, 16384), role, entry)
+    finally:
+        os.close(fd)
+
+_, settings = private_settings(Path(sys.argv[1]) / "ai-link-codex-task.json", "dispatch", sys.argv[2])
+for key, value in settings.items():
+    print(f"{key}\t{value}")
+PY_SETTINGS
+)"
+  while IFS=$'\t' read -r name value; do
+    [[ -z "$name" ]] || export "$name=$value"
+  done <<<"$settings"
+fi
+
+worker_libexec="${AI_LINK_WORKER_LIBEXEC:-$HOME/.local/libexec}"
+
+usage() {
+  echo "usage: ai-link-worker-dispatch health | status-all | prepare|select-prepare PROJECT BASE64_IDENTITY | run PROJECT BASE64_COMMAND | review|review-astra|status|logs|stop|reset PROJECT" >&2
+  exit 64
+}
+
+root="${AI_LINK_WORKER_ROOT:-$HOME/.local/share/ai-link-worker}"
+identity_root="$root/identities"
+exec_helper="${AI_LINK_WORKER_EXEC:-$worker_libexec/ai-link-worker-exec}"
+review_helper="${AI_LINK_WORKER_REVIEW_EXEC:-$worker_libexec/ai-link-codex-review-exec}"
+runner="${AI_LINK_WORKER_RUNNER:-$worker_libexec/ai-link-worker-runner.py}"
+capacity_helper="${AI_LINK_WORKER_CAPACITY:-$worker_libexec/ai-link-provider-capacity}"
+cache_helper="${AI_LINK_WORKER_CACHE:-$worker_libexec/ai-link-worker-cache}"
+capacity_prefix=""
+claim_gate="$root/run/.claim-gate"
+sandbox_profile="${AI_LINK_WORKER_PROFILE:-$HOME/.local/etc/ai-link-worker/worker.sb}"
+sandbox_probe_dir="$root/projects/.conformance-probe"
+
+for configured_path in "$root" "$worker_libexec" "$sandbox_profile"; do
+  [[ "$configured_path" == /* && "$configured_path" != / && "$configured_path/" != */../* ]] || {
+    echo "invalid worker path configuration" >&2; exit 64;
+  }
+done
+
+sandbox_conforms() {
+  local attempt
+  [[ -f "$sandbox_profile" && ! -L "$sandbox_profile" ]] || {
+    echo "worker sandbox profile is missing or unsafe" >&2
+    return 69
+  }
+  [[ -d "$sandbox_probe_dir" && ! -L "$sandbox_probe_dir" ]] || {
+    echo "worker sandbox conformance directory is missing or unsafe" >&2
+    return 69
+  }
+  for attempt in 1 2; do
+    if (
+      cd "$sandbox_probe_dir"
+      /usr/bin/sandbox-exec -D "WORKDIR=$sandbox_probe_dir" -f "$sandbox_profile" \
+        /bin/pwd -P >/dev/null
+    ); then
+      return 0
+    fi
+    (( attempt == 2 )) || sleep 0.2
+  done
+  echo "worker sandbox cannot resolve the real project-depth cwd" >&2
+  return 69
+}
+
+claim_gate_owner_alive() {
+  local owner pid token started current_started
+  owner="$(cat "$1/owner" 2>/dev/null || true)"
+  IFS='|' read -r pid token started <<<"$owner"
+  [[ "$pid" =~ ^[0-9]+$ && "$token" =~ ^[a-f0-9]{32}$ && -n "$started" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  current_started="$(ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
+  [[ "$current_started" == "$started" ]]
+}
+
+acquire_claim_gate() {
+  local age quarantine snapshot inode
+  claim_gate_token="$(openssl rand -hex 16)"
+  if ! mkdir "$claim_gate" 2>/dev/null; then
+    claim_gate_owner_alive "$claim_gate" && return 1
+    age=$(( $(date +%s) - $(stat -f %m "$claim_gate" 2>/dev/null || echo 0) ))
+    (( age > 10 )) || return 1
+    snapshot="$(cat "$claim_gate/owner" 2>/dev/null || true)"
+    inode="$(stat -f %i "$claim_gate" 2>/dev/null || true)"
+    quarantine="$root/run/.claim-gate.stale.$$.$RANDOM"
+    mv "$claim_gate" "$quarantine" 2>/dev/null || return 1
+    if [[ "$(stat -f %i "$quarantine" 2>/dev/null || true)" != "$inode" || \
+          "$(cat "$quarantine/owner" 2>/dev/null || true)" != "$snapshot" ]] || \
+       claim_gate_owner_alive "$quarantine"; then
+      [[ -e "$claim_gate" ]] || mv "$quarantine" "$claim_gate" 2>/dev/null || true
+      return 1
+    fi
+    rm -rf "$quarantine"
+    mkdir "$claim_gate" 2>/dev/null || return 1
+  fi
+  claim_gate_started="$(ps -p $$ -o lstart= | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  printf '%s|%s|%s\n' "$$" "$claim_gate_token" "$claim_gate_started" > "$claim_gate/owner"
+}
+
+release_claim_gate() {
+  if [[ "$(cat "$claim_gate/owner" 2>/dev/null || true)" == "$$|${claim_gate_token:-}|${claim_gate_started:-}" ]]; then
+    local released="$root/run/.claim-gate.release.$$.$claim_gate_token"
+    mv "$claim_gate" "$released" 2>/dev/null && rm -rf "$released"
+  fi
+}
+
+lock_owner_alive() {
+  local owner_file="$1" owner pid token started current_started active_command
+  [[ -f "$owner_file" ]] || return 1
+  owner="$(cat "$owner_file" 2>/dev/null || true)"
+  IFS='|' read -r pid token started <<<"$owner"
+  [[ "$pid" =~ ^[0-9]+$ && "$token" =~ ^[a-f0-9]{32}$ && -n "$started" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  current_started="$(ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
+  [[ "$current_started" == "$started" ]] || return 1
+  active_command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  [[ "$active_command" == *"$exec_helper"* || "$active_command" == *"$review_helper"* ]]
+}
+
+reset_stale_lock() {
+  # Explicit reset only. Return 0=removed/absent, 2=live/fresh/inconclusive.
+  local active_lock="$root/run/.active.lock" owner_file snapshot inode age quarantine
+  [[ -d "$active_lock" ]] || return 0
+  owner_file="$active_lock/owner"
+  if lock_owner_alive "$owner_file"; then
+    return 2
+  fi
+  age=$(( $(date +%s) - $(stat -f %m "$active_lock" 2>/dev/null || echo 0) ))
+  # Never remove any fresh claim, complete or incomplete. A claimant publishes
+  # owner metadata immediately after mkdir, but reset is not allowed to race it.
+  if (( age <= 10 )); then
+    return 2
+  fi
+  # Snapshot, then atomically move this exact directory out of the claim path.
+  # A new claimant can create a new path after mv; cleanup only touches the
+  # quarantined inode and can never recursively delete that new claim.
+  snapshot="$(cat "$owner_file" 2>/dev/null || true)"
+  inode="$(stat -f %i "$active_lock" 2>/dev/null || true)"
+  quarantine="$root/run/.active.stale.$$.${RANDOM}"
+  mv "$active_lock" "$quarantine" 2>/dev/null || return 2
+  if [[ "$(stat -f %i "$quarantine" 2>/dev/null || true)" != "$inode" || \
+        "$(cat "$quarantine/owner" 2>/dev/null || true)" != "$snapshot" ]]; then
+    # Ownership changed while inspected. Restore when possible and fail closed.
+    [[ -e "$active_lock" ]] || mv "$quarantine" "$active_lock" 2>/dev/null || true
+    return 2
+  fi
+  if lock_owner_alive "$quarantine/owner"; then
+    [[ -e "$active_lock" ]] || mv "$quarantine" "$active_lock" 2>/dev/null || true
+    return 2
+  fi
+  rm -rf "$quarantine"
+  return 0
+}
+
+worker_health() {
+  local disk_report
+  [[ -x "$capacity_helper" ]] || { echo "provider capacity helper is missing" >&2; exit 70; }
+  capacity_status="$("$capacity_helper" status)"
+  [[ "$capacity_status" =~ (^|[[:space:]])available=([0-9]+)($|[[:space:]]) ]] || {
+    echo "invalid provider capacity status" >&2; exit 70;
+  }
+  available_slots="${BASH_REMATCH[2]}"
+  [[ "$capacity_status" == *" queued=0 admitted=true" ]] && (( available_slots > 0 )) || {
+    echo "provider capacity busy: $capacity_status" >&2; exit 75;
+  }
+  disk_report="$(df -Pm "$root")" || return 69
+  read -r _ _ _ available_disk_mb _ <<< "${disk_report#*$'\n'}"
+  if [[ ! "$available_disk_mb" =~ ^[0-9]+$ ]] || (( available_disk_mb < 10240 )); then
+    echo "worker low on disk or disk check failed: ${available_disk_mb:-unknown} MiB available" >&2
+    exit 69
+  fi
+  sandbox_conforms
+  echo "healthy $capacity_status disk_available_mib=$available_disk_mb"
+}
+
+if [[ "${1:-}" == health && $# -eq 1 ]]; then
+  worker_health
+  exit 0
+fi
+
+# Publish the selection decision before prepare (which may fail independently).
+# Rewriting the action here also keeps cache wrap from repeating the probe.
+if [[ "${1:-}" == select-prepare && $# -eq 3 ]]; then
+  echo pro-checking
+  worker_health >/dev/null
+  echo pro-selected
+  set -- prepare "$2" "$3"
+fi
+
+if [[ "${1:-}" == status-all && $# -eq 1 ]]; then
+  reasons=()
+  [[ -x "$capacity_helper" ]] || { echo "provider capacity helper is missing" >&2; exit 70; }
+  capacity_status="$("$capacity_helper" status)"
+  capacity="$(awk '{for(i=1;i<=NF;i++)if($i~/^capacity=/){sub(/^capacity=/,"",$i);print $i}}' <<<"$capacity_status")"
+  active_slots="$(awk '{for(i=1;i<=NF;i++)if($i~/^active=/){sub(/^active=/,"",$i);print $i}}' <<<"$capacity_status")"
+  available_slots="$(awk '{for(i=1;i<=NF;i++)if($i~/^available=/){sub(/^available=/,"",$i);print $i}}' <<<"$capacity_status")"
+  [[ "$capacity" =~ ^[0-9]+$ && "$active_slots" =~ ^[0-9]+$ && "$available_slots" =~ ^[0-9]+$ ]] || exit 70
+  available_disk_mb="$(df -Pm "$root" | awk 'NR == 2 {print $4}')"
+  [[ "$capacity_status" == *" queued=0 admitted=true" ]] && (( available_slots > 0 )) || reasons+=("provider capacity busy: $capacity_status")
+  (( available_disk_mb >= 10240 )) || reasons+=("disk ${available_disk_mb}MiB < 10240MiB")
+  sandbox_reason="$(sandbox_conforms 2>&1)" || reasons+=("${sandbox_reason:-sandbox conformance failed}")
+  printf 'resources disk_available_mib=%s capacity=%s active=%s available=%s\n' \
+    "$available_disk_mb" "$capacity" "$active_slots" "$available_slots"
+  if (( ${#reasons[@]} == 0 )); then
+    echo "eligible=yes reason=healthy"
+  else
+    printf 'eligible=no reason=%q\n' "$(IFS='; '; echo "${reasons[*]}")"
+  fi
+  reported=0
+  for candidate in "$root/run"/*.pid; do
+    [[ -f "$candidate" ]] || continue
+    active_pid="$(cat "$candidate" 2>/dev/null || true)"
+    if [[ ! "$active_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$active_pid" 2>/dev/null; then
+      continue
+    fi
+    active_command="$(ps -p "$active_pid" -o command= 2>/dev/null || true)"
+    [[ "$active_command" == *"$exec_helper"* || "$active_command" == *"$review_helper"* ]] || continue
+    name="$(basename "$candidate")"
+    case "$name" in
+      *.codex-review.pid) active_project="${name%.codex-review.pid}"; active_kind=review ;;
+      *.pid) active_project="${name%.pid}"; active_kind=worker ;;
+      *) continue ;;
+    esac
+    read -r age cpu_pct rss_kib < <(ps -p "$active_pid" -o etime=,%cpu=,rss= 2>/dev/null | awk '{$1=$1; print}' || true)
+    [[ "$rss_kib" =~ ^[0-9]+$ ]] || rss_kib=0
+    printf 'active=yes project=%q kind=%s pid=%s age=%s ram_mib=%s cpu_pct=%s\n' \
+      "${active_project:-unknown}" "${active_kind:-claiming}" "$active_pid" \
+      "${age:-unknown}" "$((rss_kib / 1024))" "${cpu_pct:-unknown}"
+    reported=$((reported + 1))
+  done
+  (( reported > 0 )) || echo "active=none"
+  exit 0
+fi
+
+if [[ "${1:-}" == prune && $# -eq 1 ]]; then
+  exec "$cache_helper" prune
+fi
+
+[[ $# -ge 2 ]] || usage
+action="$1"
+project="$2"
+[[ "$project" =~ ^[A-Za-z0-9._-]+$ ]] || {
+  echo "invalid project name" >&2
+  exit 64
+}
+(( ${#project} <= 64 )) || {
+  echo "project name is too long" >&2
+  exit 64
+}
+
+workdir="$root/projects/$project"
+[[ "$project" != p-* ]] || capacity_prefix=partner:
+pidfile="$root/run/$project.pid"
+review_pidfile="$root/run/$project.codex-review.pid"
+
+install_source_identity() {
+  local encoded="$1" decoded existing identity_file temporary
+  decoded="$(python3 -c '
+import base64,json,os,re,sys
+from pathlib import PurePosixPath
+
+def absolute_path(value):
+    if not isinstance(value, str):
+        return False
+    path = PurePosixPath(value)
+    return path.root == "/" and len(path.parts) > 1 and str(path) == value and ".." not in path.parts
+
+def source_roots(key):
+    values = json.loads(os.environ.get(key) or "[]")
+    if not isinstance(values, list) or not all(map(absolute_path, values)):
+        raise SystemExit("invalid worker source-root configuration")
+    return tuple(value + "/" for value in values)
+
+value=json.loads(base64.b64decode(sys.argv[1], validate=True))
+if set(value)!={"schema","canonical_path","repo_slug","source_hash","remote_name"}: raise SystemExit(64)
+if value["schema"]!=1 or value["remote_name"]!=sys.argv[2]: raise SystemExit(64)
+path=value["canonical_path"]
+general = source_roots("AI_LINK_WORKER_SOURCE_ROOTS")
+partner_only = source_roots("AI_LINK_WORKER_PARTNER_ONLY_ROOTS")
+if not general and not partner_only:
+    print("worker source roots are not configured", file=sys.stderr)
+    raise SystemExit(64)
+if not absolute_path(path) or not path.startswith(general + partner_only): raise SystemExit(64)
+if path.startswith(partner_only) and not sys.argv[2].startswith("p-"): raise SystemExit(64)
+if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}",value["repo_slug"]): raise SystemExit(64)
+if not re.fullmatch(r"[a-f0-9]{64}",value["source_hash"]): raise SystemExit(64)
+print(json.dumps(value,sort_keys=True,separators=(",",":")))
+' "$encoded" "$project")" || return 64
+  identity_file="$identity_root/$project.json"
+  [[ -d "$identity_root" && ! -L "$identity_root" ]] || {
+    echo "worker identity directory is not safe" >&2
+    return 66
+  }
+  if [[ -e "$identity_file" || -L "$identity_file" ]]; then
+    [[ -f "$identity_file" && ! -L "$identity_file" ]] || {
+      echo "worker source identity is not a safe regular file" >&2
+      return 66
+    }
+    existing="$(<"$identity_file")"
+    [[ "$existing" == "$decoded" ]] || {
+      echo "worker source identity mismatch; refusing destructive sync" >&2
+      return 66
+    }
+    # The cache touched this same identity under the project lock.
+    return 0
+  fi
+  if find "$workdir" -mindepth 1 -maxdepth 1 ! -name .worker -print -quit | grep -q .; then
+    echo "existing worker mirror has no source identity; refusing destructive sync" >&2
+    return 66
+  fi
+  temporary="$identity_root/.source-identity.$$"
+  (umask 077; printf '%s\n' "$decoded" > "$temporary")
+  mv "$temporary" "$identity_file"
+}
+
+# An in-flight re-exec may cross generations during installation or rollback.
+if [[ "${AI_LINK_WORKER_CACHE_WRAPPED:-}" != "$project" &&
+      "${PRO_WORKER_CACHE_WRAPPED:-}" == "$project" && -n "${PRO_WORKER_CACHE_FD:-}" ]]; then
+  export AI_LINK_WORKER_CACHE_WRAPPED="$project" AI_LINK_WORKER_CACHE_FD="$PRO_WORKER_CACHE_FD"
+fi
+
+# Preserve the first entry's deadline across cache hydration and re-exec.
+if [[ "$action" == run || "$action" == review || "$action" == review-astra ]]; then
+  if [[ "$action" == run ]]; then budget="${4:-2700}"; else budget="${3:-2700}"; fi
+  [[ "$budget" =~ ^[0-9]{1,4}$ ]] && (( 10#$budget > 0 && 10#$budget <= 2700 )) || usage
+  if [[ "${AI_LINK_WORKER_CACHE_WRAPPED:-}" != "$project" ]]; then
+    export AI_LINK_WORKER_DEADLINE=$(( $(date +%s) + 10#$budget ))
+  else
+    export AI_LINK_WORKER_DEADLINE="${AI_LINK_WORKER_DEADLINE:-${PRO_WORKER_DEADLINE:-}}"
+  fi
+  [[ "${AI_LINK_WORKER_DEADLINE:-}" =~ ^[0-9]+$ ]] || exit 70
+  export PRO_WORKER_DEADLINE="$AI_LINK_WORKER_DEADLINE"
+fi
+
+if [[ "${AI_LINK_WORKER_CACHE_WRAPPED:-}" != "$project" ]]; then
+  mkdir -p "$root/projects" "$root/run" "$identity_root"
+  chmod 700 "$root" "$root/run" "$identity_root"
+fi
+# c3: run goes straight to the cache lock and on to the runner, without a
+# second dispatch boot. A run entering already wrapped (an older cache
+# generation re-executing this file during installation) uses the case below.
+if [[ "$action" == run && "${AI_LINK_WORKER_CACHE_WRAPPED:-}" != "$project" ]]; then
+  [[ ( $# -eq 3 || $# -eq 4 ) && "$3" =~ ^[A-Za-z0-9+/=]+$ ]] || usage
+  exec "$cache_helper" wrap-run "$project" "$3" "$AI_LINK_WORKER_DEADLINE"
+fi
+if [[ "$action" == prepare || "$action" == run || "$action" == review || "$action" == review-astra ]]; then
+  if [[ "${AI_LINK_WORKER_CACHE_WRAPPED:-}" != "$project" ]]; then
+    exec "$cache_helper" wrap "$project" "$0" "$@"
+  fi
+fi
+
+job_pid_from() {
+  local path="$1" helper="$2" pid command started recorded
+  [[ -f "$path" && ! -L "$path" ]] || return 1
+  read -r pid < "$path" || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  [[ "$command" == *"$helper"* ]] || return 1
+  started="$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= 2>/dev/null)" || return 1
+  recorded="$(stat -f %m "$path" 2>/dev/null)" || return 1
+  python3 -c 'import calendar,sys,time
+try: valid=calendar.timegm(time.strptime(sys.argv[1].strip(), "%a %b %d %H:%M:%S %Y")) <= int(sys.argv[2])+1
+except (ValueError,OverflowError): valid=False
+raise SystemExit(0 if valid else 1)' "$started" "$recorded" || return 1
+  printf '%s\n' "$pid"
+}
+
+job_pid() { job_pid_from "$pidfile" "$exec_helper" || "$capacity_helper" lookup "${capacity_prefix}heavy-worker:$project"; }
+review_pid() { job_pid_from "$review_pidfile" "$review_helper" || "$capacity_helper" lookup "${capacity_prefix}heavy-review:$project"; }
+
+require_idle_project() {
+  if job_pid_from "$pidfile" "$exec_helper" >/dev/null ||
+     job_pid_from "$review_pidfile" "$review_helper" >/dev/null ||
+     "$capacity_helper" lookup "${capacity_prefix}heavy-worker:$project" "${capacity_prefix}heavy-review:$project" >/dev/null; then
+    echo "a heavy job is already running for $project" >&2
+    return 75
+  else
+    local lookup_rc=$?
+    (( lookup_rc == 1 )) || return "$lookup_rc"
+  fi
+}
+
+kill_tree() {
+  local pid="$1" child
+  while read -r child; do
+    [[ "$child" =~ ^[0-9]+$ ]] && kill_tree "$child"
+  done < <(pgrep -P "$pid" 2>/dev/null || true)
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+case "$action" in
+  prepare)
+    [[ $# -eq 3 && "$3" =~ ^[A-Za-z0-9+/=]+$ ]] || usage
+    require_idle_project
+    [[ ! -L "$workdir" ]] || { echo "worker directory must not be a symlink" >&2; exit 66; }
+    mkdir -p "$workdir"
+    [[ "$(cd "$workdir" && pwd -P)" == "$(cd "$root/projects" && pwd -P)/$project" ]] || {
+      echo "worker directory escaped the disposable root" >&2
+      exit 66
+    }
+    chmod 700 "$workdir"
+    install_source_identity "$3"
+    # Git/Claude directories are removed even inside cache subtrees. Other
+    # credential cleanup still leaves those subtrees alone.
+    cd "$workdir"
+    find . -type d \( -name .git -o -name .claude \) -prune -exec rm -rf -- {} + -o \
+      ! -path '*/node_modules/*' ! -path '*/.worker/*' \( \
+      -type d -name .secrets -prune -exec rm -rf -- {} + -o \
+      -type f \( \
+      \( -name '.env*' ! -name .env.example ! -name .env.sample \) -o \
+      -name .envrc -o -name .mcp.json -o -name .npmrc -o -name .netrc -o \
+      -name .pypirc -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' -o \
+      -name '*.key' -o -name 'credentials*.json' -o \
+      -name 'service-account*.json' \
+      \) -exec rm -f -- {} + \)
+    ;;
+  run)
+    # Only reached when an older cache generation already holds the project
+    # lock; fresh runs are handed to "$cache_helper" wrap-run above.
+    [[ ( $# -eq 3 || $# -eq 4 ) && "$3" =~ ^[A-Za-z0-9+/=]+$ ]] || usage
+    [[ -d "$workdir" && ! -L "$workdir" ]] || {
+      echo "worker copy not found: $project" >&2
+      exit 66
+    }
+    require_idle_project
+    [[ -x "$runner" ]] || {
+      echo "worker timeout supervisor is missing" >&2
+      exit 70
+    }
+    budget=$((AI_LINK_WORKER_DEADLINE - $(date +%s)))
+    (( budget > 60 )) || exit 124
+    export AI_LINK_WORKER_CLEANUP_ROOT="$workdir"
+    export KZC_WORKER_CLEANUP_ROOT="$AI_LINK_WORKER_CLEANUP_ROOT"
+    exec "$runner" --budget-seconds "$budget" --capacity-helper "$capacity_helper" --capacity-owner "${capacity_prefix}heavy-worker:$project" -- "$exec_helper" "$3" "$workdir" "$pidfile"
+    ;;
+  review|review-astra)
+    [[ $# -eq 2 || $# -eq 3 ]] || usage
+    [[ -x "$review_helper" ]] || {
+      echo "Codex review helper is missing" >&2
+      exit 70
+    }
+    require_idle_project
+    budget=$((AI_LINK_WORKER_DEADLINE - $(date +%s)))
+    (( budget > 60 )) || exit 124
+    mkdir -p "$root/codex-review"
+    export AI_LINK_WORKER_CLEANUP_ROOT="$(mktemp -d "$root/codex-review/$project.XXXXXXXX")"
+    export KZC_WORKER_CLEANUP_ROOT="$AI_LINK_WORKER_CLEANUP_ROOT"
+    if [[ "$1" == review-astra ]]; then
+      exec "$runner" --budget-seconds "$budget" --capacity-helper "$capacity_helper" --capacity-owner "${capacity_prefix}heavy-review:$project" -- "$review_helper" "$review_pidfile" --astra
+    fi
+    exec "$runner" --budget-seconds "$budget" --capacity-helper "$capacity_helper" --capacity-owner "${capacity_prefix}heavy-review:$project" -- "$review_helper" "$review_pidfile"
+    ;;
+  status)
+    [[ $# -eq 2 ]] || usage
+    if pid="$(job_pid)"; then
+      ps -p "$pid" -o pid=,etime=,%cpu=,%mem=,command=
+    elif pid="$(review_pid)"; then
+      echo "Codex review:"
+      ps -p "$pid" -o pid=,etime=,%cpu=,%mem=,command=
+    else
+      # Cache recovery owns retained worker PID removal after descendant checks.
+      rm -f "$review_pidfile"
+      echo "no heavy job is running for $project"
+    fi
+    ;;
+  logs)
+    [[ $# -eq 2 ]] || usage
+    echo "The worker streams logs only while the command is attached"
+    ;;
+  stop)
+    [[ $# -eq 2 ]] || usage
+    # The helper cancels every matching waiter/lease and waits for bounded
+    # tree cleanup. Always visit both owners, including after a failed cleanup.
+    stop_rc=0
+    for capacity_owner in "${capacity_prefix}heavy-worker:$project" "${capacity_prefix}heavy-review:$project"; do
+      "$capacity_helper" stop-owner "$capacity_owner" || stop_rc=$?
+    done
+    # Compatibility for jobs started before the pool supervised every entry.
+    # Use only identity-checked legacy PID files, never another pool lookup.
+    for kind in worker review; do
+      if [[ "$kind" == worker ]]; then
+        pid="$(job_pid_from "$pidfile" "$exec_helper")" || continue
+      else
+        pid="$(job_pid_from "$review_pidfile" "$review_helper")" || continue
+      fi
+      kill_tree "$pid"
+      for _ in 1 2 3 4 5; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+      done
+      kill -KILL "$pid" 2>/dev/null || true
+    done
+    if (( stop_rc != 0 )); then
+      echo "heavy job cleanup incomplete: $project" >&2
+      exit "$stop_rc"
+    fi
+    echo "heavy job stopped: $project"
+    ;;
+  reset)
+    [[ $# -eq 2 ]] || usage
+    if ! acquire_claim_gate; then
+      echo "worker claim/reset transition is already in progress; not reset" >&2
+      exit 75
+    fi
+    trap release_claim_gate EXIT HUP INT TERM
+    if job_pid >/dev/null 2>&1 || review_pid >/dev/null 2>&1; then
+      echo "worker job is live; use stop before reset" >&2
+      exit 75
+    fi
+    active_lock="$root/run/.active.lock"
+    if ! reset_stale_lock; then
+      echo "worker lock is live, fresh, or changed during reset; not removed" >&2
+      exit 75
+    fi
+    rm -f "$review_pidfile"
+    release_claim_gate
+    trap - EXIT HUP INT TERM
+    echo "heavy worker state reset: $project"
+    ;;
+  *) usage ;;
+esac

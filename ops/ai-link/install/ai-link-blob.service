@@ -1,0 +1,43 @@
+[Unit]
+Description=AI-Link immutable blob service
+Documentation=file:///usr/local/share/doc/ai-link/SECURITY.md
+Requires=ai-link-blob.socket
+After=ai-link-blob.socket
+
+[Service]
+Type=simple
+User=ai-link-control
+Group=ai-link
+ExecStart=/usr/bin/python3 /usr/local/lib/ai-link/blobd.py --root /var/lib/ai-link/blobstore --owner-user ai-link-owner --runner-user ai-link-runner --control-user ai-link-control
+# The installer/control unit owns the shared state parent with the fresh raw
+# client group. Declaring StateDirectory=ai-link here under the CAS group would
+# let service start order change that security boundary's ownership.
+UMask=0077
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/ai-link
+TasksMax=32
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

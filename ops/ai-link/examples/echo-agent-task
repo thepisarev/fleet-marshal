@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Reference endpoint for a read-only agent: the agent adapter contract, v1.
+
+Copy this file to connect a new agent (Kimi, Gemini, OpenCode, ...). Replace
+`run_agent` with the call to your CLI; keep everything else. The contract it
+implements is `ADAPTER-CONTRACT.md`, and `tests/adapter_contract.py` checks any
+endpoint against it.
+
+The "agent" here echoes the packet back as a JSON answer, so the file is a
+working, testable endpoint with no provider account.
+
+Invocation (SSH forced command or direct argv):
+
+    echo-agent-task health
+    echo-agent-task VERB CAPABILITY TASK-ID ATTEMPT PAYLOAD-SHA
+        VERB = start | status | get | cancel | cleanup
+        start reads the packet on stdin; nothing else reads stdin
+
+No argument ever reaches a shell, and the packet only ever reaches the agent on
+stdin. Every answer is one JSON line on stdout; every refusal is one line on
+stderr and a contract exit code.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+AGENT = "echo"
+PROTOCOL_VERSION = 1
+MAX_PACKET_BYTES = 512 * 1024
+MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+RUNTIME_LIMIT_SECONDS = int(os.environ.get("ECHO_AGENT_TIMEOUT", "1800"))
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+ROOT = Path(os.environ.get("ECHO_AGENT_ROOT", Path.home() / ".local/share/echo-agent"))
+# The capability verifier sits beside this file and is never chosen by the
+# caller or the environment: whoever can pick the verifier can skip it.
+VERIFIER = Path(__file__).resolve().with_name("verify-capability")
+
+TASK_ID = re.compile(r"^task-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+ATTEMPT = re.compile(r"^[1-5]$")
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+TOKEN = re.compile(r"^[A-Za-z0-9._/:+=-]+$")
+SECRET = re.compile(
+    r"BEGIN [A-Z ]*PRIVATE KEY|Authorization:\s*(Bearer|Basic)\s+\S+"
+    r"|(^|[^A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})",
+    re.IGNORECASE,
+)
+
+# Exit codes of the contract (sysexits): what the coordinator does next.
+USAGE, REFUSED, UNAVAILABLE, INTERNAL, BUSY = 64, 65, 69, 70, 75
+
+
+class Refusal(Exception):
+    def __init__(self, message: str, code: int):
+        super().__init__(message)
+        self.code = code
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def emit(value: dict) -> None:
+    sys.stdout.write(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
+
+
+def atomic_write(path: Path, value: dict) -> None:
+    """Write-then-rename with fsync: a crash leaves the old file or the new one."""
+    temporary = path.with_name(f".{path.name}.tmp")
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+# -- the only agent-specific part ---------------------------------------------
+
+def health_details() -> dict:
+    """Whether the agent CLI can run a task now (`ready`), and why not (`reason`).
+
+    Decide it from what the CLI says, not from its exit code: many CLIs exit 0
+    while printing "not logged in"."""
+    return {"version": "echo 1", "ready": True}
+
+
+def run_agent(packet: Path, workdir: Path, stdout, stderr) -> subprocess.Popen:
+    """Start the agent with the packet on stdin, in its own process group.
+
+    Its stdout must be one JSON object `{"answer": "<text>"}`: normalise your
+    CLI's output here, so the coordinator reads one form for every agent.
+
+    `workdir` is an empty directory outside every repository: a CLI that reads
+    AGENTS.md, hooks or MCP servers from its cwd must find nothing there.
+    """
+    program = (
+        "import json, sys; text = sys.stdin.read(); "
+        "print(json.dumps({'answer': text}))"
+    )
+    with open(packet, "rb") as source:
+        return subprocess.Popen(
+            [sys.executable, "-I", "-c", program], stdin=source, stdout=stdout,
+            stderr=stderr, cwd=workdir, start_new_session=True, close_fds=True,
+        )
+
+
+# -- contract machinery: keep as is --------------------------------------------
+
+def verify(verb: str, capability: str, payload_sha: str, operands: list[str]) -> None:
+    if not os.access(VERIFIER, os.X_OK):
+        raise Refusal("capability verifier is unavailable", UNAVAILABLE)
+    argv = [str(VERIFIER), AGENT, socket.gethostname().split(".")[0], verb, capability,
+            f"sha256:{payload_sha}", *operands]
+    if subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True).returncode != 0:
+        raise Refusal("remote capability refused", REFUSED)
+
+
+def attempt_dir(task: str, attempt: str) -> Path:
+    if not TASK_ID.fullmatch(task):
+        raise Refusal("invalid task id", USAGE)
+    if not ATTEMPT.fullmatch(attempt):
+        raise Refusal("invalid attempt", USAGE)
+    return ROOT / "tasks" / task / f"attempt-{attempt}"
+
+
+def bind(directory: Path, payload_sha: str) -> None:
+    """An attempt is bound to exactly one payload, forever."""
+    directory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        assert_bound(directory, payload_sha)
+        return
+    atomic_write(directory / "identity.json", {"payload_sha256": payload_sha})
+
+
+def assert_bound(directory: Path, payload_sha: str) -> bool:
+    if not directory.is_dir():
+        return False
+    for _ in range(20):  # a concurrent `start` may be writing it right now
+        identity = read_json(directory / "identity.json")
+        if identity is not None:
+            break
+        time.sleep(0.05)
+    else:
+        raise Refusal("corrupt attempt identity", INTERNAL)
+    if identity["payload_sha256"] != payload_sha:
+        raise Refusal("this task attempt is bound to a different payload", REFUSED)
+    return True
+
+
+def runner_alive(directory: Path) -> bool:
+    """The runner holds an exclusive lock on runner.lock for as long as it lives."""
+    try:
+        descriptor = os.open(directory / "runner.lock", os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+    return False
+
+
+def finish(directory: Path, meta: dict) -> dict:
+    """Publish the terminal record once; the first writer wins."""
+    try:
+        (directory / ".terminal").mkdir()
+    except FileExistsError:
+        for _ in range(20):
+            existing = read_json(directory / "meta.json")
+            if existing is not None:
+                return existing
+            time.sleep(0.05)
+        raise Refusal("terminal state was claimed without metadata", INTERNAL)
+    atomic_write(directory / "meta.json", meta)
+    return meta
+
+
+def crashed(directory: Path, task: str, attempt: str, payload_sha: str) -> dict:
+    acceptance = read_json(directory / "acceptance.json") or {}
+    (directory / "stdout.log").write_bytes(b"")
+    (directory / "stderr.log").write_bytes(b"remote worker disappeared before persisting a result\n")
+    return finish(directory, result_meta(directory, task, attempt, payload_sha,
+                                         acceptance.get("acceptance_token"), "crashed", INTERNAL, None))
+
+
+def result_meta(directory, task, attempt, payload_sha, token, state, exit_code, started) -> dict:
+    out, err = (directory / "stdout.log").read_bytes(), (directory / "stderr.log").read_bytes()
+    return {
+        "task_id": task, "attempt": int(attempt), "payload_sha256": payload_sha,
+        "acceptance_token": token, "state": state, "exit_code": exit_code,
+        "started_at": started, "finished_at": now(),
+        "stdout_sha256": hashlib.sha256(out).hexdigest(), "stdout_bytes": len(out),
+        "stderr_sha256": hashlib.sha256(err).hexdigest(), "stderr_bytes": len(err),
+        "host": socket.gethostname().split(".")[0],
+    }
+
+
+def command_start(task: str, attempt: str, payload_sha: str) -> dict:
+    packet = sys.stdin.buffer.read(MAX_PACKET_BYTES + 1)
+    if not packet:
+        raise Refusal("empty packet", USAGE)
+    if len(packet) > MAX_PACKET_BYTES:
+        raise Refusal("packet exceeds 512 KiB", USAGE)
+    if hashlib.sha256(packet).hexdigest() != payload_sha:
+        raise Refusal("payload sha does not match stdin", REFUSED)
+    if SECRET.search(packet.decode("utf-8", "replace")):
+        raise Refusal("packet looks like it contains credentials", REFUSED)
+    directory = attempt_dir(task, attempt)
+    bind(directory, payload_sha)
+    for done in ("meta.json", "acceptance.json"):  # a retry answers, never reruns
+        existing = read_json(directory / done)
+        if existing is not None:
+            return existing
+
+    # One run at a time on this endpoint; the lock dies with its holder.
+    (ROOT / "run").mkdir(parents=True, exist_ok=True, mode=0o700)
+    busy = os.open(ROOT / "run" / "active.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Refusal("another task is already running on this endpoint", BUSY)
+    runner = os.open(directory / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(runner, fcntl.LOCK_EX)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # losing SSH never loses the run
+
+    token = secrets.token_hex(32)
+    atomic_write(directory / "acceptance.json", {
+        "state": "accepted", "task_id": task, "attempt": int(attempt),
+        "payload_sha256": payload_sha, "acceptance_token": token,
+        "host": socket.gethostname().split(".")[0],
+    })
+    (directory / "packet.txt").write_bytes(packet)
+    workdir = directory / "cwd"
+    workdir.mkdir(mode=0o700, exist_ok=True)
+    started = now()
+    with open(directory / "stdout.raw", "wb") as out, open(directory / "stderr.raw", "wb") as err:
+        child = run_agent(directory / "packet.txt", workdir, out, err)
+        atomic_write(directory / "child.json", {"pid": child.pid})
+        try:
+            code = child.wait(timeout=RUNTIME_LIMIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            code = child.wait()
+    for name in ("stdout", "stderr"):
+        raw = directory / f"{name}.raw"
+        (directory / f"{name}.log").write_bytes(raw.read_bytes()[:MAX_OUTPUT_BYTES])
+        raw.unlink()
+    (directory / "packet.txt").unlink()
+    # Metadata last: a crash before this line is "no result", never a result
+    # whose hashes disagree with its bytes.
+    return finish(directory, result_meta(directory, task, attempt, payload_sha, token,
+                                         "done", code, started))
+
+
+def command_status(task, attempt, payload_sha) -> dict:
+    directory = attempt_dir(task, attempt)
+    if not assert_bound(directory, payload_sha):
+        return {"state": "absent"}
+    meta = read_json(directory / "meta.json")
+    if meta is not None:
+        return {"state": "done", "meta": meta}
+    acceptance = read_json(directory / "acceptance.json")
+    if acceptance is None:
+        return {"state": "absent"}
+    if runner_alive(directory):
+        return {"state": "running", "acceptance": acceptance}
+    return {"state": "done", "meta": crashed(directory, task, attempt, payload_sha)}
+
+
+def command_get(task, attempt, payload_sha) -> dict:
+    directory = attempt_dir(task, attempt)
+    if not assert_bound(directory, payload_sha):
+        raise Refusal(f"no accepted attempt for {task}", UNAVAILABLE)
+    meta = read_json(directory / "meta.json")
+    if meta is None:
+        raise Refusal(f"no persisted result for {task} attempt {attempt}", UNAVAILABLE)
+    if (directory / "cleaned.json").exists():
+        raise Refusal("persisted result was explicitly cleaned", UNAVAILABLE)
+    return {"meta": meta,
+            "stdout": (directory / "stdout.log").read_bytes().decode("utf-8", "replace"),
+            "stderr": (directory / "stderr.log").read_bytes().decode("utf-8", "replace")}
+
+
+def command_cancel(task, attempt, payload_sha) -> dict:
+    directory = attempt_dir(task, attempt)
+    if not assert_bound(directory, payload_sha):
+        return {"state": "absent"}
+    meta = read_json(directory / "meta.json")
+    if meta is not None:
+        return {"state": "already-done", "meta": meta}
+    child = read_json(directory / "child.json")
+    if child is not None and runner_alive(directory):
+        try:
+            os.killpg(child["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        return {"state": "cancelling"}
+    return {"state": "done", "meta": crashed(directory, task, attempt, payload_sha)}
+
+
+def command_cleanup(task, attempt, payload_sha) -> dict:
+    directory = attempt_dir(task, attempt)
+    if not assert_bound(directory, payload_sha):
+        raise Refusal(f"no accepted attempt for {task}", UNAVAILABLE)
+    if read_json(directory / "meta.json") is None:
+        raise Refusal("refusing to remove an unfinished task", UNAVAILABLE)
+    for name in ("stdout.log", "stderr.log", "packet.txt"):
+        (directory / name).unlink(missing_ok=True)
+    atomic_write(directory / "cleaned.json", {"state": "cleaned", "cleaned_at": now()})
+    return {"state": "cleaned", "identity_retained": True}
+
+
+VERBS = {"start": command_start, "status": command_status, "get": command_get,
+         "cancel": command_cancel, "cleanup": command_cleanup}
+
+
+def arguments(argv: list[str]) -> list[str]:
+    """A forced command gets its argv in SSH_ORIGINAL_COMMAND: whitespace
+    tokens of a conservative charset, never quoting or expansion."""
+    if argv or not os.environ.get("SSH_ORIGINAL_COMMAND"):
+        return argv
+    tokens = os.environ["SSH_ORIGINAL_COMMAND"].split()
+    if any(not TOKEN.fullmatch(token) for token in tokens):
+        raise Refusal("refusing an unexpected token in the forced command", USAGE)
+    return tokens[1:] if tokens and tokens[0].endswith("/echo-agent-task") else tokens
+
+
+def main(argv: list[str]) -> int:
+    os.umask(0o077)
+    try:
+        argv = arguments(argv)
+        verb = argv[0] if argv else ""
+        if verb == "health":
+            if len(argv) != 1:
+                raise Refusal("usage: health", USAGE)
+            busy = False
+            lock = ROOT / "run" / "active.lock"
+            if lock.exists():
+                descriptor = os.open(lock, os.O_RDWR)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    busy = True
+                finally:
+                    os.close(descriptor)
+            emit({"endpoint": "echo-agent-task", "agent": AGENT, "protocol_version": PROTOCOL_VERSION,
+                  "host": socket.gethostname().split(".")[0], "busy": busy, **health_details()})
+            return 0
+        if verb not in VERBS:
+            raise Refusal("usage: health | start|status|get|cancel|cleanup CAPABILITY TASK ATTEMPT SHA", USAGE)
+        if len(argv) != 5:
+            raise Refusal(f"usage: {verb} CAPABILITY TASK-ID ATTEMPT PAYLOAD-SHA", USAGE)
+        _, capability, task, attempt, payload_sha = argv
+        if not SHA256.fullmatch(payload_sha):
+            raise Refusal("invalid payload sha", USAGE)
+        # The capability is short-lived signed authority: never persisted or logged.
+        verify(verb, capability, payload_sha if verb == "start" else EMPTY_SHA256,
+               [task, attempt, payload_sha])
+        emit(VERBS[verb](task, attempt, payload_sha))
+        return 0
+    except Refusal as refusal:
+        sys.stderr.write(f"echo-agent-task: {refusal}\n")
+        return refusal.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

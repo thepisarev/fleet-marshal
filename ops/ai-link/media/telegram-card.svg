@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="448" viewBox="0 0 1200 448" role="img" aria-labelledby="title description">
+  <title id="title">Fleet Marshal in Telegram</title>
+  <desc id="description">Claude on VPS asks whether to keep the header row in an empty export. The two button rows offer Reply with text, Stop…, and Technical details.</desc>
+  <style>
+    text { font-family: Inter, system-ui, sans-serif }
+    .task { font-family: "IBM Plex Mono", ui-monospace, monospace }
+    .button { font-size: 25px; font-weight: 600; text-anchor: middle }
+  </style>
+  <rect width="1200" height="448" rx="24" fill="#10151C"/>
+
+  <rect x="43" y="33" width="807" height="382" rx="32" fill="#1B2530" stroke="#B4C2CA" stroke-opacity=".3" stroke-width="2"/>
+  <path d="M412 48H480" stroke="#B4C2CA" stroke-opacity=".5" stroke-width="4" stroke-linecap="round"/>
+
+  <path d="M88 71H805Q822 71 822 88V254Q822 271 805 271H81L71 281V88Q71 71 88 71Z" fill="#10151C"/>
+  <path d="M94 93V132" stroke="#FFD080" stroke-width="3" stroke-linecap="round"/>
+  <text x="112" y="122" fill="#FFD080" font-size="30" font-weight="650">❓ Claude on VPS is waiting for an answer</text>
+  <text class="task" x="112" y="174" fill="#B4C2CA" font-size="22">Fix CSV export</text>
+  <text x="112" y="229" fill="#F1F5F4" font-size="35" font-weight="650">Keep the header row in an empty export?</text>
+
+  <rect x="71" y="290" width="492" height="46" rx="11" fill="#66DEC3"/>
+  <rect x="575" y="290" width="247" height="46" rx="11" fill="#10151C"/>
+  <rect x="71" y="347" width="751" height="46" rx="11" fill="#10151C"/>
+  <text class="button" x="317" y="321" fill="#10151C">Reply with text</text>
+  <text class="button" x="698.5" y="321" fill="#F1F5F4">Stop…</text>
+  <text class="button" x="446.5" y="378" fill="#F1F5F4">Technical details</text>
+
+  <path d="M883 166H941" stroke="#FFD080" stroke-width="3" stroke-linecap="round"/>
+  <text x="883" y="225" fill="#F1F5F4" font-size="37" font-weight="700" letter-spacing="-1">One decision,</text>
+  <text x="883" y="269" fill="#F1F5F4" font-size="37" font-weight="700" letter-spacing="-1">from your phone.</text>
+</svg>

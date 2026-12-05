@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ai-link.agent-relay</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/usr/local/libexec/ai-link/pro-agent-relayd.py</string>
+    <string>--config</string>
+    <string>/usr/local/etc/ai-link/agent-relay.json</string>
+    <string>--store</string>
+    <string>/usr/local/var/db/ai-link/agent-relay.sqlite3</string>
+    <string>--manual-socket</string>
+    <string>/usr/local/var/run/ai-link-agent/agent.sock</string>
+    <string>--registration-socket</string>
+    <string>/usr/local/var/run/ai-link-agent/register.sock</string>
+    <string>--socket-gid</string>
+    <string>20</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Standard</string>
+</dict>
+</plist>

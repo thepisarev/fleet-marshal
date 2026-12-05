@@ -1,0 +1,15 @@
+[Unit]
+Description=Fleet Marshal central owner RPC socket
+Before=ai-link-owner.service
+After=systemd-tmpfiles-setup.service
+
+[Socket]
+ListenStream=/run/ai-link/owner.sock
+SocketUser=ai-link-owner
+SocketGroup=ai-link-owner
+SocketMode=0600
+RemoveOnStop=true
+Service=ai-link-owner.service
+
+[Install]
+WantedBy=sockets.target

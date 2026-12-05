@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Write a compact local report of Fleet Marshal result runs by model and lane.
+
+The authority store is the control SQLite ledger: every persisted run lands
+there as a ``run_result_recorded`` event whose payload carries ``lane``,
+``model``, ``exit_code``, ``started_at`` and ``finished_at``. The report is a
+plain text file under ``/var/lib/ai-link/reports``. The reporting script reduces
+the write frequency after the initial reporting period to limit file growth
+while keeping a single timer.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+for candidate in (str(Path(__file__).resolve().parent.parent), '/usr/local/lib/ai-link'):
+    if candidate not in sys.path:
+        sys.path.append(candidate)
+from ai_link.util import CONTROL_PROJECTION_VERSION
+
+ROOT = Path(os.environ.get("AI_LINK_STATE_ROOT", "/var/lib/ai-link"))
+STORE = ROOT / "control.sqlite3"
+REPORTS = ROOT / "reports"
+EVENT = "run_result_recorded"
+DAILY_DAYS = 7
+WINDOW_DAYS = 7
+
+
+def parse_time(value: object) -> dt.datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def should_write(today: dt.date, existing: list[Path]) -> bool:
+    if not existing:
+        return True
+    first = min(existing)
+    try:
+        first_day = dt.date.fromisoformat(first.stem.removeprefix("models-"))
+    except ValueError:
+        return True
+    if (today - first_day).days < DAILY_DAYS:
+        return True
+    return today.weekday() == 0
+
+
+def collect(connection: sqlite3.Connection, since: dt.datetime):
+    check_projection_version(connection)
+    by_model: Counter[str] = Counter()
+    by_lane_model: Counter[tuple[str, str]] = Counter()
+    failures: Counter[str] = Counter()
+    durations: defaultdict[str, list[float]] = defaultdict(list)
+    total = 0
+    rows = connection.execute(
+        "SELECT payload FROM events WHERE event = ? ORDER BY seq", (EVENT,)
+    )
+    for (payload,) in rows:
+        try:
+            record = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        finished = parse_time(record.get("finished_at"))
+        if finished is None or finished < since:
+            continue
+        total += 1
+        model = str(record.get("model") or "(не указана)")
+        lane = str(record.get("lane") or "(без lane)")
+        by_model[model] += 1
+        by_lane_model[(lane, model)] += 1
+        if record.get("exit_code") not in (0, None):
+            failures[model] += 1
+        started = parse_time(record.get("started_at"))
+        if started is not None:
+            durations[model].append((finished - started).total_seconds())
+    return total, by_model, by_lane_model, failures, durations
+
+
+def render(today: dt.date, since: dt.datetime, collected) -> str:
+    total, by_model, by_lane_model, failures, durations = collected
+    lines = [
+        f"Fleet Marshal: запуски по моделям за {WINDOW_DAYS} дней до {today.isoformat()}",
+        f"окно с {since.date().isoformat()}, всего запусков: {total}",
+        "",
+        "По моделям (запуски / с ошибкой / суммарно секунд / медиана секунд):",
+    ]
+    if not by_model:
+        lines.append("  нет запусков")
+    for model, count in sorted(by_model.items(), key=lambda item: (-item[1], item[0])):
+        values = sorted(durations.get(model, []))
+        median = values[len(values) // 2] if values else 0.0
+        lines.append(
+            f"  {model}: {count} / {failures.get(model, 0)} / {sum(values):.0f} / {median:.0f}"
+        )
+    lines += ["", "По lane и модели:"]
+    if not by_lane_model:
+        lines.append("  нет запусков")
+    for (lane, model), count in sorted(by_lane_model.items()):
+        lines.append(f"  {lane} · {model}: {count}")
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    if "--incidents" in sys.argv[1:]:
+        import argparse
+        parser = argparse.ArgumentParser(description="Read-only Fleet Marshal incident summary")
+        parser.add_argument("--incidents", action="store_true")
+        parser.add_argument("--days", type=int, default=2, choices=range(1, 91))
+        args = parser.parse_args()
+        since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days)
+        try:
+            with sqlite3.connect(STORE.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+                print(incident_report(connection, since))
+        except (sqlite3.Error, ValueError) as error:
+            print(f"cannot read incident history: {error}", file=sys.stderr)
+            return 69
+        return 0
+    today = dt.date.today()
+    REPORTS.mkdir(mode=0o700, exist_ok=True)
+    existing = sorted(REPORTS.glob("models-*.txt"))
+    if not should_write(today, existing) and "--force" not in sys.argv[1:]:
+        return 0
+    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=WINDOW_DAYS)
+    if not STORE.exists():
+        print(f"ai-link-model-report: store is absent: {STORE}", file=sys.stderr)
+        return 69
+    try:
+        connection = sqlite3.connect(f"file:{STORE}?mode=ro", uri=True)
+        try:
+            collected = collect(connection, since)
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        # A read-only connection cannot recover a WAL left behind by a stopped
+        # control service; say so once instead of a nightly traceback.
+        print(f"ai-link-model-report: cannot read the control store: {error}", file=sys.stderr)
+        return 69
+    target = REPORTS / f"models-{today.isoformat()}.txt"
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(render(today, since, collected), encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, target)
+    return 0
+
+
+def check_projection_version(connection):
+    version = connection.execute('PRAGMA user_version').fetchone()[0]
+    if not 0 <= version <= CONTROL_PROJECTION_VERSION:
+        raise ValueError(f'unsupported control projection version {version}; refusing report')
+
+
+def incident_report(connection: sqlite3.Connection, since: dt.datetime) -> str:
+    """Derive incidents from existing events; never create another journal."""
+    check_projection_version(connection)
+    problems = {
+        "task_failed", "provider_start_reconcile_completed", "target_preflight_deferred", "provider_start_deferred",
+        "prompt_delivery_deferred", "terminal_cleanup_deferred", "task_deferred",
+    }
+    incidents = defaultdict(list)
+    outcomes = {}
+    cleanup_done = {}
+    for seq, task_id, event, timestamp, raw in connection.execute(
+        "SELECT seq,task_id,event,recorded_at,payload FROM events ORDER BY seq"
+    ):
+        when = parse_time(timestamp)
+        if when is None or when < since:
+            continue
+        try:
+            payload = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if event in {"task_completed", "task_failed", "task_cancelled", "waiting_question_expired", "task_requeued",
+                     "task_retry_requested", "provider_start_reconcile_completed"}:
+            outcomes[task_id] = (seq, event)
+        if event == "terminal_cleanup_completed":
+            cleanup_done[task_id] = seq
+        if event not in problems:
+            continue
+        # Stored diagnostic fields only; do not fetch raw provider output.
+        reason = str(payload.get("reason") or payload.get("detail") or event)
+        reason = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", reason)
+        reason = re.sub(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|\b[0-9a-f]{32,64}\b", "<id>", reason)
+        reason = re.sub(r"\b(?:PID|pid|attempt|event_count)\s*[=:]?\s*\d+", "<counter>", reason)
+        reason = re.sub(r"\b\d+(?:\.\d+)?\s*(?:seconds|seconds?|ms)\b", "<duration>", reason)
+        reason = " ".join(reason.split())[:240]
+        if "stale control snapshot:" in reason:
+            reason = "stale control snapshot (конфликт записи состояния)"
+        incidents[(event, reason)].append((task_id, timestamp, seq))
+    lines = [f"Fleet Marshal: проблемы с {since.isoformat()}",
+             "Повторы считаются отдельно; перенос в очередь сам по себе не означает падение."]
+    for (event, reason), occurrences in sorted(incidents.items(), key=lambda item: -len(item[1])):
+        tasks = list(dict.fromkeys(task for task, _, _ in occurrences))
+        lines.append(f"\n{event}: {len(occurrences)} событий, {len(tasks)} задач — {reason}")
+        lines.append(f"  впервые {occurrences[0][1]}; последний раз {occurrences[-1][1]}")
+        labels = {"task_completed": "завершилась после событий", "task_failed": "последний исход: сбой",
+                  "waiting_question_expired": "вопрос без ответа 7 дней — снята по сроку",
+                  "task_cancelled": "отменена", "task_requeued": "поставлена на повтор",
+                  "task_retry_requested": "запрошен повтор",
+                  "provider_start_reconcile_completed": "последний исход: сбой старта"}
+        for task in tasks:
+            last = max(seq for task_id, _, seq in occurrences if task_id == task)
+            outcome_seq, outcome = outcomes.get(task, (0, None))
+            label = labels.get(outcome) if outcome_seq >= last else None
+            if event == "terminal_cleanup_deferred":
+                label = ("очистка впоследствии завершилась" if cleanup_done.get(task, 0) > last
+                         else "завершение очистки не зафиксировано")
+            lines.append(f"  {task}: {label or 'окончательный исход не зафиксирован'}")
+    if not incidents:
+        lines.append("Таких событий за период нет.")
+    lines.append("\nГраницы: отказы до создания задачи и обрывы клиента сюда не попадают; "
+                 "причина может требовать stderr результата или журнала сервиса. "
+                 "Успех после ошибки не доказывает автоматическое восстановление.")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

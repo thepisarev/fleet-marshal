@@ -1,0 +1,77 @@
+#!/usr/bin/python3 -I
+"""Pinned direct SSH gate. Install one copy and one root profile per route.
+
+Example /etc/ai-link/transports/ai-link-node-ssh.json:
+
+    {"endpoint": "ai-link-codex-task", "user": "executor", "host": "mac-node",
+     "port": 22, "identity": "/etc/ai-link/ssh/mac-node.key",
+     "known_hosts": "/etc/ai-link/ssh/mac-node.known_hosts"}
+
+Provision a dedicated identity restricted to the remote forced command. Both
+local credential files must be root-owned regular files with mode 0600.
+"""
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from node_profile import endpoint_path, identifier, profile, trusted_file
+
+VERBS = {"health", "preflight", "prepare", "import-base", "export-base", "restore",
+         "start", "status", "get", "manifest", "chunk", "cancel", "cleanup"}
+
+
+def remote_arguments(argv, endpoint):
+    if len(argv) < 2 or argv[0] != endpoint or argv[1] not in VERBS:
+        raise ValueError("only the pinned endpoint and its verbs are served")
+    if argv[1] == "health":
+        if len(argv) != 2:
+            raise ValueError("health accepts no operands")
+    elif len(argv) < 3 or not re.fullmatch(r"[A-Za-z0-9_.-]{32,8192}", argv[2]):
+        raise ValueError("malformed remote capability")
+    if any(not re.fullmatch(r"[A-Za-z0-9._/-]+", token) for token in argv[3:]):
+        raise ValueError("malformed remote token")
+
+
+def ssh_command(row, argv):
+    remote_arguments(argv, endpoint_path(row["endpoint"]))
+    host, account = identifier(row["host"]), identifier(row["user"])
+    port = row["port"]
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid pinned SSH port")
+    key = trusted_file(Path(row["identity"]), mode=0o600)
+    known = trusted_file(Path(row["known_hosts"]), mode=0o600)
+    if any(not re.fullmatch(r"/[A-Za-z0-9._/-]+", str(path)) for path in (key, known)):
+        raise ValueError("transport credential paths must be literal in the SSH configuration")
+    with known.open("rb") as stream:
+        data = stream.read(16385)
+    if len(data) > 16384:
+        raise ValueError("oversized SSH host pin")
+    pins = [s.split() for s in data.decode("ascii").splitlines()
+            if s.strip() and not s.lstrip().startswith("#")]
+    pin = host if port == 22 else f"[{host}]:{port}"
+    if (len(pins) != 1 or len(pins[0]) != 3 or pins[0][:2] != [pin, "ssh-ed25519"]
+            or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", pins[0][2])):
+        raise ValueError("expected one literal ed25519 pin for the configured target")
+    options = ["BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=none", "PreferredAuthentications=publickey", "ClearAllForwardings=yes",
+               "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "RequestTTY=no",
+               "ConnectTimeout=5", "ConnectionAttempts=1", "ServerAliveInterval=15",
+               "ServerAliveCountMax=2", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
+               "GlobalKnownHostsFile=/dev/null", f"UserKnownHostsFile={known}"]
+    return ["/usr/bin/ssh", "-F", "/dev/null", "-p", str(port), "-i", str(key),
+            *(arg for option in options for arg in ("-o", option)), "--", f"{account}@{host}", *argv]
+
+
+def main():
+    try:
+        row = profile(Path(__file__).name, ("endpoint", "user", "host", "port", "identity", "known_hosts"))
+        command = ssh_command(row, sys.argv[1:])
+        os.execve(command[0], command, {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    except (ValueError, TypeError, OSError) as error:
+        print(f"SSH gate refused: {error}", file=sys.stderr)
+        return 69
+
+
+if __name__ == "__main__":
+    sys.exit(main())

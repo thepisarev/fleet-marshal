@@ -1,0 +1,1445 @@
+#!/usr/bin/env python3
+"""Fleet Marshal — `alink` compatibility commands.
+
+Use `marshal --help` for the full CLI. Common commands include:
+
+    marshal run "IMPLEMENTATION" --scope PATH         # delegate to Codex
+    marshal status                                    # what is in flight (owner)
+    marshal follow TASK-ID                            # follow until it settles (owner)
+    marshal get TASK-ID                               # read the saved answer (owner)
+    marshal stuck                                     # tasks and nodes that need attention
+
+The original `alink` commands also work:
+
+    alink claude "make the advisor list paginate"     # compatible implement shortcut
+    alink codex  "review the comparator change"       # compatible read-only review
+    alink codex-implement "fix it" [--parent TASK-ID] # compatible delegate-codex alias
+    alink grok   "sanity-check this migration plan"   # compatible read-only review
+{build_usage}    alink consult claude "QUESTION" [--parent TASK-ID] [--scope PATH]
+    alink consult codex  "QUESTION" [--parent TASK-ID] [--scope PATH]
+                         (with --scope it reads that scope at the exact base)
+    alink consult grok   "QUESTION" [--parent TASK-ID]
+    alink delegate codex "IMPLEMENTATION" [--parent TASK-ID] [--scope PATH]
+    alink delegate codex --astra "IMPLEMENTATION" --scope PATH
+    alink consult codex --astra "QUESTION" --scope PATH
+    alink consult codex --sol|--terra|--luna|--sol61|--astra6|--sol6|--terra56 "QUESTION" --scope PATH
+    alink delegate codex --sol|--terra|--luna|--sol61|--astra6|--sol6|--terra56 "IMPLEMENTATION" --scope PATH
+    alink children TASK-ID                            # descendants and their results
+    alink list                                        # what is in flight
+    alink find --search "assignment words"            # your session's tasks
+    alink find --dedupe-key KEY                       # recover an existing task ID
+    alink find --prefix ID-PREFIX                     # full ID from a shortened one
+    alink find --request-id areq-...                   # lookup after a lost submit reply
+    alink watch  ID                                   # follow until it settles
+    alink watch-any ID [ID ...]                       # first status change/question/result
+    alink get    ID                                   # the answer, already stored
+    alink rescue ID --output FILE                     # saved patch, no model restart
+    alink tell ID "clarification"                     # durable additional input
+    alink messages ID                                # saved inputs and delivery
+    alink interrupt ID                               # stop the active model turn
+    alink answer ID QUESTION-ID [--all-mine] "answer"              # answer executor clarification
+    alink cancel ID [--all-mine]
+    alink stuck
+    alink approve ID                                  # start a prepared task
+    alink leave                                       # hand this session over
+
+The project, the host and the base commit come from the directory you are
+standing in. An owner submission is confirmed once. Descendants consume only
+the immutable authority inherited from that root task (or the installed manual
+domestic standing policy), while route, resource and scope gates still apply.
+The `alink approve` shortcut looks up the packet hash from the task ID.
+
+Independent tasks: submit all packets first and keep their task IDs; only
+then watch/get their results. --astra supports the same parallel submissions.
+Actual execution follows host capacity and non-overlapping write scopes.
+Models: --sol GPT-6.2-Sol; --astra GPT-6.2-Astra; --terra GPT-6.1-Terra;
+--luna GPT-6-Luna; previous versions --sol61 GPT-6.1-Sol, --astra6 GPT-6-Astra,
+--sol6 GPT-6-Sol, --terra56 GPT-5.6-Terra.
+Without a flag scoped Codex tasks use Sol 6.2.
+Legacy unscoped text packets retain Sol 5.6; name --scope to read repository code.
+"""
+
+from __future__ import annotations
+
+import json
+import fcntl
+import contextlib
+import io
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import time
+import tempfile
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PACKAGE_ROOT = HERE.parent
+if not (PACKAGE_ROOT / "ai_link").is_dir():
+    PACKAGE_ROOT = Path("/usr/local/lib/ai-link")
+sys.path.insert(0, str(PACKAGE_ROOT))
+
+from ai_link.group_refresh import refresh_assigned_group  # noqa: E402
+
+try:
+    refresh_assigned_group("ai-link-agent", Path(__file__))
+except (OSError, ValueError) as error:
+    print(f"Fleet Marshal: cannot refresh assigned group: {error}", file=sys.stderr)
+    raise SystemExit(74) from error
+
+from ai_link.cli import build_owner_client, build_parser, operator_text, run_cli  # noqa: E402
+from ai_link.agent_client import remote_client_session, transport_unavailable  # noqa: E402
+from ai_link.agent_protocol import new_request_id as new_agent_request_id  # noqa: E402
+from ai_link.config import load_config  # noqa: E402
+from ai_link.core_profile import PROFILE  # noqa: E402
+from ai_link.errors import AiLinkError, UsageError  # noqa: E402
+from ai_link.execution_routes import INSTALLED_TRANSPORTS, LEGACY_ENDPOINTS  # noqa: E402
+from ai_link.investigator import MODEL_PROFILES, PROFILES, WRITE_PROFILES  # noqa: E402
+from ai_link.handoff import (  # noqa: E402
+    Checkpoint,
+    build_handoff_archive,
+    collect_bundle,
+    handoff_metadata,
+    parse_checkpoint,
+)
+from ai_link.delegation import (  # noqa: E402
+    MAX_DELEGATION_DEPTH, MAX_DESCENDANTS, shares_pro_codex_pool, wait_would_deadlock,
+)
+from ai_link.state import RUNNING_PROGRESS_LIMIT  # noqa: E402
+from ai_link.lanes import LANES, lane_for  # noqa: E402
+from ai_link.registry import load_registry, canonical_remote  # noqa: E402
+from ai_link.owner_protocol import new_request_id  # noqa: E402
+from ai_link.implement_brief import validate_implement_prompt  # noqa: E402
+from ai_link.util import canonical_json, check_name, parse_iso, sha256  # noqa: E402
+
+
+# These are client defaults for new submissions. The broker still authorizes
+# every request against its exact recorded lane and capability.
+def read_client_profile():
+    try:
+        directory_fd = os.open(HERE / "private", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        # The install marker survives loss of the entire profile directory.
+        try:
+            (HERE / ".ai-link-private").lstat()
+        except FileNotFoundError:
+            return {
+                "claude_host": PROFILE.roles["coordinator"],
+                "codex_host": PROFILE.roles["codex_mac"],
+                "session_id_env": "AI_LINK_SESSION_ID",
+            }
+        raise ValueError("private installation requires private/client.json")
+    try:
+        owner = Path(__file__).stat().st_uid
+        info = os.fstat(directory_fd)
+        if info.st_uid != owner or info.st_mode & 0o022:
+            raise ValueError("unsafe client profile directory")
+        fd = os.open("client.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory_fd)
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+                raise ValueError("unsafe client profile")
+            return json.load(stream)
+    finally:
+        os.close(directory_fd)
+
+
+try:
+    client_profile = read_client_profile()
+    if not isinstance(client_profile, dict):
+        raise ValueError("client profile must be an object")
+    for field in ("claude_host", "codex_host", "session_id_env"):
+        if field not in client_profile:
+            raise ValueError(f"missing required field {field}")
+    CLAUDE_HOST = check_name(client_profile["claude_host"], "claude_host")
+    CODEX_HOST = check_name(client_profile["codex_host"], "codex_host")
+    SESSION_ID_ENV = client_profile["session_id_env"]
+    if not isinstance(SESSION_ID_ENV, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", SESSION_ID_ENV):
+        raise ValueError("invalid session_id_env")
+except (AiLinkError, OSError, ValueError) as error:
+    print(f"Fleet Marshal: cannot load private/client.json: {error}", file=sys.stderr)
+    raise SystemExit(69) from error
+
+
+CONSULT = {
+    "claude": {"mode": "ask", "target_agent": "claude", "target_host": CLAUDE_HOST},
+    "codex": {"mode": "review", "target_agent": "codex", "target_host": CODEX_HOST},
+    "grok": {"mode": "review", "target_agent": "grok", "target_host": CLAUDE_HOST},
+}
+DELEGATE = {
+    "codex": {"mode": "implement", "target_agent": "codex", "target_host": CODEX_HOST},
+}
+
+# The installed routes supply the optional compatibility targets.
+ALIASES = {
+    "claude": {**CONSULT["claude"], "mode": "implement"},
+    "codex": CONSULT["codex"],
+    "codex-implement": DELEGATE["codex"],
+    "grok": CONSULT["grok"],
+}
+for name, endpoint in LEGACY_ENDPOINTS.items():
+    transport = INSTALLED_TRANSPORTS[endpoint]
+    lane = LANES[name]
+    if lane.target_agent == "grok" and lane.host == "local" and transport.transport == "local":
+        ALIASES["grok"] = {**CONSULT["grok"], "target_host": lane.host}
+    if (
+        PROFILE.worker_adapter and lane.target_agent == "worker"
+        and transport.served and transport.worker_pin is None
+    ):
+        ALIASES["build"] = {
+            "mode": "build", "target_agent": lane.target_agent, "target_host": lane.host,
+        }
+
+USAGE = (__doc__ or "").format(
+    build_usage='    alink build  "npm test"                           # owner-only build/test\n'
+    if "build" in ALIASES else "",
+)
+
+
+def die(message: str, code: int = 64) -> "None":
+    print(operator_text(f"Fleet Marshal: {message}"), file=sys.stderr)
+    raise SystemExit(code)
+
+
+def git(*args: str, cwd: Path | None = None) -> str:
+    result = subprocess.run(  # noqa: S603 - argv list, shell=False
+        ["git", *args],
+        cwd=str(cwd or Path.cwd()),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        die(f"git {' '.join(args)} failed: {result.stderr.strip()}", 69)
+    return result.stdout
+
+
+def here() -> tuple[str, str, Path]:
+    """Which registered project this directory is, and where its root is."""
+    root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()).strip()).resolve()
+    if remote_context():
+        return canonical_remote(git("remote", "get-url", "origin", cwd=root).strip(), "origin"), "", root
+    registry = load_registry()
+    try:
+        repo, host = registry.locate(root)
+        return registry.canonical_name(repo), host, root
+    except AiLinkError:
+        pass
+
+    def common_dir(path: Path) -> Path:
+        raw = git("rev-parse", "--git-common-dir", cwd=path).strip()
+        candidate = Path(raw)
+        return (candidate if candidate.is_absolute() else path / candidate).resolve()
+
+    wanted = common_dir(root)
+    matches: set[tuple[str, str]] = set()
+    for repo_name, host_name, location in registry.iter_locations():
+        registered = Path(location["path"])
+        try:
+            present = registered.is_dir()
+        except OSError:
+            # A registry may legitimately name a root-only checkout on a
+            # different host.  It cannot prevent a linked worktree that is
+            # readable here from resolving through its Git common directory.
+            continue
+        if not present:
+            continue
+        try:
+            if common_dir(registered) == wanted:
+                matches.add((registry.canonical_name(repo_name), host_name))
+        except SystemExit:
+            continue
+    if len(matches) != 1:
+        die(
+            "current Git worktree does not map unambiguously to one registered "
+            "project checkout"
+        )
+    repo, host = next(iter(matches))
+    return repo, host, root
+
+
+def confirm(question: str) -> bool:
+    """Ask, but only when there is somebody to ask.
+
+    Without a terminal the answer is no. A handoff or a task that starts
+    because nobody was there to say otherwise is exactly the failure the
+    approval gate exists to prevent.
+    """
+    if not sys.stdin.isatty():
+        return False
+    prompt = f"{question} [y/N] "
+    if os.environ.get("AI_LINK_MARSHAL_OUTPUT"):
+        # Marshal releases full lines through its output filter.
+        print(prompt.rstrip(), flush=True)
+        prompt = ""
+    answer = input(prompt).strip().lower()
+    return answer in ("y", "yes")
+
+
+def requested_run(extra: list[str], summary: str, *, owner: bool) -> bool:
+    """Resolve owner run intent before submission, never after preflight.
+
+    `--yes` is the non-interactive owner spelling. Raw `--approve` remains an
+    exact advanced spelling. Neither is accepted on an agent-only install.
+    """
+    explicit = False
+    for spelling in ("--yes", "--approve"):
+        while spelling in extra:
+            extra.remove(spelling)
+            explicit = True
+    if explicit and not owner:
+        die("run authorization is available only from the owner client", 77)
+    if explicit:
+        return True
+    return confirm(f"  run {summary} when exact target preflight passes?") if owner else False
+
+
+def descendant_options(verb: str, extra: list[str]) -> tuple[str | None, list[str]]:
+    """Parse the deliberately tiny option surface of a descendant request.
+
+    This is a whitelist, not a list of today's dangerous submit flags.  A new
+    lower-level routing or authority option must therefore be consciously
+    added here before an agent can reach it through the friendly command.
+    """
+    parent: str | None = None
+    forwarded: list[str] = []
+    index = 0
+    value_options = {"--scope", "--dedupe-key", "--execution-profile"}
+    seen_singletons: set[str] = set()
+    while index < len(extra):
+        token = extra[index]
+        if token in {"--approve", "--yes"} or token.startswith(("--approve=", "--yes=")):
+            die(
+                f"{verb} uses inherited task authority; owner approval flags are "
+                "not valid on a descendant request",
+                77,
+            )
+        if token == "--parent" or token in value_options:
+            if index + 1 >= len(extra) or extra[index + 1].startswith("-"):
+                die(f"{token} needs one value")
+            value = extra[index + 1]
+            index += 2
+        elif token.startswith("--parent="):
+            value = token.partition("=")[2]
+            token = "--parent"
+            index += 1
+        elif any(token.startswith(option + "=") for option in value_options):
+            option, _, value = token.partition("=")
+            token = option
+            index += 1
+        else:
+            die(
+                f"{token} is not available for {verb}; its route, identity, "
+                "approval and execution budget are fixed"
+            )
+        if not value:
+            die(f"{token} needs one non-empty value")
+        if token == "--parent":
+            if parent is not None:
+                die(f"{verb} accepts exactly one --parent")
+            parent = value
+        else:
+            # A repeated profile would let the dedupe key (first value) and the
+            # submitted profile (argparse keeps the last) name different work.
+            if token in {"--dedupe-key", "--execution-profile"}:
+                if token in seen_singletons:
+                    die(f"{verb} accepts exactly one {token}")
+                seen_singletons.add(token)
+            if token == "--execution-profile" and value not in PROFILES:
+                die("unknown --execution-profile")
+            forwarded += [token, value]
+    return parent, forwarded
+
+
+def managed_parent(explicit: str | None) -> str | None:
+    """Choose a parent hint; the server-bound family remains authority.
+
+    ``AI_LINK_TASK_ID`` anchors the managed process/capability.  An explicit
+    parent may name a completed descendant in that same family so the original
+    coordinator can attach review or remediation to the exact result.  The
+    family server proves membership and terminal state; this wrapper must not
+    mistake routing convenience for that authorization check.
+    """
+    inherited = os.environ.get("AI_LINK_TASK_ID") or None
+    return explicit or inherited
+
+
+def descendant_dedupe(
+    *,
+    parent_id: str | None,
+    shape: dict[str, str],
+    text: str,
+    extra: list[str],
+    repo: str,
+    base: str,
+) -> list[str]:
+    """Add a stable lost-reply identity to one friendly descendant intent.
+
+    The low-level ``agent-submit`` API deliberately keeps request identity
+    explicit.  Friendly aliases, however, are commonly retried as a fresh
+    process after a lost reply.  Bind that retry to the authority anchor,
+    selected lineage parent and exact user-visible intent.  A caller-supplied
+    key remains authoritative and can intentionally create another child.
+    """
+    if "--dedupe-key" in extra:
+        return extra
+    scopes = sorted(
+        set(extra[index + 1] for index, token in enumerate(extra[:-1]) if token == "--scope")
+    )
+    identity = {
+        "schema_version": 1,
+        "kind": "alink-friendly-descendant",
+        "authority_task_id": os.environ.get("AI_LINK_TASK_ID") or parent_id,
+        "parent_task_id": parent_id,
+        "mode": shape["mode"],
+        "target_agent": shape["target_agent"],
+        "target_host": shape["target_host"],
+        "prompt": text,
+        "scope": scopes,
+    }
+    if "--execution-profile" in extra:
+        profile_index = extra.index("--execution-profile")
+        if extra[profile_index + 1] in {"astra-investigate-v1", "astra-apply-v1", *MODEL_PROFILES}:
+            identity["execution_profile"] = extra[profile_index + 1]
+    if parent_id is None:
+        identity.update({"repo": repo, "base_sha": base, "standing_root": True})
+    return [*extra, "--dedupe-key", "alink-" + sha256(canonical_json(identity))[:48]]
+
+
+def reading_consultation(shape: dict[str, str], extra: list[str]) -> list[str]:
+    """Let a consultation that names a scope actually read that scope.
+
+    Select the read-only profile for a scoped Codex consultation so it can
+    inspect the requested files. An explicit --execution-profile takes
+    precedence. A consultation without a scope uses only its packet because
+    the read-only profile requires an exact scope.
+    """
+    if shape["mode"] not in {"ask", "review", "implement"}:
+        return extra
+    if (shape["target_agent"], shape["target_host"]) != ("codex", CODEX_HOST):
+        return extra
+    end = extra.index("--") if "--" in extra else len(extra)
+    options = extra[:end]
+    for token in options:
+        if token == "--execution-profile" or token.startswith("--execution-profile="):
+            return extra
+    if not any(
+        token == "--scope" or token.startswith("--scope=") for token in options
+    ):
+        return extra
+    return [*options, "--execution-profile", "sol62-apply-v1" if shape["mode"] == "implement" else "sol62-investigate-v1", *extra[end:]]
+
+
+def submit_shape(
+    verb: str,
+    shape: dict[str, str],
+    text: str,
+    extra: list[str],
+    *,
+    descendant: bool | None = None,
+) -> int:
+    """Submit through owner authority or the authenticated agent-family surface."""
+    validate_implement_prompt(shape["mode"], text)
+    extra = reading_consultation(shape, extra)
+    options = extra[:extra.index("--")] if "--" in extra else extra
+    if sum(token == "--execution-profile" or token.startswith("--execution-profile=") for token in options) > 1:
+        die(f"{verb} accepts exactly one --execution-profile")
+    owner = build_owner_client() is not None
+    explicit_apply = any(
+        (token.startswith("--execution-profile=") and token.partition("=")[2] in WRITE_PROFILES)
+        or (token == "--execution-profile" and index + 1 < len(options) and options[index + 1] in WRITE_PROFILES)
+        for index, token in enumerate(options)
+    )
+    if owner and explicit_apply and not any(
+        token == "--provider-policy" or token.startswith("--provider-policy=") for token in options
+    ):
+        # Keep the explicitly chosen model when the executor is busy; do not require
+        # owners to discover the lower-level profile's scheduling default.
+        extra = [*options, "--provider-policy", "wait", *extra[len(options):]]
+    lane = lane_for(shape["target_agent"], shape["target_host"])
+    if descendant is None:
+        descendant = not owner
+    parent_id: str | None = None
+    if descendant:
+        explicit_parent, extra = descendant_options(verb, extra)
+        parent_id = managed_parent(explicit_parent)
+    # Managed provider sandboxes intentionally need no checkout and may start
+    # in an empty runtime directory.  Their exact repo/base/source are bound in
+    # the signed capability and derived from the parent ledger record.  Manual
+    # standing roots and owner roots still attest their current checkout.
+    if descendant and parent_id is not None:
+        repo = host = base = ""
+        root = None
+    else:
+        repo, host, root = here()
+        base = git("rev-parse", "HEAD", cwd=root).strip()
+        # Uncommitted work here no longer blocks a read-only consultation, but
+        # it is still invisible to it: the child reads the exact base commit in
+        # its own checkout. Say so, so nobody asks about a line the consultant
+        # cannot see.
+        if shape["mode"] != "implement":
+            dirty = [
+                line
+                for line in git("status", "--porcelain", cwd=root).splitlines()
+                if line.strip()
+            ]
+            if dirty:
+                print(
+                    f"  note: {len(dirty)} uncommitted file(s) here; this reads "
+                    f"{base[:12]}, not your working copy",
+                    file=sys.stderr,
+                )
+
+    if descendant:
+        extra = descendant_dedupe(
+            parent_id=parent_id,
+            shape=shape,
+            text=text,
+            extra=extra,
+            repo=repo,
+            base=base,
+        )
+
+    # Registry authority must name the target checkout for a Git-writing task.
+    # A remote path is deliberately not stat'ed here; target-native preflight
+    # proves the registered checkout before the inherited authority can queue.
+    if shape["mode"] == "implement" and repo and not remote_context():
+        try:
+            load_registry().host(repo, shape["target_host"])
+        except AiLinkError as error:
+            die(
+                f"cannot delegate {shape['target_agent']} implementation for {repo}: "
+                f"{error}. Register and independently verify the target checkout first",
+                69,
+            )
+
+    if descendant:
+        run = False
+    else:
+        run = requested_run(
+            extra,
+            f"{shape['mode']} in {repo} at {base[:12]} on {lane}",
+            owner=owner,
+        )
+    arguments = [
+        "agent-submit" if descendant else "submit",
+        "--mode",
+        shape["mode"],
+        "--target-agent",
+        shape["target_agent"],
+        "--target-host",
+        shape["target_host"],
+        "--prompt",
+        text,
+        "--json",
+        *extra,
+    ]
+    if repo:
+        arguments += ["--repo", repo, "--base-sha", base]
+        if remote_context():
+            branch = git("branch", "--show-current", cwd=root).strip()
+            pushed = git("branch", "-r", "--contains", "HEAD", cwd=root).splitlines()
+            if not branch or "origin/" + branch not in {line.strip() for line in pushed}:
+                die("commit and push this named branch to origin before submitting remote work", 65)
+            arguments += ["--source-branch", branch]
+    if not descendant:
+        assert root is not None
+        arguments += ["--source-path", str(root)]
+    if descendant:
+        if parent_id is not None:
+            arguments += ["--parent", parent_id]
+        else:
+            arguments.append("--standing-root")
+    if run:
+        arguments.append("--approve")
+    if host:
+        arguments += ["--source-host", host]
+    mark = None
+    if session_wait() and verb.split()[0] in {"codex", "codex-implement", "consult", "delegate", "claude"}:
+        request_id = new_agent_request_id()
+        mark = Path.home() / ".local/state/ai-link/open" / os.environ[SESSION_ID_ENV] / request_id
+        data = dict(request_id=request_id, task_id=None, repo=repo or "unknown", pid=os.getpid(), waiting=False, created_at=time.time(), client_session=remote_client_session())
+        write_mark(mark, data)
+        arguments += ["--request-id", request_id]
+        print(f"  if the reply is lost: alink find --request-id {request_id}", file=sys.stderr, flush=True)
+    captured = capture(arguments, pending_mark=mark) if mark is not None else capture(arguments)
+    response = json.loads(captured)
+    task = response.get("task", response)
+    display_status = task["status"]
+    if descendant and task["status"] in {
+        "prepared",
+        "awaiting_approval",
+    }:
+        display_status = "authorized_preflight_pending"
+    print(f"{task['task_id']}  {display_status}  {task['lane']}", flush=True)
+    if mark is not None:
+        if task["status"] == "refused" or response.get("refusal"):
+            mark.unlink(missing_ok=True)
+        else:
+            waiting = auto_wait()
+            write_mark(mark, {**data, "task_id": task["task_id"], "repo": task.get("repo") or data["repo"], "pid": os.getpid() if waiting else 0})
+            update_marks(task["task_id"], request_id=task.get("submission_request_id"))
+            return watch_family(task["task_id"], []) if waiting else 0
+
+    if response.get("server_bound_pending") is True or response.get("admission_pending"):
+        print("  saved durably; source preflight is pending; no provider has started")
+        print("  ещё проверяется, повторять не нужно")
+        print(f"  check status: marshal agent-status {task['task_id']}")
+        return 0
+
+    # Report the admission refusal here and return a failure status. A
+    # refused submission creates no family binding for later status reads.
+    refusal = response.get("refusal")
+    if task["status"] == "refused" or refusal:
+        # Printed to a terminal, so strip anything that could move the cursor
+        # or start an escape sequence rather than trusting the server to have
+        # done it. The reason is diagnostic text, never a control channel.
+        stated = "".join(
+            character if character.isprintable() else " "
+            for character in str(refusal or "no reason was returned")
+        ).strip()
+        print(operator_text(f"  refused: {stated}"))
+        if response.get("server_bound_refused") is True:
+            print(
+                "  refusal is readable in this session: "
+                f"marshal agent-status {task['task_id']}"
+            )
+        else:
+            print("  no work was started; this task id cannot be read or resumed")
+        return 69
+
+    # An exact retry returns the task the dedupe key already named. Saying it
+    # "queues automatically" when it has already ended is the same untruth the
+    # refusal branch above exists to stop.
+    if task["status"] in {"failed", "cancelled"}:
+        print(f"  this exact request already ran and ended as {task['status']}")
+        command = "agent-status" if descendant else "status"
+        print(f"  why: marshal {command} {task['task_id']}")
+        print(f"  before rerunning, recover saved work: alink rescue {task['task_id']} --output recovered.patch")
+        return 69
+    if task["status"] == "completed":
+        print("  this exact request already completed")
+        command = "agent-get" if descendant else "get"
+        print(f"  read it: marshal {command} {task['task_id']}")
+        return 0
+
+    if descendant:
+        print("  no owner approval required")
+        print("  queues automatically after exact target preflight and resource gates")
+        if parent_id is not None:
+            print(f"  parent {parent_id}")
+        else:
+            print(
+                "  root domestic task from this manual managed checkout under the "
+                "installed standing policy; no parent was invented"
+            )
+    else:
+        if task["status"] in {"prepared", "awaiting_approval"}:
+            print(f"  {shape['mode']} in {repo} at {base[:12]}")
+        if run:
+            print(operator_text("  exact owner authorization is durable on the coordinator; this laptop may close"))
+        elif task["status"] == "awaiting_approval" and not owner:
+            if confirm("  run it?"):
+                return run_cli(["approve", task["task_id"], "--sha", task["packet_sha256"]])
+            print(f"  not started. To start it: marshal approve {task['task_id']} --sha {task['packet_sha256']}")
+    return 0
+
+
+def submit_alias(verb: str, text: str, extra: list[str]) -> int:
+    # The compatibility aliases follow the caller's installed authority
+    # surface: an owner creates a root, while remote agents create an
+    # inherited descendant or standing-policy root.  `codex-implement` is no
+    # longer a one-off authorization path.
+    shape = ALIASES[verb]
+    if verb == "build" and build_owner_client() is None:
+        # Domestic inherited grants deliberately exclude build/worker routes.
+        # Keep this friendly spelling on the existing owner submit boundary
+        # instead of silently widening every managed agent's authority.
+        die(
+            "build submission is available only from the owner client; "
+            "managed agents do not inherit worker execution authority",
+            77,
+        )
+    if verb == "grok" and agent_context():
+        # Agent-family requests use the consultation route.
+        shape = CONSULT["grok"]
+    return submit_shape(verb, shape, text, extra)
+
+
+def submit(kind: str, text: str, extra: list[str]) -> int:
+    """Compatibility helper for callers that load the short client as a module."""
+    return submit_alias(kind, text, extra)
+
+
+def submit_named(kind: str, target: str, text: str, extra: list[str]) -> int:
+    table = CONSULT if kind == "consult" else DELEGATE
+    if target not in table:
+        supported = ", ".join(sorted(table))
+        die(f"{kind} target must be one of: {supported}")
+    return submit_shape(f"{kind} {target}", table[target], text, extra)
+
+
+def approve(task_id: str) -> int:
+    """Approve by task id alone.
+
+    The packet hash is the binding, but the owner should not have to copy one
+    by hand: it is read back from the task and passed through, so the approval
+    is still bound to the exact packet that was prepared.
+    """
+    state = json.loads(capture(["status", task_id, "--json"]))
+    if state["status"] != "awaiting_approval":
+        die(f"{task_id} is {state['status']}, not awaiting approval", 69)
+    print(f"  {state['mode']} in {state['repo']} at {state['base_sha'][:12]} -> {state['lane']}")
+    return run_cli(["approve", task_id, "--sha", state["packet_sha256"]])
+
+
+def definitive_refusal(detail: str) -> bool:
+    uncertain = ("submission outcome is unknown", "agent response", "agent gateway")
+    return bool(detail.strip()) and not any(
+        transport_unavailable(line) or any(text in line for text in uncertain)
+        for line in detail.splitlines()
+    )
+
+
+def capture(arguments: list[str], *, pending_mark: Path | None = None) -> str:
+    """Run the full CLI in-process and take its stdout."""
+    import contextlib
+    import io
+
+    buffer = io.StringIO()
+    errors = io.StringIO()
+    with contextlib.redirect_stdout(buffer), (contextlib.redirect_stderr(errors) if pending_mark else contextlib.nullcontext()):
+        code = run_cli(arguments)
+    detail = errors.getvalue()
+    sys.stderr.write(detail)
+    if code != 0:
+        if pending_mark and definitive_refusal(detail):
+            pending_mark.unlink(missing_ok=True)
+        sys.stdout.write(buffer.getvalue())
+        raise SystemExit(code)
+    return buffer.getvalue()
+
+
+def agent_context() -> bool:
+    """Installed family client, never inferred from caller-controlled env."""
+    config = load_config()
+    return config.owner is None and config.agent is not None
+
+
+def remote_context() -> bool:
+    config = load_config()
+    agent = config.agent or {}
+    return config.owner is None and agent.get("transport") == "command" and agent.get("server_bound") is True
+
+
+def session_wait() -> bool:
+    gate = Path.home() / ".local/state/ai-link/wait-on"
+    session_id = os.environ.get(SESSION_ID_ENV, "")
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}", session_id):
+        return False
+    if not any((gate / name).is_file() for name in (session_id, "all")):
+        return False
+    if not remote_context():
+        return False
+    return Path((load_config().agent.get("command") or [""])[0]).name == "ssh"
+
+
+def auto_wait() -> bool:
+    try:
+        marshal_output = os.environ.get("AI_LINK_MARSHAL_OUTPUT")
+        if marshal_output == "pipe" or (
+            not marshal_output and stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
+        ):
+            return False
+        parent = str(os.getppid())
+        if marshal_output == "stream":
+            # Skip the Marshal process that relays stdout and stderr.
+            parent = subprocess.check_output(["ps", "-p", parent, "-o", "ppid="], text=True).strip()
+        grandparent = subprocess.check_output(["ps", "-p", parent, "-o", "ppid="], text=True).strip()
+        argv = shlex.split(subprocess.check_output(["ps", "-p", grandparent, "-o", "args="], text=True))
+        executable = argv[1] if Path(argv[0]).name in {"node", "nodejs"} else argv[0]
+        return Path(executable).name in {"claude", "claude-code"} or "/claude/versions/" in executable or (
+            Path(argv[0]).name in {"node", "nodejs"} and executable.endswith("/@anthropic-ai/claude-code/cli.js"))
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+
+
+def live_mark(value: dict) -> bool:
+    try:
+        if int(value.get("pid", 0)) <= 0:
+            return False
+        os.kill(int(value["pid"]), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def write_mark(path: Path, value: dict) -> None:
+    temporary = None
+    try:
+        for directory in (path.parent.parent.parent, path.parent.parent, path.parent):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            directory.chmod(0o700)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".mark-", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(value, stream)
+        os.replace(temporary, path)
+    except OSError as error:
+        die(f"cannot save the open task marker: {error}", 74)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def update_marks(task_id: str | None, *, remove: bool = False, request_id: str | None = None,
+                 result_id: str | None = None, waiting: bool = False, settled: bool = False, bind_wait: bool = False) -> float | None:
+    if not session_wait():
+        return
+    root = Path.home() / ".local/state/ai-link/open"
+    if not root.is_dir():
+        return
+    with (root / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _update_marks(task_id, remove=remove, request_id=request_id, result_id=result_id,
+                             waiting=waiting, settled=settled, bind_wait=bind_wait)
+
+
+def _update_marks(task_id, *, remove, request_id, result_id, waiting, settled, bind_wait):
+    nonce, created = remote_client_session(), []
+    for path in (Path.home() / ".local/state/ai-link/open").glob("*/areq-*"):
+        try:
+            value = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue  # Another session may be writing or removing its mark.
+        if not isinstance(value, dict) or (path.parent.name != os.environ[SESSION_ID_ENV] and value.get("client_session") != nonce):
+            continue
+        if not (task_id and value.get("task_id") == task_id) and not (request_id and value.get("request_id") == request_id):
+            continue
+        created.append(value.get("created_at", time.time()))
+        if remove:
+            if result_id not in value.get("previous_results", []):
+                path.unlink(missing_ok=True)
+        elif not live_mark(value) or value.get("pid") == os.getpid():
+            change = dict(pid=os.getpid(), waiting=True, settled=False, wait_id=uuid.uuid4().hex) if waiting or (bind_wait and not value.get("task_id")) else {}
+            write_mark(path, {**value, "task_id": task_id, **change, **({"settled": True} if settled else {})})
+    return min(created, default=None)
+
+
+def check_stalled(task: dict, seen: dict, submitted_at: float | None = None) -> None:
+    if not session_wait() or task["status"] not in {"preflighting", "queued", "running"}:
+        return
+    status, task_id = task["status"], task["task_id"]
+    if task_id not in seen or seen[task_id][0] != status:
+        seen[task_id] = (status, time.monotonic())
+        if status == "preflighting":
+            stamp = task.get("created_at") or task.get("updated_at")
+            started = parse_iso(stamp, "task status timestamp").timestamp() if stamp else submitted_at
+            if started is not None:
+                seen[task_id] = (status, seen[task_id][1] - max(0, time.time() - started))
+    limit = int(RUNNING_PROGRESS_LIMIT.total_seconds()) if status == "running" else 900
+    if time.monotonic() - seen[task_id][1] >= limit:
+        die(f"{task_id} stalled: {status} for at least {limit}s; exit 124; continue: alink watch {task_id}", 124)
+
+
+def guard_family_wait(child: dict, parent_cache: dict | None = None) -> None:
+    """Prove ancestry with bounded broker reads before synchronously waiting."""
+    parent_id = os.environ.get("AI_LINK_TASK_ID")
+    if not parent_id or child.get("status") in {"completed", "failed", "cancelled"}:
+        return
+    cache = parent_cache if parent_cache is not None else {}
+
+    def unproven(reason: str) -> None:
+        die(f"refusing to wait: ancestry is not proven ({reason}); continue the parent "
+            "and observe the target asynchronously", 69)
+
+    def read_ancestor(task_id: str) -> dict:
+        if task_id not in cache:
+            # Shared across all named targets in one polling pass, discarded
+            # before the next pass so resource ownership is checked afresh.
+            if len(cache) >= MAX_DESCENDANTS * MAX_DELEGATION_DEPTH + 1:
+                unproven("ancestor read limit reached")
+            try:
+                cache[task_id] = read_watched_task(task_id)
+            except (SystemExit, AiLinkError, OSError):
+                unproven(f"cannot read ancestor {task_id}")
+        summary = cache[task_id]
+        if not isinstance(summary, dict) or summary.get("task_id") != task_id:
+            unproven("invalid ancestor summary")
+        return summary
+
+    child_id = child.get("task_id")
+    if not isinstance(child_id, str) or not child_id.strip():
+        unproven("invalid target ID")
+    if "parent_task_id" not in child:
+        unproven("missing target parent link")
+    seen = {child_id}
+    chain = []
+    next_id = child.get("parent_task_id")
+    while next_id is not None:
+        if not isinstance(next_id, str) or not next_id.strip() or next_id in seen:
+            unproven("invalid or cyclic parent chain")
+        if len(chain) >= MAX_DELEGATION_DEPTH:
+            unproven("ancestor depth limit reached")
+        seen.add(next_id)
+        ancestor = read_ancestor(next_id)
+        if next_id != parent_id:
+            if "parent_task_id" not in ancestor:
+                unproven(f"missing parent link for ancestor {next_id}")
+            chain.append(ancestor)
+            next_id = ancestor.get("parent_task_id")
+            continue
+        try:
+            blocked = wait_would_deadlock(ancestor, child, ancestor_chain=chain)
+        except AiLinkError:
+            unproven("invalid parent chain")
+        if blocked:
+            reason = (f"this parent retains the provider slot of lane {ancestor['lane']} "
+                      "required by the descendant"
+                      if shares_pro_codex_pool(ancestor, child)
+                      else "this parent holds an overlapping write scope required by the descendant")
+            die(
+                f"refusing to wait: {reason}; continue the parent "
+                "and observe the descendant asynchronously",
+                69,
+            )
+        return
+
+
+def capture_watched_status(task_id: str, *, all_mine: bool = False) -> str:
+    """Reconnect observation only; never retry a submission or authority refusal."""
+    import contextlib
+    import io
+
+    next_notice = 0.0
+    deadline = time.monotonic() + 120
+    reconnecting = False
+    while True:
+        errors = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(errors):
+                response = capture(["agent-status", task_id, "--json", *(["--all-mine"] if all_mine else [])])
+        except SystemExit as error:
+            detail = errors.getvalue()
+            # Actual CLI AiLinkError is 65. Match one complete transport line,
+            # not arbitrary embedded text or permission/configuration failures.
+            reason = detail.strip().removeprefix("ai-link: agent broker is unavailable: ")
+            transient = error.code in (1, 2, 65, 69) and transport_unavailable(detail)
+            if not transient:
+                sys.stderr.write(detail)
+                raise
+            if time.monotonic() >= deadline:
+                die(f"could not read {task_id} for 120s; task status is unknown, "
+                    "this is not a task failure" + (f"; exit 69; continue: alink watch {task_id}" if session_wait() else ""), 69)
+            if time.monotonic() >= next_notice:
+                print(f"{task_id}: broker unavailable; reconnecting to the same task, "
+                      f"its execution status is unknown ({reason})", file=sys.stderr, flush=True)
+                next_notice = time.monotonic() + 30
+            reconnecting = True
+            time.sleep(family_poll_seconds())
+            continue
+        except BaseException:
+            sys.stderr.write(errors.getvalue())
+            raise
+        sys.stderr.write(errors.getvalue())
+        if reconnecting:
+            print(f"{task_id}: connection restored", file=sys.stderr, flush=True)
+        return response
+
+
+def family_poll_seconds() -> int:
+    agent = load_config().agent or {}
+    return 15 if agent.get("transport") == "command" and agent.get("server_bound") is True else 5
+
+
+def read_watched_task(task_id: str, *, all_mine: bool = False) -> dict:
+    try:
+        try:
+            response = json.loads(capture_watched_status(task_id, **({"all_mine": True} if all_mine else {})))
+            task = response["task"]
+            if response.get("refusal"):
+                task["refusal"] = response["refusal"]
+        except SystemExit as error:
+            if error.code in (1, 2):
+                die(f"could not read {task_id}; this is not a task failure", 69)
+            raise
+        if (task["task_id"] != task_id or not isinstance(task["status"], str)
+                or not isinstance(task["lane"], str) or not isinstance(task.get("questions", []), list)):
+            raise ValueError("invalid task summary")
+        for question in task.get("questions", []):
+            if not isinstance(question, dict) or any(not isinstance(question.get(k), str)
+                    for k in ("question_id", "kind", "text")):
+                raise ValueError("invalid question")
+        return task
+    except (ValueError, KeyError, TypeError):
+        die(f"malformed status response for {task_id}", 70)
+
+
+def watch_any_family(task_ids: list[str]) -> int:
+    """First change among explicitly named, individually authorized tasks."""
+    if not task_ids or any(not value.startswith("task-") for value in task_ids):
+        die("usage: alink watch-any TASK-ID [TASK-ID ...]", 64)
+    task_ids = list(dict.fromkeys(task_ids))
+    submitted = {task_id: update_marks(task_id, waiting=True) for task_id in task_ids}
+    previous = {}
+    seen = {}
+    while True:
+        parent_cache = {}
+        for task_id in task_ids:
+            task = read_watched_task(task_id)
+            check_stalled(task, seen, submitted[task_id])
+            update_marks(task_id, request_id=task.get("submission_request_id"), bind_wait=True)
+            signature = (task["status"], json.dumps(task.get("questions", []), sort_keys=True))
+            open_question = task["status"] == "waiting" and any(
+                q.get("answer") is None for q in task.get("questions", []))
+            settled = open_question or task["status"] in {"completed", "failed", "cancelled", "refused"}
+            if settled or (task_id in previous and signature != previous[task_id]):
+                update_marks(task_id, settled=settled)
+                print(f"{task_id}  {task['status']}  {task['lane']}", flush=True)
+                if session_wait():
+                    print(f"  read result: alink get {task_id}", flush=True)
+                if task["status"] == "refused":
+                    reason = " ".join("".join(c if c.isprintable() else " " for c in str(task.get("refusal") or "no reason was returned")).split())
+                    print(f"  refused: {reason}", flush=True)
+                    return 69
+                if open_question:
+                    for question in task.get("questions", []):
+                        if question.get("answer") is None:
+                            print(f"{question['question_id']} ({question['kind']}): {question['text']}", flush=True)
+                            print(f"  alink answer {task_id} {question['question_id']} 'ANSWER'", flush=True)
+                    return 2
+                if task["status"] in {"failed", "cancelled"}:
+                    if notice := task.get("cancellation_notice"):
+                        print(operator_text(notice), flush=True)
+                    print(f"  inspect: alink get {task_id}; recover: alink rescue {task_id} --output recovered.patch", flush=True)
+                    return 1
+                return 0 if task["status"] == "completed" else 3
+            guard_family_wait(task, parent_cache)
+            previous[task_id] = signature
+        time.sleep(family_poll_seconds())
+
+
+def watch_family(task_id: str, extra: list[str], *, all_mine: bool = False) -> int:
+    """Poll one authorized family member without opening the global ledger."""
+    if extra:
+        die("managed alink watch accepts only one task id")
+    submitted_at = update_marks(task_id, waiting=True)
+    child = (read_watched_task(task_id, all_mine=True) if all_mine else read_watched_task(task_id))
+    seen = {}
+    while True:
+        response = {"task": child}
+        task = response["task"]
+        check_stalled(task, seen, submitted_at)
+        update_marks(task_id, request_id=task.get("submission_request_id"), bind_wait=True)
+        print(f"{task['task_id']}  {task['status']}  {task['lane']}", flush=True)
+        if session_wait() and (task["status"] in {"completed", "failed", "cancelled", "refused"} or
+                task["status"] == "waiting" and any(q.get("answer") is None for q in task.get("questions", []))):
+            update_marks(task_id, settled=True)
+            print(f"  read result: alink get {task_id}", flush=True)
+        if task["status"] == "refused":
+            reason = " ".join("".join(c if c.isprintable() else " " for c in str(task.get("refusal") or "no reason was returned")).split())
+            print(operator_text(f"  refused: {reason}"), flush=True)
+            return 69
+        if task["status"] == "waiting" and any(q.get("answer") is None for q in task.get("questions", [])):
+            for question in task.get("questions", []):
+                if question.get("answer") is None:
+                    print(f"{question['question_id']} ({question['kind']}): {question['text']}", flush=True)
+                    print(f"  alink answer {task_id} {question['question_id']} 'ANSWER'", flush=True)
+            return 2  # Waiting for an answer is neither failure nor completion.
+        if task["status"] in {"completed", "failed", "cancelled"}:
+            if notice := task.get("cancellation_notice"):
+                print(operator_text(notice), flush=True)
+            if task["status"] == "failed":
+                print(f"  read failure: alink get {task_id}")
+                print(f"  recover saved work without rerunning: alink rescue {task_id} --output recovered.patch")
+            return 0 if task["status"] == "completed" else 1
+        guard_family_wait(task)
+        time.sleep(family_poll_seconds())
+        child = (read_watched_task(task_id, all_mine=True) if all_mine else read_watched_task(task_id))
+
+
+def rescue(task_id: str, output: str) -> int:
+    """Fetch an existing task-bound patch through the caller's normal authority."""
+    if agent_context():
+        task = json.loads(capture(["agent-rescue", task_id, "--json"]))["task"]
+        if task["status"] == "REMOTE_TERMINAL_TRANSFER_PENDING":
+            print("Повторная доставка той же попытки поставлена в очередь, модель не запускается. "
+                  "Дождитесь alink watch и повторите alink rescue для скачивания патча.")
+            return 75
+    response = json.loads(capture([
+        "agent-artifacts" if agent_context() else "get", task_id, "--json",
+    ]))
+    result = response.get("result", response)
+    paths = {item["path"] for item in result.get("artifacts", [])}
+    selected = next((name for name in (
+        "result.patch", "preserved-work.patch", "rejected-result.patch",
+    ) if name in paths), None)
+    if selected is None:
+        die("У этого результата нет сохранённого патча. Новая модель не запускалась; "
+            "проверьте статус доставки через alink watch и причину через alink get.", 69)
+    code = run_cli([
+        "artifact", task_id, result["result_id"], selected, "--output", output,
+    ])
+    if code == 0:
+        print("Патч получен без запуска модели. Автоматически не применён.")
+        if selected != "result.patch":
+            print("Это аварийная копия, не проверенный результат: проверьте базу, scope и тесты.")
+    return code
+
+
+# ---------------------------------------------------------------------------
+# leave
+# ---------------------------------------------------------------------------
+
+
+def read_checkpoint(path: str | None) -> bytes:
+    if path:
+        return Path(path).expanduser().read_bytes()
+    if sys.stdin.isatty():
+        die(
+            "leave reads a checkpoint on stdin or from --file: describe the goal, "
+            "what is done, what remains and the next step"
+        )
+    return sys.stdin.buffer.read()
+
+
+def working_state(root: Path, base: str) -> tuple[bytes, list[str]]:
+    """The uncommitted work, as a patch and a list of untracked paths."""
+    patch = subprocess.run(  # noqa: S603 - argv list, shell=False
+        ["git", "-C", str(root), "diff", "--binary", "--no-color", base],
+        capture_output=True,
+        check=False,
+    )
+    if patch.returncode:
+        die(f"cannot read the uncommitted diff: {patch.stderr.decode('utf-8', 'replace')[:400]}", 69)
+    listed = git(
+        "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"
+    ).split("\0")
+    return patch.stdout, [entry for entry in listed if entry]
+
+
+def leave(extra: list[str]) -> int:
+    """Hand the current session's work to a durable Codex task."""
+    file_argument = None
+    if "--file" in extra:
+        index = extra.index("--file")
+        file_argument = extra[index + 1] if index + 1 < len(extra) else None
+        del extra[index : index + 2]
+
+    repo, host, root = here()
+    document = read_checkpoint(file_argument)
+    checkpoint = parse_checkpoint(document)
+
+    head = git("-C", str(root), "rev-parse", "HEAD").strip()
+    branch = git("-C", str(root), "rev-parse", "--abbrev-ref", "HEAD").strip()
+    if checkpoint.repo != repo:
+        die(f"the checkpoint names {checkpoint.repo}, but this directory is {repo}")
+    if checkpoint.head_sha != head:
+        die(
+            f"the checkpoint was written at {checkpoint.head_sha[:12]} and the "
+            f"repository is now at {head[:12]}; write a fresh one"
+        )
+
+    patch, untracked = working_state(root, checkpoint.base_sha)
+    bundle = collect_bundle(
+        repo_path=root, base_sha=checkpoint.base_sha, patch=patch, untracked_paths=untracked
+    )
+    prompt = checkpoint.prompt()
+    if not bundle.is_empty:
+        prompt += (
+            f"\n# Working tree\nUncommitted work travels with this task: a "
+            f"{bundle.summary()['patch_bytes']} byte patch against {checkpoint.base_sha} "
+            f"and {len(bundle.untracked)} untracked file(s). It is applied in your "
+            "isolated worktree before you start. Nothing was committed for you.\n"
+        )
+
+    request_id = new_request_id()
+    task_id = "task-" + str(uuid.UUID(request_id.removeprefix("req-")))
+    archive = build_handoff_archive(task_id=task_id, checkpoint=checkpoint, bundle=bundle)
+    client = build_owner_client()
+    run = requested_run(
+        extra,
+        f"semantic handoff of {repo} at {checkpoint.base_sha[:12]} to {lane_for('codex', CODEX_HOST)}",
+        owner=client is not None,
+    )
+    submit_extra = [*extra]
+    if run:
+        submit_extra.append("--approve")
+    local = load_config()
+    if client is None and local.control.get("backend") == "local-ledger":
+        # Development-only provenance: the local Codex session proposes the
+        # handoff but still cannot authorize it. Installed client identities
+        # are root-configured and never take this branch.
+        submit_extra += ["--actor", "codex"]
+    captured = capture(
+        [
+            "submit",
+            "--mode",
+            "implement",
+            "--repo",
+            repo,
+            "--target-agent",
+            "codex",
+            "--target-host",
+            CODEX_HOST,
+            "--source-host",
+            host,
+            "--base-sha",
+            checkpoint.base_sha,
+            "--prompt",
+            prompt,
+            "--source-path",
+            str(root),
+            "--handoff-expected-sha256",
+            archive.blob_sha256,
+            "--request-id",
+            request_id,
+            "--task-id",
+            task_id,
+            "--json",
+            *submit_extra,
+        ]
+    )
+    task = json.loads(captured)
+    if task["task_id"] != task_id:
+        die("owner authority returned a task id different from the signed request", 70)
+    if client is None:
+        # Development-only local ledger compatibility. Production owner mode
+        # always uploads the archive through the signed owner ingress below.
+        store_bundle(task_id, bundle, handoff_metadata(checkpoint, bundle))
+    else:
+        state_response = client.call("status", {"task_id": task_id})
+        if not state_response.ok:
+            die(state_response.error or "cannot read durable task before handoff upload", 69)
+        state = json.loads(state_response.body.decode("utf-8"))
+        upload = client.call(
+            "upload_handoff",
+            {
+                "task_id": task_id,
+                "packet_sha256": state["packet_sha256"],
+                "expected_seq": state["last_seq"],
+                "expected_status": state["status"],
+                "blob_sha256": archive.blob_sha256,
+                "bundle_sha256": archive.bundle_sha256,
+                "tree_sha256": archive.tree_sha256,
+                "base_sha": checkpoint.base_sha,
+                "checkpoint_sha256": archive.checkpoint_sha256,
+                "source_head_sha": checkpoint.head_sha,
+                "source_branch": checkpoint.branch,
+                "repository": repo,
+            },
+            body=archive.data,
+            content_type="application/vnd.ai-link.handoff+json",
+        )
+        if not upload.ok:
+            die(upload.error or "durable handoff upload failed", 69)
+
+    print(f"{task['task_id']}  {task['status']}  {task['lane']}  (semantic handoff)")
+    print(f"  from {branch} at {head[:12]}, base {checkpoint.base_sha[:12]}")
+    if not bundle.is_empty:
+        summary = bundle.summary()
+        print(
+            f"  carrying {summary['patch_bytes']} bytes of uncommitted changes and "
+            f"{summary['untracked_files']} untracked file(s)"
+        )
+    # The leaving session prepared this; only the owner can hand it over. stdin
+    # is the checkpoint, so there is nothing to prompt on and nothing to guess.
+    if run:
+        print("  handoff and exact owner authorization are durable; it will queue after target preflight")
+    else:
+        print("  handoff uploaded durably. Approve when target preflight is ready:")
+        print(f"  marshal approve {task['task_id']} --sha {task['packet_sha256']}")
+    return 0
+
+
+def store_bundle(task_id: str, bundle, metadata: dict) -> None:
+    """Keep the payload beside the task, never inside the ledger."""
+    from ai_link.handoff import bundle_bytes
+    from ai_link.ledger import Store
+    from ai_link.util import secure_dir
+
+    store = Store()
+    directory = secure_dir(store.root / "handoffs" / task_id)
+    descriptor = os.open(
+        directory / "bundle.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        os.write(descriptor, bundle_bytes(bundle))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    (directory / "handoff.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+
+
+def dispatch(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    verb, *rest = argv
+    delimiter = rest.index("--") if "--" in rest else len(rest)
+    selectors = {"--astra": "astra62", "--sol": "sol62", "--sol61": "sol61", "--astra6": "astra", "--terra": "terra61", "--luna": "luna6", "--sol6": "sol6", "--terra56": "terra"}
+    selected = [token for token in rest[:delimiter] if token in selectors]
+    if selected:
+        if len(selected) != 1:
+            die("model selector accepts exactly one occurrence")
+        selector = selected[0]
+        fixed = [token for index, token in enumerate(rest) if index != rest.index(selector)]
+        option_start = 1 if verb in {"codex", "codex-implement"} else 2 if verb in {"consult", "delegate"} else -1
+        if option_start < 0 or len(fixed) < option_start:
+            die("model selector is available only for Codex tasks")
+        if verb in {"consult", "delegate"} and fixed[0] != "codex":
+            die("model selector is available only for Codex tasks")
+        # Only the options before `--` are ours to read or extend; whatever
+        # follows the delimiter belongs to the task and is passed untouched.
+        end = fixed.index("--") if "--" in fixed else len(fixed)
+        extra = fixed[option_start:end]
+        if any(token == "--execution-profile" or token.startswith("--execution-profile=") for token in extra):
+            die("model selector cannot be combined with --execution-profile")
+        if not any(token == "--scope" or token.startswith("--scope=") for token in extra):
+            die("Модель: укажи границы задачи через --scope")
+        rest = [
+            *fixed[:option_start], *extra, "--execution-profile",
+            selectors[selector] + ("-apply-v1" if verb in {"delegate", "codex-implement"} else "-investigate-v1"),
+            *fixed[end:],
+        ]
+
+    if verb in ALIASES:
+        if not rest or rest[0].startswith("-"):
+            die(f'usage: alink {verb} "what you want done"')
+        return submit_alias(verb, rest[0], rest[1:])
+    if verb in ("consult", "delegate"):
+        if len(rest) < 2 or rest[0].startswith("-") or rest[1].startswith("-"):
+            die(f'usage: alink {verb} AGENT "what you want done"')
+        return submit_named(verb, rest[0], rest[1], rest[2:])
+    if verb == "children":
+        if not rest or rest[0].startswith("-"):
+            die("usage: alink children TASK-ID")
+        if agent_context():
+            return run_cli(["agent-children", *rest])
+        return run_cli(["children", *rest])
+    if verb == "leave":
+        return leave(rest)
+    if verb in {"list", "find"}:
+        if (verb == "find" and not os.environ.get("AI_LINK_TASK_ID")
+                and agent_context() and any(t.split("=", 1)[0] == "--dedupe-key" for t in rest)
+                and not any(t.split("=", 1)[0] == "--repo" for t in rest)):
+            # A manual session can own roots in several repositories. Outside
+            # a known checkout, discovery still returns all authorized matches.
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(AiLinkError, OSError, SystemExit):
+                repo, _, _ = here()
+                rest = [*rest, "--repo", repo]
+        if verb == "find" and session_wait() and any(token == "--request-id" or token.startswith("--request-id=") for token in rest):
+            parent = os.environ.get("AI_LINK_TASK_ID")
+            response = capture(["agent-children", *([parent, "--recursive"] if parent else []), *rest, "--json"])
+            children = json.loads(response)["children"]
+            if not children:
+                request_id = next(token.split("=", 1)[1] if "=" in token else rest[index + 1] for index, token in enumerate(rest) if token.startswith("--request-id"))
+                update_marks(None, remove=True, request_id=request_id)
+            for child in children:
+                update_marks(child["task_id"], request_id=child.get("submission_request_id"))
+            print(response, end="" if response.endswith("\n") else "\n")
+            return 0
+        if agent_context():
+            task_id = os.environ.get("AI_LINK_TASK_ID")
+            if not task_id:
+                return run_cli(["agent-children", *rest])
+            return run_cli(["agent-children", task_id, "--recursive", *rest])
+        if verb == "find":
+            die("alink find is for a task session; owner inventory: marshal status", 64)
+        return run_cli(["status", *rest])
+    if verb == "stuck":
+        return run_cli(["stuck", *rest])
+    if verb == "watch-any":
+        if not agent_context():
+            die("alink watch-any currently uses the agent task-family interface", 64)
+        return watch_any_family(rest)
+    if verb == "watch":
+        if not rest:
+            die("usage: alink watch TASK-ID")
+        if agent_context():
+            return watch_family(rest[0], rest[1:])
+        return run_cli(["follow", *rest])
+    if verb == "get":
+        if not rest:
+            die("usage: alink get TASK-ID")
+        if agent_context():
+            return run_cli(["agent-get", *rest])
+        return run_cli(["get", *rest])
+    if verb == "answer":
+        return run_cli(["answer", *argv[1:]])
+    if verb in {"tell", "messages", "interrupt"}:
+        if not rest:
+            die(f"usage: alink {verb} TASK-ID" + (' "TEXT" or --file FILE' if verb == "tell" else ""))
+        return run_cli([("agent-" if agent_context() else "") + verb, *rest])
+    if verb == "rescue":
+        if len(rest) != 3 or rest[1] != "--output" or rest[0].startswith("-"):
+            die("usage: alink rescue TASK-ID --output FILE")
+        return rescue(rest[0], rest[2])
+    if verb == "cancel":
+        if not rest:
+            die("usage: alink cancel TASK-ID")
+        return run_cli(["agent-cancel" if agent_context() else "cancel", *rest])
+    if verb == "approve":
+        if not rest:
+            die("usage: alink approve TASK-ID")
+        return approve(rest[0])
+    die(f"unknown command: {verb}\n\n{USAGE}")
+    return 64
+
+
+def main(argv: list[str]) -> int:
+    if not session_wait() or len(argv) < 2 or argv[0] not in {"get", "cancel", "rescue", "answer"}:
+        return dispatch(argv)
+    verb, task_id = argv[:2]
+    parsed = build_parser().parse_args(["agent-get" if verb == "get" else verb, *argv[1:]]) if verb in {"get", "answer"} else None
+    status_options = {"all_mine": True} if parsed and parsed.all_mine else {}
+    task = read_watched_task(task_id, **status_options) if parsed else None
+    result_id = (parsed.result_id or (task.get("results") or [{}])[-1].get("result_id")) if verb == "get" else None
+    if verb == "get" and result_id and not parsed.result_id:
+        argv = [*argv, "--result-id", result_id]
+    mark = None
+    if verb == "answer" and not any(q.get("question_id") == parsed.question and q.get("answer") is not None
+                                    for q in task.get("questions", [])):
+        request_id = new_agent_request_id()
+        mark = Path.home() / ".local/state/ai-link/open" / os.environ[SESSION_ID_ENV] / request_id
+        write_mark(mark, dict(request_id=request_id, task_id=task_id, repo=task.get("repo") or "unknown",
+                              pid=os.getpid(), waiting=False, previous_results=[item["result_id"] for item in task.get("results", [])],
+                              created_at=time.time(), client_session=remote_client_session()))
+    errors = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(errors):
+            code = dispatch(argv)
+    finally:
+        sys.stderr.write(errors.getvalue())
+    if mark is not None and code and definitive_refusal(errors.getvalue()):
+        mark.unlink(missing_ok=True)
+    partial = verb == "get" and parsed.part is not None
+    if code and verb == "get" and not partial and not parsed.result_id and not task.get("results"):
+        task = read_watched_task(task_id, **status_options)
+        if task["status"] in {"completed", "failed", "cancelled", "refused"} and not task.get("results"):
+            print(f"{task_id} {task['status']}: {task.get('refusal') or task.get('cancellation_notice') or task.get('failure') or 'task has no persisted result'}")
+            update_marks(task_id, remove=True, request_id=task.get("submission_request_id"))
+    if code == 0:
+        if verb == "answer":
+            print(task_id, flush=True)
+            return watch_family(task_id, [], **status_options) if auto_wait() else 0
+        if not partial and (verb != "get" or (result_id and (task["status"] in {"completed", "failed", "cancelled", "refused"} or
+                task["status"] == "waiting" and any(q.get("answer") is None for q in task.get("questions", []))))):
+            update_marks(task_id, remove=True, request_id=task.get("submission_request_id") if task else None, result_id=result_id)
+    return code
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (AiLinkError, UsageError) as error:
+        print(operator_text(f"Fleet Marshal: {error}"), file=sys.stderr)
+        raise SystemExit(getattr(error, "exit_code", 65))
+    except KeyboardInterrupt:  # pragma: no cover - interactive
+        raise SystemExit(130)

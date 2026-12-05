@@ -1,0 +1,10 @@
+{
+  "host": "linux-node",
+  "claude_user": "ai-claude",
+  "grok_user": "ai-grok",
+  "review_user": "ai-review",
+  "claude_home": "/srv/ai-link/providers/claude",
+  "grok_home": "/srv/ai-link/providers/grok",
+  "review_home": "/srv/ai-link/providers/review",
+  "session_cli": "/usr/local/bin/provider-session"
+}

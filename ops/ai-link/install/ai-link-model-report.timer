@@ -1,0 +1,10 @@
+[Unit]
+Description=AI-Link model usage report schedule
+
+[Timer]
+OnCalendar=*-*-* 04:10:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

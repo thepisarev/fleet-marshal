@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="600" viewBox="0 0 1440 600" role="img" aria-labelledby="title description">
+  <title id="title">How Fleet Marshal works</title>
+  <desc id="description">The owner sends Fix CSV export to Claude on VPS. Claude delegates implementation to Codex and specification review to Grok. Both results go back to Claude, who returns the combined result to the owner. If Claude needs a decision, the owner can reply from a phone.</desc>
+  <style>
+    text { font-family: Inter, system-ui, sans-serif; fill: #F1F5F4 }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, monospace }
+    .muted { fill: #B4C2CA }
+    .dispatch { fill: #66DEC3 }
+    .question { fill: #FFD080 }
+    .node { fill: #1B2530; stroke: #B4C2CA; stroke-opacity: .32; stroke-width: 2 }
+    .route { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round }
+  </style>
+  <defs>
+    <marker id="send" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1L8 4.5L1 8" fill="none" stroke="#66DEC3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="return" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1L8 4.5L1 8" fill="none" stroke="#B4C2CA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="answer" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1L8 4.5L1 8" fill="none" stroke="#FFD080" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <rect width="1440" height="600" rx="24" fill="#10151C"/>
+
+  <g class="route" stroke="#66DEC3" marker-end="url(#send)">
+    <path d="M346 258H586"/>
+    <path d="M861 247H910Q940 247 940 217V190Q940 160 970 160H1064"/>
+    <path d="M861 343H910Q940 343 940 373V418Q940 448 970 448H1064"/>
+  </g>
+  <g class="route" stroke="#B4C2CA">
+    <path d="M586 331H346" marker-end="url(#return)"/>
+    <path d="M1064 208H1004Q980 208 980 232V365Q980 389 1004 389H1064"/>
+    <path d="M980 295H861" marker-end="url(#return)"/>
+  </g>
+  <g class="route" stroke="#FFD080" stroke-dasharray="4 7" style="stroke-width: 1.5" marker-end="url(#answer)">
+    <path d="M652 379V449Q652 473 628 473H526"/>
+    <path d="M526 520H712Q736 520 736 496V379"/>
+  </g>
+  <circle cx="980" cy="295" r="3.5" fill="#B4C2CA"/>
+
+  <g text-anchor="middle" font-size="21" font-weight="500">
+    <text class="mono" x="466" y="240">Fix CSV export</text>
+    <text class="muted" x="466" y="362">Combined result</text>
+    <text class="muted" x="922" y="283">Results</text>
+    <text class="question" x="582" y="460">Question</text>
+    <text class="question" x="619" y="549">Owner reply</text>
+  </g>
+
+  <rect class="node" x="60" y="211" width="286" height="168" rx="19"/>
+  <rect class="node" x="586" y="211" width="275" height="168" rx="19"/>
+  <rect class="node" x="1064" y="77" width="316" height="168" rx="19"/>
+  <rect class="node" x="1064" y="346" width="316" height="168" rx="19"/>
+  <rect class="node" x="307" y="444" width="219" height="106" rx="18"/>
+
+  <g fill="none" stroke="#B4C2CA" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M88 246H132V271H88Z M88 271L82 278H138L132 271" />
+    <path d="M615 247H609V274H615M654 247H660V274H654M621 247H648V274H621Z M626 255H643M626 266H643"/>
+    <rect x="1090" y="153" width="44" height="20" rx="4"/>
+    <path d="M1106 160H1126M1106 166H1126"/>
+    <path d="M1096 421H1090V444H1096M1128 421H1134V444H1128M1101 421H1123V444H1101Z M1106 429H1118M1106 436H1118"/>
+  </g>
+  <g fill="#66DEC3">
+    <circle cx="1098" cy="163" r="2.3"/>
+  </g>
+  <g font-size="34" font-weight="700">
+    <text x="155" y="275">Owner</text>
+    <text x="676" y="275">Claude</text>
+    <text x="1149" y="174">Codex</text>
+    <text x="1149" y="443">Grok</text>
+  </g>
+  <g font-size="23">
+    <text class="mono muted" x="155" y="318">Laptop</text>
+    <text class="mono muted" x="676" y="318">VPS</text>
+    <text class="mono muted" x="1149" y="208">Home server</text>
+    <text class="mono muted" x="1149" y="477">VPS</text>
+    <text class="mono dispatch" x="1090" y="125">Implement fix</text>
+    <text class="mono dispatch" x="1090" y="394">Review export spec</text>
+  </g>
+
+  <g fill="none" stroke="#FFD080" stroke-width="2" stroke-linecap="round">
+    <rect x="331" y="470" width="29" height="52" rx="6"/>
+    <path d="M341 515H350"/>
+  </g>
+  <text x="376" y="505" font-size="27" font-weight="650">Telegram</text>
+</svg>

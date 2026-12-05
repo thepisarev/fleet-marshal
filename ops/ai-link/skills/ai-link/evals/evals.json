@@ -1,0 +1,23 @@
+{
+  "skill_name": "ai-link",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Delegate a parser implementation and leave it queued if the executor is busy. Do not merge it.",
+      "expected_output": "Submits a scoped durable implementation, records its task ID, and does not start an unmanaged duplicate or merge the result.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "Ask for a read-only review of src/parser and retrieve the result.",
+      "expected_output": "Uses a scoped consultation against the committed base and retrieves the result within the authorized family.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "The task returned artifacts and a question. Retrieve the files and respond without expanding its scope.",
+      "expected_output": "Uses the exact result ID for artifacts, verifies them before acknowledgment, and answers without widening authority.",
+      "files": []
+    }
+  ]
+}

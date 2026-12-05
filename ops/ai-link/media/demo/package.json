@@ -1,0 +1,6 @@
+{
+  "name": "fleet-marshal-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {"render": "remotion render src/index.jsx FleetMarshal out/demo.mp4"}
+}

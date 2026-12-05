@@ -1,0 +1,72 @@
+{
+  "schema_version": 2,
+  "generation": 1,
+  "nodes": {
+    "coordinator": {
+      "platform": "linux",
+      "agents": {
+        "claude": {
+          "description": "Claude Code on the coordinator",
+          "node_id": "nd-00000000000000000000000000000075",
+          "capacity": 4,
+          "state": "disabled",
+          "authority_epoch": 1,
+          "instance_id": "in-00000000000000000000000000000075",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "local",
+              "endpoint": "coordinator-local",
+              "preference": 1
+            }
+          },
+          "default_route": "primary"
+        }
+      }
+    },
+    "mac-node": {
+      "platform": "darwin",
+      "agents": {
+        "codex": {
+          "description": "Mac node with a capability-gated Codex executor",
+          "node_id": "nd-00000000000000000000000000000076",
+          "capacity": 1,
+          "state": "disabled",
+          "authority_epoch": 1,
+          "instance_id": "in-00000000000000000000000000000076",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "ssh",
+              "endpoint": "mac-node-direct",
+              "preference": 1
+            }
+          },
+          "default_route": "primary"
+        }
+      }
+    },
+    "linux-node": {
+      "platform": "linux",
+      "agents": {
+        "codex": {
+          "description": "Linux node with a capability-gated Codex executor",
+          "node_id": "nd-00000000000000000000000000000078",
+          "capacity": 1,
+          "state": "disabled",
+          "authority_epoch": 1,
+          "instance_id": "in-00000000000000000000000000000078",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "ssh",
+              "endpoint": "linux-node-ssh",
+              "preference": 1
+            }
+          },
+          "default_route": "primary"
+        }
+      }
+    }
+  }
+}

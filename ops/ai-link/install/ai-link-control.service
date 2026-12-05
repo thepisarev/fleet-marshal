@@ -1,0 +1,56 @@
+[Unit]
+Description=Fleet Marshal coordinator (task authority)
+Documentation=file:///usr/local/share/doc/ai-link/SECURITY.md
+After=network.target systemd-tmpfiles-setup.service
+
+[Service]
+# Bound glibc arena retention after full-history JSON/projection requests.
+# This releases unused heap pages; it does not cap work or discard task state.
+Environment=MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072
+Type=notify
+# A cold first start builds new indexes and the projection before READY.
+TimeoutStartSec=600
+User=ai-link-control
+# State created by SQLite inherits this private primary group. The raw and
+# family sockets are explicitly chowned to their separate client groups after
+# bind; neither socket group becomes the database/WAL/SHM group by accident.
+Group=ai-link-control
+SupplementaryGroups=ai-link-control-client ai-link ai-link-agent
+# --roles is not optional in a real deployment: without it every caller that can
+# reach the socket holds owner rights, including approval. The service refuses to
+# start if the map is unreadable or names an account that does not exist.
+ExecStart=/usr/bin/python3 /usr/local/lib/ai-link/controld.py --socket /run/ai-link/control.sock --socket-group ai-link-control-client --agent-socket /run/ai-link/agent.sock --agent-capability-key /etc/ai-link/agent-capability.key --agent-group ai-link-agent --review-result-root /var/lib/ai-link-review-contexts --store /var/lib/ai-link/control.sqlite3 --roles /etc/ai-link/roles.json --registry /etc/ai-link/registry.json --deployment-profile /etc/ai-link/deployment.json --remote-keys /etc/ai-link/remote-signing-keys --inventory /etc/ai-link/inventory.json --node-state-dir /var/lib/ai-link
+# Remove the daemon's sockets after it exits, including when killed by systemd.
+ExecStopPost=/usr/bin/rm -f -- /run/ai-link/control.sock /run/ai-link/agent.sock
+StateDirectory=ai-link
+StateDirectoryMode=0751
+UMask=0007
+Restart=always
+RestartSec=2
+
+# The authority must not be reachable through anything but its socket.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/ai-link /var/lib/ai-link-review-contexts /run/ai-link
+TasksMax=64
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

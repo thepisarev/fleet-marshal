@@ -1,0 +1,1106 @@
+#!/usr/bin/env python3
+"""Bounded, process-fenced provider capacity leases for a worker host.
+
+The pool is shared by AI-Link Codex and the legacy heavy worker/review path.
+It limits provider processes without making unrelated tasks mutually exclusive.
+Health/status only reads; claims reclaim dead owners and their recorded children.
+Lease directories are reclaimed while claiming or explicitly cancelling.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import stat
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+
+# Standalone entry points share this bootstrap before any adjacent code can run.
+def private_settings(path, role, entry, public_validator=None):
+    anchor = Path("/")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(anchor, directory_flags)
+    try:
+        for part in (*path.parent.relative_to(anchor).parts, None):
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("unsafe installation directory")
+            if part is not None:
+                if part == "..":
+                    raise ValueError("invalid installation directory")
+                child = os.open(part, directory_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+
+        def read_file(name, limit, exact_mode=True):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                mode = stat.S_IMODE(info.st_mode)
+                if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or mode & 0o022
+                        or (exact_mode and mode != 0o644)
+                        or info.st_nlink != 1 or info.st_size > limit):
+                    raise ValueError("unsafe installation file: " + name)
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("oversized installation file: " + name)
+                return data
+        if public_validator is not None:
+            return public_validator(read_file(path.name, 16384, exact_mode=False)), {}
+        reader = {"__name__": "worker_profile"}
+        exec(compile(read_file("worker-profile.py", 65536), "worker-profile.py", "exec"), reader)
+        return reader["settings_for"](read_file(path.name, 16384), role, entry)
+    finally:
+        os.close(fd)
+
+
+ENDPOINT_PROFILE = Path("/usr/local/libexec/ai-link/ai-link-codex-task.json")
+SYSTEM_PROFILE_LIMIT = None
+entry = Path(__file__).absolute()
+system_profile = SYSTEM_PROFILE_LIMIT is not None and entry == ENDPOINT_PROFILE.with_name("codex-provider-capacity")
+if system_profile:
+    ENDPOINT_PROFILE = ENDPOINT_PROFILE.with_name("ai-link-codex-linux-task.json")
+PROFILE = {}
+if system_profile or str(entry).endswith("/.local/libexec/codex-provider-capacity"):
+    PROFILE, _ = private_settings(ENDPOINT_PROFILE, "capacity_helper", entry)
+
+DEFAULT_LIMIT = 8
+PRESSURE_RECOVERY_SECONDS = 10.0
+PRESSURE_SAMPLE_SECONDS = 1.0
+MAX_LIMIT = 16
+# Space waiting claims to avoid a burst of provider processes.
+START_SPACING_SECONDS = 3.0
+CLEANUP_SECONDS = 6.0
+TERM_SECONDS = 1.0
+MAX_CLEANUP_EVENTS = 100
+MAX_POLL_SECONDS = 5.0
+OWNER_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,200}$")
+
+
+def die(message: str, code: int = 64) -> "NoReturn":
+    print(f"ai-link-provider-capacity: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def configured_limit() -> int:
+    if system_profile:
+        return SYSTEM_PROFILE_LIMIT
+    override = None if PROFILE else os.environ.get("AI_LINK_PROVIDER_CAPACITY_LIMIT")
+    if "capacity_config" in PROFILE:
+        config = Path(PROFILE["capacity_config"])
+    else:
+        config = configured_path("AI_LINK_PROVIDER_CAPACITY_CONFIG",
+                                 capacity_home() / ".config/ai-link/provider-capacity")
+    raw = override
+    if raw is None and config.exists():
+        try:
+            raw = config.read_text(encoding="ascii").strip()
+        except OSError as error:
+            die(f"cannot read process limit: {error}", 70)
+    if raw is None or raw == "":
+        return DEFAULT_LIMIT
+    if not raw.isdigit() or not 1 <= int(raw) <= MAX_LIMIT:
+        die(f"process limit must be an integer from 1 to {MAX_LIMIT}", 70)
+    return int(raw)
+
+
+def pool_root() -> Path:
+    if "capacity_root" in PROFILE:
+        return Path(PROFILE["capacity_root"])
+    return configured_path("AI_LINK_PROVIDER_CAPACITY_ROOT",
+                           capacity_home() / ".local/share/ai-link/provider-capacity")
+
+
+def capacity_home() -> Path:
+    """The logged-in account home, preserved across a worker HOME sandbox."""
+    return configured_path("AI_LINK_PROVIDER_CAPACITY_HOME", Path.home())
+
+
+def configured_path(name: str, default: Path) -> Path:
+    override = os.environ.get(name)
+    path = Path(override) if override else default
+    if not path.is_absolute() or ".." in path.parts:
+        die(f"{name} must be an absolute path without parent traversal")
+    return path
+
+
+def boot_identity(deadline=None) -> str:
+    proc = Path("/proc/sys/kernel/random/boot_id")
+    if proc.is_file():
+        return proc.read_text(encoding="ascii").strip()
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=min(5, max(.001, deadline - time.monotonic())) if deadline else 5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        die("cannot identify host boot", 70)
+    if result.returncode != 0 or not result.stdout.strip():
+        die("cannot identify host boot", 70)
+    return hashlib.sha256(result.stdout.strip()).hexdigest()
+
+
+class CensusUnavailable(RuntimeError):
+    pass
+
+
+def process_table(deadline: float | None = None, *, parents=None) -> dict[int, tuple[int, str, str, bool]]:
+    """One census per locked pass; a failed census never authorizes cleanup."""
+    timeout = min(5, max(.001, deadline - time.monotonic())) if deadline else 5
+    columns = "pid=,pgid=,stat=,lstart=" if parents is None else "pid=,ppid=,pgid=,stat=,lstart="
+    try:
+        result = subprocess.run(["/bin/ps", "-axo", columns],
+                                capture_output=True, text=True, timeout=timeout,
+                                env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CensusUnavailable("process census unavailable; preserving leases") from error
+    if result.returncode:
+        raise CensusUnavailable("process census unavailable; preserving leases")
+    table = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 3 if parents is None else 4)
+        if parents is not None:
+            if len(fields) != 5 or not fields[0].isdigit() or not fields[1].isdigit():
+                continue
+            parents[int(fields[0])] = int(fields.pop(1))
+        if len(fields) == 4 and fields[0].isdigit() and fields[1].isdigit():
+            started = fields[3].strip()  # ps pads lstart; identities hash the bare text
+            table[int(fields[0])] = (int(fields[1]), hashlib.sha256(started.encode()).hexdigest(),
+                                     started, not fields[2].startswith("Z"))
+    return table
+
+
+def targeted_start(pid: int, deadline: float) -> str:
+    """Match the census birth format without scanning the host."""
+    if pid <= 1:
+        return ""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return ""
+    except PermissionError:
+        pass
+    try:
+        result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat=,lstart="],
+                                capture_output=True, text=True, env=dict(os.environ, LC_ALL="C"),
+                                timeout=min(5, max(.001, deadline - time.monotonic())))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CensusUnavailable("process identity unavailable") from error
+    if result.returncode or not result.stdout.strip():
+        # Only a confirmed exit is evidence that the PID disappeared.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return ""
+        except PermissionError:
+            pass
+        raise CensusUnavailable("process identity unavailable")
+    fields = result.stdout.strip().split(None, 1)
+    if len(fields) != 2:
+        raise CensusUnavailable("process identity unavailable")
+    return "" if fields[0].startswith("Z") else hashlib.sha256(fields[1].encode()).hexdigest()
+
+
+def process_start(pid: int, table=None) -> str:
+    row = (process_table() if table is None else table).get(pid)
+    return row[1] if row and row[3] else ""
+
+
+def read_field(slot: Path, name: str) -> str:
+    try:
+        path = slot / name
+        info = path.lstat()
+        if not path.is_file() or path.is_symlink() or info.st_nlink != 1:
+            return ""
+        return path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def identity_live(pid: int, expected: str, table=None) -> bool:
+    return pid > 1 and bool(expected) and process_start(pid, table) == expected
+
+
+def member_document(record: Path) -> dict:
+    if record.is_dir():
+        raw = read_field(record, "members")
+    else:
+        # Attempts started by an older endpoint have no members file yet.
+        raw = record.read_text() if record.exists() else ""
+    try:
+        document = json.loads(raw) if raw else {"version": 1, "members": []}
+    except ValueError:
+        die("invalid process-tree record; preserving lease", 70)
+    if document.get("version") != 1 or not isinstance(document.get("members"), list):
+        die("invalid process-tree record; preserving lease", 70)
+    for value in document["members"]:
+        if (not isinstance(value.get("pid"), int) or value["pid"] <= 1
+                or re.fullmatch(r"[a-f0-9]{64}", str(value.get("start", ""))) is None):
+            die("invalid process identity; preserving lease", 70)
+    return document
+
+
+def member_identities(record: Path) -> list[tuple[int, str]]:
+    return [(value["pid"], value["start"]) for value in member_document(record)["members"]]
+
+
+def recorded_targets(record: Path, table) -> list[tuple[int, str]]:
+    """XNU keeps a pgid reserved until its last member exits, even after its leader.
+
+    A reused live anchor belongs to a new group. Missing anchors still identify
+    the original group; modern records additionally fence members by birth time.
+    """
+    document = member_document(record)
+    targets = {(value["pid"], value["start"]) for value in document["members"]}
+    updated = False
+    for value in document["members"]:
+        pid, birth = value["pid"], value["start"]
+        if not value.get("group"):
+            continue
+        anchor = table.get(pid)
+        if anchor and anchor[1] != birth:
+            continue
+        born = value.get("born")
+        if not born and anchor:
+            born = value["born"] = anchor[2]
+            updated = True
+        if not born:
+            continue  # Legacy missing anchor: keep quarantine, no guessed birth bound.
+        for child, row in table.items():
+            if row[0] != pid:
+                continue
+            if born:
+                try:
+                    if time.strptime(row[2]) < time.strptime(born):
+                        continue
+                except (ValueError, TypeError):
+                    continue
+            targets.add((child, row[1]))
+    if updated:
+        atomic_write(record / "members" if record.is_dir() else record, json.dumps(document))
+    return sorted(targets)
+
+
+def live(slot: Path, current_boot: str, table=None) -> bool:
+    pid = read_field(slot, "pid")
+    return (pid.isdigit() and read_field(slot, "boot") == current_boot
+            and identity_live(int(pid), read_field(slot, "start"), table))
+
+
+def slots(root: Path, limit: int) -> list[Path]:
+    return [root / "slots" / f"slot-{index}.lease" for index in range(1, limit + 1)]
+
+
+class Guard:
+    def __init__(self, root: Path, deadline: float | None = None) -> None:
+        self.root = root
+        self.deadline = deadline or time.monotonic() + CLEANUP_SECONDS
+        self.descriptor = -1
+
+    def __enter__(self) -> "Guard":
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.root, 0o700)
+        (self.root / "slots").mkdir(exist_ok=True, mode=0o700)
+        os.chmod(self.root / "slots", 0o700)
+        (self.root / "queue").mkdir(exist_ok=True, mode=0o700)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        self.descriptor = os.open(self.root / "claim.lock", flags, 0o600)
+        while True:
+            try:
+                fcntl.flock(self.descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= self.deadline:
+                    os.close(self.descriptor)
+                    raise CensusUnavailable("capacity lock deadline exceeded")
+                time.sleep(.02)
+
+    def __exit__(self, *_: object) -> None:
+        fcntl.flock(self.descriptor, fcntl.LOCK_UN)
+        os.close(self.descriptor)
+
+
+def remove_stale(slot: Path) -> None:
+    quarantine = slot.with_name(f".{slot.name}.stale.{os.getpid()}.{time.time_ns()}")
+    os.rename(slot, quarantine)
+    shutil.rmtree(quarantine)
+
+
+def atomic_write(path: Path, value: str) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="ascii") as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_lease(slot: Path, owner: str, pid: int, boot: str, start: str,
+                extra: dict[str, str] | None = None) -> None:
+    temporary = slot.with_name(f".{slot.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    temporary.mkdir(mode=0o700)
+    try:
+        fields = dict(owner=owner, pid=str(pid), boot=boot, start=start)
+        fields.update(extra or {})
+        for name, value in fields.items():
+            atomic_write(temporary / name, value + "\n")
+        os.rename(temporary, slot)
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+
+
+def record_cleanup(root: Path, slot: Path, reason: str) -> None:
+    path = root / "cleanup.log"
+    previous = path.read_text().splitlines() if path.exists() else []
+    line = json.dumps(dict(owner=read_field(slot, "owner"), reason=reason, at=time.time()))
+    atomic_write(path, "\n".join((previous + [line])[-MAX_CLEANUP_EVENTS:]) + "\n")
+
+
+def check_deadline(deadline) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise CensusUnavailable("capacity cleanup deadline exceeded")
+
+
+def cleanup_pass(record: Path, table, started: float, *, owner=False, deadline=None) -> bool:
+    """All callers share exact births, group expansion, TERM/KILL and quarantine."""
+    check_deadline(deadline)
+    targets = recorded_targets(record, table)
+    if owner and record.is_dir():
+        for field in ("pid", "waiter"):
+            pid = read_field(record, field)
+            birth = read_field(record, "start" if field == "pid" else "waiter_start")
+            if pid.isdigit():
+                targets.append((int(pid), birth))
+    remaining = [(pid, birth) for pid, birth in targets if identity_live(pid, birth, table)]
+    if not remaining:
+        return not any(value.get("group") and not value.get("born")
+                       and value["pid"] not in table
+                       and any(row[0] == value["pid"] and row[3] for row in table.values())
+                       for value in member_document(record)["members"])
+    # Keep expanded births before signalling an anchor; group records are retained.
+    document = member_document(record)
+    known = {(value["pid"], value["start"]) for value in document["members"]}
+    added = [{"pid": pid, "start": birth} for pid, birth in remaining if (pid, birth) not in known]
+    if added:
+        document["members"].extend(added)
+        atomic_write(record / "members" if record.is_dir() else record, json.dumps(document))
+    # `started` is wall-clock time: it may come from another process's record.
+    sig = signal.SIGKILL if time.time() - started >= TERM_SECONDS else signal.SIGTERM
+    for pid, _birth in remaining:
+        check_deadline(deadline)
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass  # Only a subsequent census may release the quarantine.
+    return False
+
+
+def reclaim_orphan(root: Path, entry: Path, boot: str, table, *, waiting=False, deadline=None) -> bool:
+    if read_field(entry, "boot") != boot:
+        return True
+    if waiter_live(entry, boot, table) if waiting else live(entry, boot, table):
+        return False
+    started = read_field(entry, "cleanup_at")
+    if not started:
+        # Shared with other processes: wall clock, not this process's monotonic.
+        started = str(time.time())
+        atomic_write(entry / "cleanup_at", started)
+        record_cleanup(root, entry, "dead owner; cleaning recorded processes")
+    started_at = float(started)
+    if started_at < 1_000_000_000:
+        # A record written by an older release holds a per-process monotonic stamp;
+        # restart the TERM grace instead of killing at once.
+        started_at = time.time()
+        atomic_write(entry / "cleanup_at", str(started_at))
+    return cleanup_pass(entry, table, started_at, deadline=deadline)
+
+
+def record_identity(record: Path) -> tuple:
+    info = record.stat()
+    return (info.st_dev, info.st_ino, *(read_field(record, field) for field in ("owner", "pid", "boot", "start")))
+
+
+def cleanup_records(root: Path, records: list[Path], boot: str, *, owner=False,
+                    deadline=None, expected=None, wall_started=None) -> None:
+    wall_started = time.time() if wall_started is None else wall_started
+    deadline = deadline or time.monotonic() + CLEANUP_SECONDS
+    expected = expected if expected is not None else {record: record_identity(record)
+                            for record in records if record.is_dir()}
+    pending = records[:]
+    while pending and time.monotonic() < deadline:
+        try:
+            with Guard(root, deadline):
+                table = process_table(deadline)
+                for record in pending[:]:
+                    check_deadline(deadline)
+                    if (not record.exists() or (record in expected and
+                            record_identity(record) != expected[record])):
+                        pending.remove(record)
+                    elif ((record.is_dir() and read_field(record, "boot") != boot)
+                          or cleanup_pass(record, table, wall_started, owner=owner, deadline=deadline)):
+                        if record.is_dir():
+                            remove_stale(record)
+                        else:
+                            atomic_write(record, '{"version":1,"members":[]}')
+                        pending.remove(record)
+        except CensusUnavailable:
+            pass
+        if pending:
+            time.sleep(min(.1, max(0, deadline - time.monotonic())))
+    if pending:
+        die("recorded processes survived cleanup; preserving quarantine", 70)
+
+
+def pressure_level(timeout=5) -> int | None:
+    """Read the kernel, outside every task sandbox; unknown fails closed."""
+    if sys.platform != "darwin":
+        return 1
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+            check=False, capture_output=True, text=True, timeout=timeout,
+        )
+        return int(result.stdout.strip()) if result.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def pressure_admits(root: Path, boot: str, now: float, active: int = 1,
+                    *, readonly=False, deadline=None) -> bool:
+    state_path = root / "pressure.json"
+    try:
+        state = json.loads(state_path.read_text())
+        if state.get("boot") != boot:
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    sampled = state.get("sampled_at", -float("inf"))
+    # A stamp from the future (wall clock set back) is stale: sample again.
+    if readonly or sampled > now or now - sampled >= PRESSURE_SAMPLE_SECONDS:
+        timeout = min(5, max(.001, deadline - time.monotonic())) if deadline else 5
+        level = pressure_level(timeout)
+        last = state.get("last_non_normal") if level == 1 else now
+        state = dict(boot=boot, sampled_at=now, level=level, last_non_normal=last,
+                     admitted=level == 1 and (last is None or now - last >= PRESSURE_RECOVERY_SECONDS))
+        if not readonly:
+            atomic_write(state_path, json.dumps(state))
+    return (active == 0 and state.get("level") in (1, 2)) or state.get("admitted") is True
+
+
+def ancestors(pid: int, parents: dict[int, int]) -> set[int]:
+    result = set()
+    while pid > 1 and pid not in result:
+        result.add(pid)
+        pid = parents.get(pid, 0)
+    return result
+
+
+def inherited(pid: int) -> Path | None:
+    candidates = [slot for slot in slots(pool_root(), MAX_LIMIT) if slot.exists()]
+    if not candidates:
+        return None
+    boot = boot_identity()
+    matching = [slot for slot in candidates if read_field(slot, "boot") == boot]
+    if not matching:
+        return None
+    parents: dict[int, int] = {}
+    table = process_table(parents=parents)
+    ancestry = ancestors(pid, parents)
+    for slot in matching:
+        pid = read_field(slot, "pid")
+        identities = [(int(pid), read_field(slot, "start"))] if pid.isdigit() else []
+        identities.extend(member_identities(slot))
+        if any(owner in ancestry and identity_live(owner, start, table) for owner, start in identities):
+            return slot
+    return None
+
+
+def waiter_live(entry: Path, boot: str, table) -> bool:
+    waiter, parent = read_field(entry, "waiter"), read_field(entry, "parent")
+    return (live(entry, boot, table) and waiter.isdigit()
+            and identity_live(int(waiter), read_field(entry, "waiter_start"), table)
+            and parent.isdigit() and identity_live(int(parent), read_field(entry, "parent_start"), table))
+
+
+def enqueue(root: Path, owner: str, pid: int, boot: str, birth: str, extra: dict) -> Path:
+    sequence_file = root / "sequence"
+    try:
+        previous = int(sequence_file.read_text())
+    except (OSError, ValueError):
+        previous = 0
+    sequence = max([previous, *[int(item.stem) for item in (root / "queue").glob("*.wait")]]) + 1
+    atomic_write(sequence_file, str(sequence))
+    entry = root / "queue" / f"{sequence:020d}.wait"
+    write_lease(entry, owner, pid, boot, birth, extra)
+    return entry
+
+
+def partner_limit(limit: int) -> int:
+    """Agent (partner) jobs may fill all slots but one: the owner keeps one."""
+    return max(1, limit - 1)
+
+
+def eligible_owner(owner: str, partner_active: int, limit: int) -> bool:
+    return partner_active < partner_limit(limit) or not owner.startswith("partner:")
+
+
+def start_spaced(root: Path, now: float) -> bool:
+    """The previous waiting grant is old enough for the next provider start."""
+    try:
+        last = (root / "last-start").stat().st_mtime
+    except FileNotFoundError:
+        return True
+    return now - last >= START_SPACING_SECONDS or last > now
+
+
+def polling_waiter(item: Path, boot: str, deadline: float) -> bool:
+    """Kernel releases the waiter's flock even on SIGKILL. Election is only a
+    hint: the elected claimant must still census before cleanup or promotion."""
+    if (item / "cleanup_at").exists() or read_field(item, "boot") != boot:
+        return False
+    try:
+        stream = (item / "poller").open("rb")
+    except FileNotFoundError:
+        # Older claim processes have no flock: check their recorded waiter.
+        pid, start = read_field(item, "waiter"), read_field(item, "waiter_start")
+        return bool(pid.isdigit() and start and targeted_start(int(pid), deadline) == start)
+    with stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def check_duplicate_owner(root: Path, owner: str, boot: str, deadline: float) -> None:
+    for item in [*slots(root, MAX_LIMIT), *(root / "queue").glob("*.wait")]:
+        if read_field(item, "owner") != owner or read_field(item, "boot") != boot:
+            continue
+        if item.suffix == ".wait" and not polling_waiter(item, boot, deadline):
+            continue
+        pid, start = read_field(item, "pid"), read_field(item, "start")
+        if pid.isdigit() and start and targeted_start(int(pid), deadline) == start:
+            raise SystemExit(76)
+
+
+def polling_head(root: Path, owner: str, entry: Path | None, boot: str,
+                 limit: int, deadline: float) -> bool:
+    queue = sorted((root / "queue").glob("*.wait"))
+    if not queue:
+        return True
+    partner_active = None
+    if entry is None:
+        queue.append(None)  # Position of this claim if it joins under Guard.
+    first = None
+    for item in queue:
+        mine = item == entry
+        if not mine and not polling_waiter(item, boot, deadline):
+            continue
+        if first is None:
+            first = mine
+        item_owner = owner if mine else read_field(item, "owner")
+        if not item_owner.startswith("partner:"):
+            return mine
+        if partner_active is None:
+            # Only a partner before the first owner needs a quota calculation.
+            # Quarantined waiters with surviving members count against it too.
+            partner_active = sum(read_field(slot, "owner").startswith("partner:")
+                                 for slot in slots(root, MAX_LIMIT) if slot.exists())
+            partner_active += sum(read_field(record, "owner").startswith("partner:")
+                                  for record in queue if record and (record / "cleanup_at").exists())
+        if eligible_owner(item_owner, partner_active, limit):
+            return mine
+    # If every partner is blocked, the oldest keeps reclaiming orphan leases.
+    return bool(first)
+
+
+# On macOS, park a FIFO follower on the predecessor's kernel flock. exec keeps
+# the waiter PID, birth, parent and its own poller lock across both transitions.
+# System Perl supplies flock and a monotonic timer without an additional service.
+# Never rely on this wakeup to grant a slot: Python repeats the locked pass.
+PARK_WAITER = r"""
+use Time::HiRes qw(alarm clock_gettime CLOCK_MONOTONIC);
+my ($fd, $parent, $owner, $deadline, @resume) = @ARGV;
+my $prior;
+sub resume {
+    alarm(0);
+    close($prior) if defined($prior);
+    exec {$resume[0]} @resume, $_[0];
+    exit 70;
+}
+$SIG{TERM} = sub { resume(143) };
+$SIG{HUP} = sub { resume(129) };
+$SIG{INT} = sub { resume(130) };
+open($prior, "<&=$fd") or resume(0);
+$SIG{ALRM} = sub {
+    my $left = $deadline - clock_gettime(CLOCK_MONOTONIC);
+    resume(0) if getppid() != $parent || !kill(0, $owner) || $left <= 0;
+    alarm($left < 1 ? $left : 1);
+};
+$SIG{ALRM}->();
+while (!flock($prior, 1) && $!{EINTR}) {}
+resume(0);
+"""
+
+
+def park_waiter(prior, poller, entry, deadline, parent_pid, pid, owner, wait_seconds, members):
+    # Legacy claimants have no locked poller file. Their polling protocol is
+    # still supported during rolling installation.
+    try:
+        stream = (prior / "poller").open("rb")
+    except FileNotFoundError:
+        return
+    with stream:
+        os.set_inheritable(stream.fileno(), True)
+        os.set_inheritable(poller.fileno(), True)
+        # The kernel releases the predecessor flock even on uncatchable death.
+        # Darwin Python 3.9 monotonic can have a different origin than Perl's
+        # clock_gettime. Translate the remaining budget before exec.
+        perl_deadline = time.clock_gettime(time.CLOCK_MONOTONIC) + max(0, deadline - time.monotonic())
+        try:
+            os.execve("/usr/bin/perl", [
+                "perl", "-f", "-e", PARK_WAITER, "--", str(stream.fileno()), str(parent_pid),
+                str(pid), str(perl_deadline), sys.executable, os.path.abspath(__file__),
+                "claim", owner, str(pid), "--wait", str(wait_seconds),
+                *(["--members", members] if members else []),
+                "--resume", entry.name, str(poller.fileno()), str(perl_deadline),
+            ], {key: value for key, value in os.environ.items() if not key.startswith("PERL")})
+        except FileNotFoundError:
+            os.set_inheritable(poller.fileno(), False)
+
+
+def claim(owner: str, pid: int, wait_seconds: float, members: str | None = None,
+          *, park=False, resume=None) -> None:
+    if OWNER_RE.fullmatch(owner) is None:
+        die("invalid lease owner")
+    root, limit, boot = pool_root(), configured_limit(), boot_identity()
+    deadline = time.monotonic() + wait_seconds
+    entry = promoted = None
+    completed = False
+    poller = None
+    parent_start = owner_start = ""
+    parent_pid = os.getppid()
+    last_reason, delay = "process census unavailable", .5
+    document = json.dumps(member_document(Path(members))) if members and not resume else ""
+    next_sleep = 0.0
+
+    if resume is not None:
+        name, descriptor, saved_deadline, interrupted = resume
+        if not re.fullmatch(r"[0-9]{20}\.wait", name):
+            die("invalid waiter ticket", 70)
+        saved = root / "queue" / name
+        # The budget needs no census. Translate it before any retry.
+        remaining = float(saved_deadline) - time.clock_gettime(time.CLOCK_MONOTONIC)
+        deadline = min(deadline, time.monotonic() + remaining)
+        # Until resumed, a timeout reports the queue, not a census failure.
+        last_reason = "waiting behind earlier claim"
+
+    def resume_ticket(pass_deadline):
+        """Adopt our parked ticket. Only proven substitution exits 70; a busy
+        lock or a slow ps raises CensusUnavailable and the caller retries."""
+        nonlocal entry, poller, parent_start, owner_start, parent_pid, document
+        with Guard(root, pass_deadline):
+            if entry is None:
+                if not saved.is_dir():
+                    # A head reclaims the ticket of a dead owner while we sleep.
+                    die("claim waiter removed", 70)
+                try:
+                    same = os.path.samestat(os.fstat(int(descriptor)), (saved / "poller").stat())
+                except OSError:
+                    same = False
+                if (not same or read_field(saved, "waiter") != str(os.getpid())
+                        or read_field(saved, "pid") != str(pid)
+                        or read_field(saved, "owner") != owner or read_field(saved, "boot") != boot):
+                    die("claim waiter changed", 70)
+                handle = os.fdopen(int(descriptor), "wb")
+                try:
+                    # Our inherited descriptor still holds the ticket's flock.
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    handle.close()
+                    die("claim waiter changed", 70)
+                poller, entry = handle, saved
+                parent_start, owner_start = read_field(saved, "parent_start"), read_field(saved, "start")
+                parent_pid = int(read_field(saved, "parent"))
+                document = read_field(saved, "members")
+            # The helper's PID must survive exec with its birth fence.
+            if targeted_start(os.getpid(), pass_deadline) != read_field(saved, "waiter_start"):
+                entry = None  # Not proven ours: leave it to the census cleanup.
+                die("claim waiter changed", 70)
+
+    prior = None
+
+    def join_queue(waiter_start):
+        nonlocal entry, poller
+        extra = dict(waiter=str(os.getpid()), waiter_start=waiter_start,
+                     parent=str(parent_pid), parent_start=parent_start)
+        if document:
+            extra["members"] = document
+        entry = enqueue(root, owner, pid, boot, owner_start, extra)
+        if wait_seconds:
+            poller = (entry / "poller").open("xb")
+            fcntl.flock(poller, fcntl.LOCK_EX)
+
+    try:
+        if resume:
+            # A cancellation ends the wait at once; it still withdraws the
+            # ticket when the flock proves it ours within the cleanup budget.
+            resume_deadline = (time.monotonic() + CLEANUP_SECONDS if int(interrupted)
+                               else deadline)
+            resume_delay = .2
+            while True:
+                try:
+                    # Each attempt gets a full pass even at an expired deadline;
+                    # the loop below then reports the queue, not the census.
+                    resume_ticket(time.monotonic() + CLEANUP_SECONDS)
+                    break
+                except CensusUnavailable as error:
+                    if int(interrupted) and entry is not None:
+                        break
+                    if time.monotonic() >= resume_deadline:
+                        die(str(error), int(interrupted) or 75)
+                    time.sleep(min(resume_delay, max(0.0, resume_deadline - time.monotonic())))
+                    resume_delay = min(MAX_POLL_SECONDS, resume_delay * 2)
+            if int(interrupted):
+                raise SystemExit(int(interrupted))
+            if os.getppid() != parent_pid:
+                die("claim waiter parent exited", 70)
+        while True:
+            if prior is not None and park and poller is not None:
+                park_waiter(prior, poller, entry, deadline, parent_pid, pid, owner, wait_seconds, members)
+                prior = None
+            if next_sleep:
+                time.sleep(min(next_sleep, max(0.0, deadline - time.monotonic())))
+            try:
+                # One census *after* taking the lock includes newly published owners.
+                if entry is not None and time.monotonic() >= deadline:
+                    die(last_reason, 75)
+                pass_deadline = min(deadline, time.monotonic() + CLEANUP_SECONDS) if wait_seconds > 0 else time.monotonic() + CLEANUP_SECONDS
+                with Guard(root, pass_deadline):
+                    if entry is not None and not entry.is_dir():
+                        die("claim waiter removed", 70)
+                    if wait_seconds and not polling_head(root, owner, entry, boot, limit, pass_deadline):
+                        birth = targeted_start(parent_pid, pass_deadline)
+                        if not birth or os.getppid() != parent_pid or (parent_start and birth != parent_start):
+                            die("claim waiter parent exited", 70)
+                        # A parked follower wakes when its owner dies. Without this
+                        # check it would re-park at once, several Pythons a second.
+                        if (entry is not None and pid != parent_pid
+                                and targeted_start(pid, pass_deadline) != owner_start):
+                            die("claiming process exited", 70)
+                        if entry is None:
+                            parent_start = birth
+                            owner_start = birth if pid == parent_pid else targeted_start(pid, pass_deadline)
+                            if not owner_start:
+                                die("claiming process exited", 70)
+                            waiter_start = targeted_start(os.getpid(), pass_deadline)
+                            if not waiter_start:
+                                raise CensusUnavailable("waiter identity unavailable")
+                            check_duplicate_owner(root, owner, boot, pass_deadline)
+                            join_queue(waiter_start)
+                        # Different owner classes can swap eligibility while both
+                        # remain queued (partner quota). Keep the bounded poll
+                        # there. Within a class FIFO requires the predecessor
+                        # to finish first, so its flock is the wake event.
+                        if park:
+                            for ticket in sorted((root / "queue").glob("*.wait"), reverse=True):
+                                if (ticket < entry and read_field(ticket, "owner").startswith("partner:")
+                                        == owner.startswith("partner:") and polling_waiter(ticket, boot, pass_deadline)):
+                                    prior = ticket
+                                    break
+                        next_sleep = MAX_POLL_SECONDS
+                        last_reason = "waiting behind earlier claim"
+                        continue
+                    table = process_table(pass_deadline)
+                    if entry is None:
+                        owner_start = process_start(pid, table)
+                        parent_start = process_start(parent_pid, table)
+                        waiter_start = process_start(os.getpid(), table)
+                    if os.getppid() != parent_pid or not identity_live(parent_pid, parent_start, table):
+                        die("claim waiter parent exited", 70)
+                    if not identity_live(pid, owner_start, table):
+                        die("claiming process exited", 70)
+                    free, occupied, partner_active = None, 0, 0
+                    permitted = set(slots(root, limit))
+                    for slot in slots(root, MAX_LIMIT):
+                        check_deadline(pass_deadline)
+                        if slot.exists() and reclaim_orphan(root, slot, boot, table, deadline=pass_deadline):
+                            remove_stale(slot)
+                        if slot.exists():
+                            occupied += 1
+                            partner_active += read_field(slot, "owner").startswith("partner:")
+                            if read_field(slot, "owner") == owner:
+                                raise SystemExit(76)
+                        elif slot in permitted:
+                            free = free or slot
+                    queue = []
+                    for item in sorted((root / "queue").glob("*.wait")):
+                        check_deadline(pass_deadline)
+                        if reclaim_orphan(root, item, boot, table, waiting=True, deadline=pass_deadline):
+                            remove_stale(item)
+                        elif waiter_live(item, boot, table):
+                            queue.append(item)
+                        else:
+                            occupied += 1  # Dead waiter survivors also consume capacity.
+                            partner_active += read_field(item, "owner").startswith("partner:")
+                    if entry is None:
+                        if any(read_field(item, "owner") == owner for item in queue):
+                            raise SystemExit(76)
+                        join_queue(waiter_start)
+                        queue.append(entry)
+                    admitted = pressure_admits(root, boot, time.time(), occupied, deadline=pass_deadline)
+                    # Skip quota-blocked partner waiters: their ninth job must
+                    # not keep the owner from the remaining shared slots.
+                    eligible = [item for item in queue if eligible_owner(read_field(item, "owner"), partner_active, limit)]
+                    if wait_seconds > 0 and time.monotonic() >= deadline:
+                        die(last_reason, 75)
+                    spaced = wait_seconds <= 0 or start_spaced(root, time.time())
+                    if free is not None and occupied < limit and eligible and eligible[0] == entry and admitted and spaced:
+                        if wait_seconds > 0:
+                            (root / "last-start").touch()
+                        promoted = free
+                        os.rename(entry, free)  # Members and ownership transfer atomically.
+                        print(free, flush=True)
+                        completed = True
+                        entry = promoted = None
+                        return
+                    reason = ("memory pressure recovery" if not admitted
+                              else "start spacing" if free is not None and occupied < limit and not spaced
+                              else f"provider process limit reached ({limit})")
+                    if reason != last_reason:
+                        print(f"ai-link-provider-capacity: waiting: {reason}; queue={queue.index(entry) + 1}",
+                              file=sys.stderr, flush=True)
+                        last_reason = reason
+            except CensusUnavailable as error:
+                last_reason = str(error)
+            if time.monotonic() >= deadline:
+                die(last_reason, 75)
+            next_sleep = delay
+            if last_reason == "start spacing":
+                # Wake when the spacing ends, not after a long backoff past it.
+                try:
+                    since = time.time() - (root / "last-start").stat().st_mtime
+                    next_sleep = min(delay, max(0.05, START_SPACING_SECONDS - since))
+                except OSError:
+                    next_sleep = min(delay, 0.5)
+            delay = min(MAX_POLL_SECONDS, delay * 2)
+    finally:
+        if poller is not None:
+            poller.close()
+        if not completed and (entry is not None or promoted is not None or document):
+            cleanup_deadline = time.monotonic() + CLEANUP_SECONDS
+            with Guard(root, cleanup_deadline):
+                if entry is None and promoted is None and document:
+                    # The parent can die before the first successful census. Keep
+                    # supplied members durable even when its birth is unavailable.
+                    entry = enqueue(root, owner, pid, boot, owner_start, {"members": document})
+                records = [item for item in (entry, promoted) if item is not None and item.exists()
+                           and read_field(item, "owner") == owner and read_field(item, "start") == owner_start]
+                # Withdrawing our own empty queue ticket requires no census.
+                # Members (including those added by cleanup) keep their fencing.
+                if entry in records and not document and not (entry / "members").exists():
+                    remove_stale(entry)
+                    records.remove(entry)
+                expected = {item: record_identity(item) for item in records}
+                # Exclude cancellation from FIFO even if survivors need quarantine.
+                for item in records:
+                    atomic_write(item / "waiter_start", "")
+            cleanup_records(root, records, boot, deadline=cleanup_deadline, expected=expected)
+
+
+def release(path_text: str, owner: str, pid: int, unclean=False, cleanup=False) -> None:
+    deadline = time.monotonic() + CLEANUP_SECONDS
+    root, boot = pool_root(), boot_identity(deadline)
+    candidate = Path(path_text)
+    if candidate not in slots(root, MAX_LIMIT):
+        die("lease path is outside the configured pool")
+    with Guard(root, deadline):
+        if not candidate.exists():
+            return
+        table = process_table(deadline)
+        if (read_field(candidate, "owner") != owner or read_field(candidate, "pid") != str(pid)
+                or read_field(candidate, "boot") != boot
+                or not identity_live(pid, read_field(candidate, "start"), table)):
+            die("lease ownership changed; refusing release", 75)
+        # This snapshot already fences the owner and every recorded member
+        # under the pool lock. Take a fresh census only if cleanup needs a retry.
+        wall_started = time.time()
+        if not (cleanup or unclean) or cleanup_pass(candidate, table, wall_started, deadline=deadline):
+            remove_stale(candidate)
+            return
+        expected = {candidate: record_identity(candidate)}
+    time.sleep(min(.1, max(0, deadline - time.monotonic())))
+    cleanup_records(root, [candidate], boot, deadline=deadline, expected=expected,
+                    wall_started=wall_started)
+
+
+def lookup(*owners: str) -> int | None:
+    """Locate a live queued/running owner for status and cancellation."""
+    if not owners or any(OWNER_RE.fullmatch(owner) is None for owner in owners):
+        die("invalid lease owner")
+    root = pool_root()
+    boot = table = None
+    for entry in [*slots(root, MAX_LIMIT), *sorted((root / "queue").glob("*.wait"))]:
+        if not entry.exists() or read_field(entry, "owner") not in owners:
+            continue
+        if boot is None:
+            boot = boot_identity()
+        if read_field(entry, "boot") != boot:
+            continue
+        if table is None:
+            table = process_table()
+        pid = read_field(entry, "pid")
+        if pid.isdigit() and identity_live(int(pid), read_field(entry, "start"), table):
+            return int(pid)
+        for member, start in member_identities(entry):
+            if identity_live(member, start, table):
+                return member
+    return None
+
+
+def stop_owner(owner: str) -> int:
+    if OWNER_RE.fullmatch(owner) is None:
+        die("invalid lease owner")
+    deadline = time.monotonic() + CLEANUP_SECONDS
+    root, boot = pool_root(), boot_identity(deadline)
+    with Guard(root, deadline):
+        entries = [entry for entry in [*slots(root, MAX_LIMIT), *sorted((root / "queue").glob("*.wait"))]
+                   if entry.exists() and read_field(entry, "owner") == owner]
+        expected = {entry: record_identity(entry) for entry in entries}
+    cleanup_records(root, entries, boot, owner=True, deadline=deadline, expected=expected)
+    return 0
+
+
+def holds_processes(record: Path, boot: str, table) -> bool:
+    """Read-only: a dead owner's record occupies capacity only while its
+    recorded processes or recorded group still live; the next claim reclaims
+    an empty one, so counting it would keep heavy away from that claim."""
+    if read_field(record, "boot") != boot:
+        return False
+    try:
+        members = member_document(record)["members"]
+    except SystemExit:
+        return True  # An unreadable record is never assumed empty.
+    for value in members:
+        if identity_live(value["pid"], value["start"], table):
+            return True
+        anchor = table.get(value["pid"])
+        if (value.get("group") and not (anchor and anchor[1] != value["start"])
+                and any(row[0] == value["pid"] for row in table.values())):
+            return True
+    return False
+
+
+def status(as_json: bool) -> None:
+    root, limit, boot = pool_root(), configured_limit(), boot_identity()
+    table = process_table()
+    active, stale = [], 0
+    for slot in slots(root, MAX_LIMIT):
+        if not slot.exists():
+            continue
+        alive = live(slot, boot, table)
+        stale += not alive
+        if alive or holds_processes(slot, boot, table):
+            active.append(dict(slot=slot.name, owner=read_field(slot, "owner"),
+                               pid=read_field(slot, "pid"), quarantined=not alive))
+    waiting = []
+    for item in sorted((root / "queue").glob("*.wait")):
+        if waiter_live(item, boot, table):
+            waiting.append(read_field(item, "owner"))
+        elif read_field(item, "members"):
+            stale += 1
+            if holds_processes(item, boot, table):
+                active.append(dict(slot=item.name, owner=read_field(item, "owner"),
+                                   pid=read_field(item, "pid"), quarantined=True))
+    partner_active = sum(lease["owner"].startswith("partner:") for lease in active)
+    value = dict(capacity=limit, active=len(active), available=max(0, limit-len(active)),
+                 stale=stale, leases=active, waiting=waiting,
+                 queued=sum(eligible_owner(owner, partner_active, limit) for owner in waiting),
+                 admitted=pressure_admits(root, boot, time.time(), len(active), readonly=True)
+                 and (os.environ.get("AI_LINK_WORKER_PARTNER") != "1" or partner_active < partner_limit(limit)))
+    if as_json:
+        print(json.dumps(value, sort_keys=True, separators=(",", ":")))
+    else:
+        print(f"capacity={value['capacity']} active={value['active']} "
+              f"available={value['available']} stale={value['stale']} "
+              f"queued={value['queued']} admitted={str(value['admitted']).lower()}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    claimant = subparsers.add_parser("claim")
+    claimant.add_argument("owner")
+    claimant.add_argument("pid", type=int)
+    claimant.add_argument("--wait", type=float, default=0.0)
+    claimant.add_argument("--members")
+    claimant.add_argument("--resume", nargs=4, help=argparse.SUPPRESS)
+    cleaner = subparsers.add_parser("cleanup")
+    cleaner.add_argument("--members", required=True)
+    releaser = subparsers.add_parser("release")
+    releaser.add_argument("path")
+    releaser.add_argument("owner")
+    releaser.add_argument("pid", type=int)
+    releaser.add_argument("--unclean", action="store_true")
+    releaser.add_argument("--cleanup", action="store_true")
+    stopper = subparsers.add_parser("stop-owner")
+    stopper.add_argument("owner")
+    owner_lookup = subparsers.add_parser("lookup")
+    owner_lookup.add_argument("owners", nargs="+")
+    ancestor = subparsers.add_parser("inherited")
+    ancestor.add_argument("pid", type=int)
+    reporter = subparsers.add_parser("status")
+    reporter.add_argument("--json", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.command == "claim":
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, lambda number, _frame: sys.exit(128 + number))
+        if args.wait < 0 or args.wait > 86400:
+            die("wait must be between 0 and 86400 seconds")
+        claim(args.owner, args.pid, args.wait, args.members,
+              park=sys.platform == "darwin", resume=args.resume)
+    elif args.command == "cleanup":
+        deadline = time.monotonic() + CLEANUP_SECONDS
+        cleanup_records(pool_root(), [Path(args.members)], boot_identity(deadline), deadline=deadline)
+    elif args.command == "stop-owner":
+        raise SystemExit(stop_owner(args.owner))
+    elif args.command == "lookup":
+        pid = lookup(*args.owners)
+        if pid is None:
+            raise SystemExit(1)
+        print(pid)
+    elif args.command == "inherited":
+        lease = inherited(args.pid)
+        if lease is None:
+            raise SystemExit(1)
+        print(lease)
+    elif args.command == "release":
+        release(args.path, args.owner, args.pid, args.unclean, args.cleanup)
+    else:
+        status(args.json)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except CensusUnavailable as error:
+        die(str(error), 70)

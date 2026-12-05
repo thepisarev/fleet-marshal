@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "mountpoint": "/mnt/EXTERNAL-BACKUP",
+  "destination": "/mnt/EXTERNAL-BACKUP/ai-link",
+  "keep": 14
+}

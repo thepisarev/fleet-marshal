@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Local session boundary, runner side. The only way the scheduler reaches Claude.
+
+`ai-link-remote` is this same idea over SSH; this is the same idea over `sudo`.
+The scheduler runs as `ai-link-runner` and holds no rights over provider worktrees. Its sudoers rule grants one root-owned program —
+`ai-link-session` — and it may pass it no arguments at all, because the
+request travels on stdin:
+
+    ai-link-session-agent health
+    ai-link-session-agent preflight CAPABILITY REPO BASE MODE SCOPE-SHA BRANCH WORKTREE REPO-IDENTITY
+    ai-link-session-agent prepare CAPABILITY REPO WORKTREE BRANCH BASE
+    ai-link-session-agent prepare-review CAPABILITY REPO WORKTREE BASE TASK-ID ATTEMPT GENERATION CHANNEL PRIOR-ATTEMPT|- PRIOR-PROVIDER-GENERATION|- PRIOR-GLOBAL-RESULT-INDEX|- PRIOR-RESULT-ID|- PRIOR-RESULT-JSON-SHA256|-
+    ai-link-session-agent sessions
+    ai-link-session-agent start   CAPABILITY WORKTREE TASK-ID [MEMORY-DIR]
+    ai-link-session-agent claude-run CAPABILITY WORKTREE TASK-ID ATTEMPT GENERATION < prompt
+    ai-link-session-agent grok-run CAPABILITY WORKTREE TASK-ID ATTEMPT GENERATION < prompt
+    ai-link-session-agent deliver CAPABILITY SESSION-ID          < prompt
+    ai-link-session-agent inspect CAPABILITY SESSION-ID
+    ai-link-session-agent result  CAPABILITY WORKTREE ATTEMPT GENERATION
+    ai-link-session-agent memory-snapshot CAPABILITY WORKTREE TASK-ID
+    ai-link-session-agent cancel-task CAPABILITY TASK-ID SESSION-ID
+    ai-link-session-agent terminal-cleanup CAPABILITY TASK-ID ATTEMPT SESSION-ID WORKTREE STATUS
+    ai-link-session-agent export-base CAPABILITY REPO TASK-ID ATTEMPT PACKET-SHA BASE REPO-IDENTITY
+    ai-link-session-agent base-spool-cleanup CAPABILITY REPO TASK-ID ATTEMPT PACKET-SHA BASE REPO-IDENTITY
+
+Both sides validate. This side so a mistake is a clear local error rather than a
+confusing remote one; the far side because that is where the boundary actually
+is, and a boundary that trusts its caller is decoration.
+
+When the runner and the agent are the same account — the single-user build, and
+every test — there is nothing to cross, so the session script is executed
+directly. The deployment decides that, not the caller.
+"""
+
+from __future__ import annotations
+
+import os
+import pwd
+import re
+import hashlib
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+#: The root-owned helper needs a distinct kernel identity at the broker. It
+#: drops each session and Git child to the provider account itself after authorization.
+AGENT_USER = "root"
+
+#: Installed location first, then alongside this file, so a source checkout is
+#: runnable and an installed system always uses the root-owned copy.
+SESSION_NAME = globals().get("INSTALLED_SESSION_NAME", "ai-link-session")
+SESSION_CANDIDATES = (
+    str(Path("/usr/local/libexec/ai-link") / SESSION_NAME),
+    str(Path(__file__).resolve().parent / SESSION_NAME),
+)
+
+SUDO = "/usr/bin/sudo"
+
+VERBS = {
+    "health": (0,),
+    "claude-health": (0,),
+    "grok-health": (0,),
+    "preflight": (8,),
+    "prepare": (5,),
+    "prepare-review": (13,),
+    "sessions": (0,),
+    "start": (3, 4),
+    "claude-run": (5,),
+    "grok-run": (5,),
+    "deliver": (2,),
+    "inspect": (2,),
+    "result": (4,),
+    "memory-snapshot": (3,),
+    "cancel-task": (3,),
+    "terminal-cleanup": (6,),
+    "export-base": (7, 8),
+    "base-spool-cleanup": (7,),
+    "import-base": (9,),
+}
+
+OPERAND_CHARSET = re.compile(r"^[A-Za-z0-9_./:@=+-]+$")
+MAX_PAYLOAD_BYTES = 512 * 1024
+TIMEOUT = 3600
+
+
+def fail(message: str, code: int = 64) -> "None":
+    print(f"ai-link-session-agent: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def session_script() -> str:
+    for candidate in SESSION_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    fail("ai-link-session is not installed", 69)
+    raise AssertionError  # pragma: no cover
+
+
+def command_for(script: str) -> list[str]:
+    """Cross the boundary only when there is one."""
+    try:
+        target = pwd.getpwnam(AGENT_USER)
+    except KeyError:
+        target = None
+    if target is None or target.pw_uid == os.getuid():
+        return [script]
+    # -n: never prompt. A scheduler has no terminal, and a rule that needs a
+    # password is a rule that will be worked around.
+    return [SUDO, "-n", "-u", AGENT_USER, "--", script]
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        fail("usage: ai-link-session-agent VERB [OPERAND ...]")
+    verb, operands = argv[0], argv[1:]
+    if verb not in VERBS:
+        fail(f"unknown verb: {verb}")
+    if len(operands) not in VERBS[verb]:
+        fail(f"{verb} takes {' or '.join(str(n) for n in VERBS[verb])} operand(s)")
+    for operand in operands:
+        if not OPERAND_CHARSET.fullmatch(operand):
+            fail("an operand contains a character outside the allowed set")
+
+    payload = b""
+    if verb in {"deliver", "claude-run", "grok-run"}:
+        payload = sys.stdin.buffer.read(MAX_PAYLOAD_BYTES + 1)
+        if not payload:
+            fail(f"{verb} reads the prompt from stdin")
+        if len(payload) > MAX_PAYLOAD_BYTES:
+            fail(f"the prompt exceeds {MAX_PAYLOAD_BYTES // 1024} KiB")
+
+    request = (" ".join([verb, *operands])).encode("ascii") + b"\n" + payload
+    command = command_for(session_script())
+    if verb == "import-base":
+        if not operands[-2].isdigit() or not re.fullmatch(r"[0-9a-f]{64}", operands[-1]):
+            fail("import-base requires an exact byte count and sha256")
+        expected_bytes, expected_sha = int(operands[-2]), operands[-1]
+        if not 0 < expected_bytes <= 768 * 1024 * 1024:
+            fail("import-base pack size is outside its fixed bound")
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            try:
+                process = subprocess.Popen(  # noqa: S603 - fixed boundary argv
+                    command, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
+                    shell=False,
+                )
+                assert process.stdin is not None
+                digest = hashlib.sha256()
+                total = 0
+                process.stdin.write(request)
+                while total < expected_bytes:
+                    chunk = sys.stdin.buffer.read(min(1024 * 1024, expected_bytes - total))
+                    if not chunk:
+                        process.kill(); process.wait()
+                        fail("import-base pack was truncated")
+                    process.stdin.write(chunk)
+                    digest.update(chunk)
+                    total += len(chunk)
+                if sys.stdin.buffer.read(1):
+                    process.kill(); process.wait()
+                    fail("import-base pack exceeds its exact byte count")
+                process.stdin.close()
+                returncode = process.wait(timeout=TIMEOUT)
+            except BrokenPipeError:
+                process.kill(); process.wait()
+                returncode = process.returncode or 65
+            except FileNotFoundError:
+                fail(f"missing: {command[0]}", 69)
+            except subprocess.TimeoutExpired:
+                process.kill(); process.wait()
+                fail(f"{verb} timed out after {TIMEOUT}s", 69)
+            stdout.seek(0); stderr.seek(0)
+            sys.stdout.buffer.write(stdout.read(MAX_PAYLOAD_BYTES))
+            sys.stderr.buffer.write(stderr.read(MAX_PAYLOAD_BYTES))
+        if digest.hexdigest() != expected_sha:
+            fail("import-base pack differs from its exact digest")
+        return returncode
+    try:
+        completed = subprocess.run(  # noqa: S603 - argv list, shell=False
+            command,
+            input=request,
+            capture_output=True,
+            shell=False,
+            timeout=TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError:
+        fail(f"missing: {command[0]}", 69)
+        raise AssertionError  # pragma: no cover
+    except subprocess.TimeoutExpired:
+        fail(f"{verb} timed out after {TIMEOUT}s", 69)
+        raise AssertionError  # pragma: no cover
+    sys.stdout.buffer.write(completed.stdout)
+    sys.stderr.buffer.write(completed.stderr)
+    return completed.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

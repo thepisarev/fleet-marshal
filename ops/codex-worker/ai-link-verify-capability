@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""Verify one endpoint capability; optionally print its non-secret bindings."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import errno
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+class Refused(RuntimeError):
+    pass
+
+
+LEGACY_CODEX_RUNTIME = False
+TRUST_ROOT = Path("/")
+PROFILE_FIELDS = {
+    "host_id": r"[a-z0-9][a-z0-9_.-]{0,127}",
+    "endpoint_id": r"[a-z0-9][a-z0-9_.-]{0,127}",
+    "executor_user": r"[a-z_][a-z0-9_-]{0,31}",
+    "signer_principal": r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}",
+    **dict.fromkeys(("state_dir", "projects_dir", "allowed_signers"),
+                    r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"),
+}
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise Refused("duplicate executor profile field")
+    return fields
+
+
+def read_executor_profile(entry: Path):
+    path = entry.with_name(entry.name + ".json")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(TRUST_ROOT, directory_flags)
+    try:
+        for part in (*path.parent.relative_to(TRUST_ROOT).parts, None):
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022 or part == "..":
+                raise Refused("unsafe executor profile directory")
+            if part is not None:
+                child = os.open(part, directory_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=fd), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode)
+                    or stat.S_IMODE(info.st_mode) != 0o644
+                    or info.st_nlink != 1 or info.st_size > 16384):
+                raise Refused("unsafe executor profile file")
+            data = stream.read(16385)
+    finally:
+        os.close(fd)
+    if len(data) > 16384:
+        raise Refused("oversized executor profile")
+    profile = json.loads(data, object_pairs_hook=unique_fields)
+    if (not isinstance(profile, dict) or set(profile) != PROFILE_FIELDS.keys() | {"schema_version"}
+            or type(profile["schema_version"]) is not int or profile["schema_version"] != 1):
+        raise Refused("expected a complete executor profile of schema 1")
+    for key, pattern in PROFILE_FIELDS.items():
+        value = profile[key]
+        if (not isinstance(value, str) or not re.fullmatch(pattern, value)
+                or set(value.split("/")) & {".", ".."}):
+            raise Refused(f"invalid executor profile field {key}")
+    if profile["executor_user"] == "root" or profile["state_dir"] == profile["projects_dir"]:
+        raise Refused("unsafe executor account or directories")
+    return profile
+
+
+def hash_object(value) -> str:
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def verify(token, allowed_signers: Path, provider, host, verb, operands, payload_sha256,
+           *, signer_principal=None, endpoint_id=None):
+    if len(token) > 8192:
+        raise Refused("malformed remote capability")
+    try:
+        encoded, signed = token.split(".", 1)
+        body, signature = decode(encoded), decode(signed)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise Refused("malformed remote capability") from error
+    descriptor = open_allowed_signers(allowed_signers)
+    try:
+        before = os.fstat(descriptor)
+        fd_path = f"/proc/self/fd/{descriptor}" if Path("/proc/self/fd").is_dir() else f"/dev/fd/{descriptor}"
+        with tempfile.TemporaryDirectory(prefix="ai-link-capability-") as temporary:
+            signature_file = Path(temporary) / "claim.sig"
+            signature_file.write_bytes(signature)
+            signature_file.chmod(0o600)
+            completed = subprocess.run(
+                [
+                    "/usr/bin/ssh-keygen", "-Y", "verify", "-f", fd_path,
+                    "-I", signer_principal or f"ai-link-control:{host}", "-n", "ai-link-remote",
+                    "-s", str(signature_file),
+                ],
+                input=body, capture_output=True, shell=False, check=False,
+                timeout=15, pass_fds=(descriptor,),
+            )
+        after = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns)
+    if identity(before) != identity(after):
+        raise Refused("allowed signers changed while being verified")
+    if completed.returncode != 0:
+        raise Refused("invalid remote capability signature")
+    try:
+        claims = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as error:
+        raise Refused("malformed remote capability") from error
+    if not isinstance(claims, dict):
+        raise Refused("malformed remote capability")
+    claim_keys = {
+        "schema_version", "provider", "host", "verb", "task_id", "attempt",
+        "packet_sha256", "operands_sha256", "payload_sha256", "lease_id",
+        "lease_owner", "jti", "issued_at", "expires_at",
+    }
+    # The authority claims are optional so the endpoint can be deployed before
+    # the control plane starts stamping them. Once this sink has been pinned it
+    # admits one exact control authority and one exact control *signing
+    # identity*, and a token from a fenced control plane is refused here — which
+    # is the only place it can be, because a stale authority still has a working
+    # network path, a working private key and no reason to believe it is stale.
+    # An epoch alone could never do this: the fenced copy holds the same key and
+    # can write any integer it likes.
+    if set(claims) - OPTIONAL_CLAIM_KEYS != claim_keys:
+        raise Refused("malformed remote capability claims")
+    if "capacity_class" in claims and claims["capacity_class"] != "partner":
+        raise Refused("malformed remote capability capacity_class")
+    if "test_policy" in claims and (
+        claims["test_policy"] != "targeted-v1" or provider != "codex" or verb != "start"
+    ):
+        raise Refused("malformed remote capability test_policy")
+    if not isinstance(claims.get("jti"), str) or not re.fullmatch(
+        r"[0-9a-f]{64}", claims["jti"]
+    ):
+        raise Refused("malformed remote capability jti")
+    for field in ("packet_sha256", "operands_sha256", "payload_sha256"):
+        if not isinstance(claims.get(field), str) or not re.fullmatch(
+            r"[0-9a-f]{64}", claims[field]
+        ):
+            raise Refused(f"malformed remote capability {field}")
+    lease_id, lease_owner = claims.get("lease_id"), claims.get("lease_owner")
+    if (lease_id is None) != (lease_owner is None):
+        raise Refused("malformed remote capability fence")
+    if lease_id is not None and (
+        not isinstance(lease_id, str) or not isinstance(lease_owner, str)
+        or not lease_id or not lease_owner or len(lease_id) > 256 or len(lease_owner) > 256
+    ):
+        raise Refused("malformed remote capability fence")
+    for field in ("endpoint", "lane", "profile", "target_agent", "inventory_generation"):
+        value = claims.get(field)
+        if value is not None and (
+            not isinstance(value, str) or not 0 < len(value) <= 128
+        ):
+            raise Refused(f"malformed remote capability {field}")
+    for field in ("node_id", "instance_id"):
+        value = claims.get(field)
+        if value is not None and (
+            not isinstance(value, str) or len(value) > 64
+        ):
+            raise Refused(f"malformed remote capability {field}")
+    for field in ("route_generation", "node_authority_epoch"):
+        value = claims.get(field)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 1 <= value <= MAX_EPOCH
+        ):
+            raise Refused(f"malformed remote capability {field}")
+    now = int(time.time())
+    if not isinstance(claims.get("issued_at"), int) or not isinstance(claims.get("expires_at"), int):
+        raise Refused("malformed remote capability lifetime")
+    if claims["issued_at"] > now + 30 or claims["expires_at"] < now:
+        raise Refused("stale remote capability")
+    expected = {
+        "schema_version": 1, "provider": provider, "host": host, "verb": verb,
+        "operands_sha256": hash_object(operands), "payload_sha256": payload_sha256,
+    }
+    if endpoint_id is not None:
+        expected["endpoint"] = endpoint_id
+    for field, value in expected.items():
+        if claims.get(field) != value:
+            raise Refused(f"remote capability does not bind exact {field}")
+    task_index = 1 if provider == "codex" else 0
+    if claims.get("task_id") != operands[task_index]:
+        raise Refused("remote capability does not bind exact task")
+    if claims.get("attempt") != int(operands[task_index + 1]):
+        raise Refused("remote capability does not bind exact attempt")
+    check_authority_epoch(
+        {
+            "authority_epoch": claims.get("authority_epoch"),
+            "authority_id": claims.get("authority_id"),
+            "authority_key_id": claims.get("authority_key_id"),
+        }
+    )
+    return claims
+
+
+EPOCH_FLOOR = Path("/usr/local/libexec/ai-link/authority-epoch")
+MAX_EPOCH = 2**31 - 1
+AUTHORITY_ID_RE = re.compile(r"^au-[0-9a-f]{32}$")
+KEY_ID_RE = re.compile(r"^ak-[0-9a-f]{32}$")
+#: Claims a token may carry beyond the mandatory set. All three are optional
+#: together so the endpoint can be deployed before the control plane stamps them.
+OPTIONAL_CLAIM_KEYS = {
+    "authority_epoch", "authority_id", "authority_key_id", "capacity_class", "expire_attempts",
+    "endpoint", "node_id", "instance_id", "lane", "profile", "target_agent",
+    "inventory_generation", "route_generation", "node_authority_epoch",
+    "test_policy",
+}
+
+
+def read_epoch_floor(path: Path = EPOCH_FLOOR):
+    """What this endpoint admits, or None when it has never been pinned.
+
+    Read-only here on purpose. Letting the verifier raise the floor itself would
+    need a path this account can write, and on a machine where /usr/local is
+    Homebrew-writable that is a path a local account could replace. A fence
+    anyone can lower is not a fence, so raising it is a root action performed by
+    `ai-link-authority-floor` during the restore runbook.
+
+    Two formats, and only two: a bare integer (the supported legacy pin) or the
+    identity document written by the current tooling. Anything else, including a
+    file this account cannot read, is a refusal — an endpoint that cannot read
+    its own fence must not conclude that it has none.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise Refused("refusing symlink epoch floor") from error
+        raise Refused(f"cannot read the authority floor: {error}") from error
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != 0 or info.st_mode & 0o022 or info.st_size > 4096
+        ):
+            raise Refused("the authority floor must be one bounded root-owned file")
+        text = os.read(descriptor, 4097).decode("utf-8", errors="strict").strip()
+    finally:
+        os.close(descriptor)
+    if re.fullmatch(r"[0-9]{1,10}", text):
+        return {"epoch": int(text), "authority_id": None, "key_id": None,
+                "previous_key_id": None, "retired_key_ids": []}
+    try:
+        value = json.loads(text)
+    except ValueError as error:
+        raise Refused("the authority floor is not a bounded integer or document") from error
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        raise Refused("malformed authority floor document")
+    epoch = value.get("epoch")
+    authority_id = value.get("authority_id")
+    key_id = value.get("key_id")
+    previous = value.get("previous_key_id")
+    retired = value.get("retired_key_ids", [])
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or not 1 <= epoch <= MAX_EPOCH:
+        raise Refused("malformed authority floor epoch")
+    if not isinstance(authority_id, str) or not AUTHORITY_ID_RE.fullmatch(authority_id):
+        raise Refused("the authority floor must name one exact authority")
+    if not isinstance(key_id, str) or not KEY_ID_RE.fullmatch(key_id):
+        raise Refused("the authority floor must name one exact signing identity")
+    if previous is not None and (
+        not isinstance(previous, str) or not KEY_ID_RE.fullmatch(previous)
+    ):
+        raise Refused("malformed authority floor previous_key_id")
+    if not isinstance(retired, list) or len(retired) > 16:
+        raise Refused("malformed authority floor retired key list")
+    for entry in retired:
+        if not isinstance(entry, str) or not KEY_ID_RE.fullmatch(entry):
+            raise Refused("malformed retired signing identity")
+    return {
+        "epoch": epoch, "authority_id": authority_id, "key_id": key_id,
+        "previous_key_id": previous, "retired_key_ids": retired,
+    }
+
+
+def check_authority_epoch(claims, path: Path = EPOCH_FLOOR) -> None:
+    """Refuse a capability minted by a control plane that has been fenced.
+
+    `claims` is the token's `{authority_id, authority_key_id, authority_epoch}`,
+    or a bare epoch / None from an unmigrated control plane.
+
+    A restored authority rotates its control signing identity before it
+    serves, and the restore runbook pins every endpoint to that exact identity.
+    From that moment the original — still running, still reachable, still holding
+    its old private key — is refused here whatever epoch it claims, because the
+    thing being compared is which key generation minted the token and not how
+    large a number it contains.
+    """
+    if isinstance(claims, int) or claims is None:
+        claims = {"authority_epoch": claims}
+    floor = read_epoch_floor(path)
+    epoch = claims.get("authority_epoch")
+    authority_id = claims.get("authority_id")
+    key_id = claims.get("authority_key_id")
+
+    if floor is None:
+        return
+    if epoch is None:
+        raise Refused(
+            f"this endpoint is pinned to authority epoch {floor['epoch']}; a "
+            "capability minted without an epoch is refused"
+        )
+    if isinstance(epoch, bool) or not isinstance(epoch, int):
+        raise Refused("malformed authority epoch")
+    if not 1 <= epoch <= MAX_EPOCH:
+        raise Refused("the authority epoch is out of range")
+
+    if floor["authority_id"] is None:
+        # The supported legacy pin: the epoch is all this endpoint was told.
+        if epoch < floor["epoch"]:
+            raise Refused(
+                f"stale authority: epoch {epoch} is below this endpoint's floor "
+                f"{floor['epoch']}"
+            )
+        return
+
+    if not isinstance(authority_id, str) or not AUTHORITY_ID_RE.fullmatch(authority_id):
+        raise Refused("this endpoint is pinned to an exact control authority")
+    if authority_id != floor["authority_id"]:
+        raise Refused(
+            f"this endpoint admits authority {floor['authority_id']}, not {authority_id}"
+        )
+    if not isinstance(key_id, str) or not KEY_ID_RE.fullmatch(key_id):
+        raise Refused("this endpoint is pinned to an exact control signing identity")
+    if key_id in floor["retired_key_ids"]:
+        raise Refused(
+            f"signing identity {key_id} has been retired at this endpoint; the "
+            "authority holding it was fenced and no epoch re-admits it"
+        )
+    if key_id == floor["previous_key_id"]:
+        # Phase one of a two-phase cutover still admits the outgoing identity,
+        # whose tokens carry the older epoch by construction.
+        return
+    if key_id != floor["key_id"]:
+        raise Refused(
+            f"this endpoint admits signing identity {floor['key_id']}, not {key_id}"
+        )
+    if epoch < floor["epoch"]:
+        raise Refused(
+            f"stale authority: epoch {epoch} is below this endpoint's floor "
+            f"{floor['epoch']}"
+        )
+
+
+def open_allowed_signers(path: Path) -> int:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(descriptor)
+    if (
+        not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        or info.st_uid != 0 or info.st_mode & 0o022
+        or info.st_size <= 0 or info.st_size > 16384
+    ):
+        os.close(descriptor)
+        raise Refused("allowed signers must be one bounded root-owned file")
+    return descriptor
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["--supports-targeted-test-policy"]:
+        print("targeted-v1")
+        return 0
+    entry = Path(__file__).absolute()
+    if len(argv) == 2 and argv[0] == "--read-executor-profile":
+        try:
+            endpoint = Path(argv[1]).absolute()
+            if endpoint.parent != entry.parent or endpoint.name not in {
+                "ai-link-codex-task", "ai-link-codex-linux-task",
+            }:
+                raise Refused("unexpected executor command path")
+            profile = read_executor_profile(entry)
+            if profile != read_executor_profile(endpoint):
+                raise Refused("endpoint and verifier profiles differ")
+        except (Refused, OSError, ValueError) as error:
+            print(f"ai-link-verify-capability: {error}", file=sys.stderr)
+            return 65
+        for key in ("host_id", "endpoint_id", "state_dir", "projects_dir", "executor_user"):
+            print(f"{key}\t{profile[key]}")
+        return 0
+    legacy_signers = None
+    if len(argv) >= 2 and argv[0] == "--allowed-signers":
+        legacy_signers = Path(argv[1])
+        argv = argv[2:]
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--print-claims", action="store_true")
+    parser.add_argument("--check-targeted-test-policy", action="store_true")
+    parser.add_argument("provider")
+    parser.add_argument("host")
+    parser.add_argument("verb")
+    parser.add_argument("token")
+    parser.add_argument("payload_file")
+    parser.add_argument("operands", nargs="*")
+    arguments = parser.parse_args(argv)
+    try:
+        profile = None
+        try:
+            entry.with_name(entry.name + ".json").lstat()
+        except FileNotFoundError:
+            if arguments.provider == "codex" and not LEGACY_CODEX_RUNTIME:
+                raise Refused("executor profile is required") from None
+        else:
+            profile = read_executor_profile(entry)
+        if profile is None:
+            # Private and non-Codex callers retain the existing signer contract.
+            allowed_signers = legacy_signers or Path("/usr/local/libexec/ai-link/remote-authority.allowed_signers")
+            bindings = {}
+        else:
+            if legacy_signers is not None:
+                raise Refused("executor profile does not allow a signer override")
+            if arguments.provider != "codex" or arguments.host != profile["host_id"]:
+                raise Refused("remote capability does not bind exact provider and host")
+            allowed_signers = Path(profile["allowed_signers"])
+            bindings = dict(signer_principal=profile["signer_principal"], endpoint_id=profile["endpoint_id"])
+        if not allowed_signers.is_absolute() or ".." in allowed_signers.parts:
+            raise Refused("allowed signers path must be absolute")
+        if arguments.payload_file.startswith("sha256:"):
+            payload_sha = arguments.payload_file.removeprefix("sha256:")
+            if len(payload_sha) != 64 or any(c not in "0123456789abcdef" for c in payload_sha):
+                raise Refused("malformed declared payload digest")
+        else:
+            payload_sha = hashlib.sha256(Path(arguments.payload_file).read_bytes()).hexdigest()
+        claims = verify(
+            arguments.token, allowed_signers, provider=arguments.provider,
+            host=arguments.host, verb=arguments.verb, operands=arguments.operands,
+            payload_sha256=payload_sha, **bindings,
+        )
+        # The relay only verifies the signature. A launching endpoint asks for
+        # claims and must opt in to checking the marker before starting Codex.
+        if "test_policy" in claims and arguments.print_claims and not arguments.check_targeted_test_policy:
+            raise Refused("this endpoint cannot check the signed targeted test policy")
+    except (Refused, OSError, ValueError) as error:
+        print(f"ai-link-verify-capability: {error}", file=sys.stderr)
+        return 65
+    if arguments.print_claims:
+        public = {
+            key: claims.get(key)
+            for key in (
+                "jti", "lease_id", "lease_owner", "endpoint", "node_id",
+                "instance_id", "lane", "profile", "target_agent",
+                "inventory_generation", "route_generation", "node_authority_epoch",
+            )
+        }
+        if isinstance(claims.get("expire_attempts"), dict) and arguments.verb == "cleanup":
+            public["expire_attempts"] = claims["expire_attempts"]
+        if "test_policy" in claims:
+            public["test_policy"] = claims["test_policy"]
+        print(json.dumps(public, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

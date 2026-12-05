@@ -1,0 +1,15 @@
+# /var/lib/ai-link-owner/.ssh/authorized_keys — one line, one key, one program.
+#
+# This is the only way an owner decision made on an owner workstation
+# reaches the coordinator. The key authenticates the connection; the signed
+# intent on stdin authenticates the decision. Both are required, so neither the
+# relay nor the transport is enough on its own.
+#
+# Install with mode 0600, owned by ai-link-owner, and replace the key material
+# with the owner's public key. `restrict` disables everything and the explicit
+# options are kept as documentation of what stays disabled.
+#
+# Usage from the owner's machine:
+#   ai-link intent approve TASK --sha SHA | ssh ai-link-owner@coordinator.example
+#
+command="/usr/local/libexec/ai-link/ai-link-owner-ingress",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-user-rc,restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI_REPLACE_WITH_THE_OWNER_PUBLIC_KEY owner-approval

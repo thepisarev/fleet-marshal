@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "aliases": {
+    "example": "demo"
+  },
+  "repositories": {
+    "demo": {
+      "hosts": {
+        "operator-src": {
+          "path": "/home/marshal-operator/projects/demo",
+          "remote": "https://github.com/example/demo.git"
+        },
+        "linux-node": {
+          "path": "/var/lib/ai-link-codex/projects/demo",
+          "remote": "https://github.com/example/demo.git"
+        }
+      }
+    }
+  }
+}

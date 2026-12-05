@@ -1,0 +1,4 @@
+# Replace only the public-key placeholder. The ai-link-owner account must have
+# a real shell because sshd invokes forced commands through it; the password is
+# locked and this restricted key is its only accepted login path.
+restrict,command="/usr/local/libexec/ai-link/ai-link-owner-gateway" ssh-ed25519 REPLACE_WITH_OWNER_PUBLIC_KEY ai-link-owner-gateway

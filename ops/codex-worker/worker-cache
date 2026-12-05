@@ -1,0 +1,1847 @@
+#!/usr/bin/python3 -I
+"""Bound disposable mirrors; hold directory locks across jobs and rsync."""
+import fcntl
+import errno
+import ctypes
+import hashlib
+import base64
+import calendar
+import json
+from contextlib import contextmanager
+import os
+import posixpath
+import pwd
+from pathlib import Path
+import re
+import runpy
+import shutil
+import stat
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+# Standalone entry points share this bootstrap before any adjacent code can run.
+def private_settings(path, role, entry, public_validator=None):
+    anchor = Path("/")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(anchor, directory_flags)
+    try:
+        for part in (*path.parent.relative_to(anchor).parts, None):
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("unsafe installation directory")
+            if part is not None:
+                if part == "..":
+                    raise ValueError("invalid installation directory")
+                child = os.open(part, directory_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+
+        def read_file(name, limit, exact_mode=True):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                mode = stat.S_IMODE(info.st_mode)
+                if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or mode & 0o022
+                        or (exact_mode and mode != 0o644)
+                        or info.st_nlink != 1 or info.st_size > limit):
+                    raise ValueError("unsafe installation file: " + name)
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("oversized installation file: " + name)
+                return data
+        if public_validator is not None:
+            return public_validator(read_file(path.name, 16384, exact_mode=False)), {}
+        reader = {"__name__": "worker_profile"}
+        exec(compile(read_file("worker-profile.py", 65536), "worker-profile.py", "exec"), reader)
+        return reader["settings_for"](read_file(path.name, 16384), role, entry)
+    finally:
+        os.close(fd)
+
+
+ENDPOINT_PROFILE = Path("/usr/local/libexec/ai-link/ai-link-codex-task.json")
+entry = Path(__file__).absolute()
+PROFILE = {}
+if (str(entry).endswith("/.local/libexec/worker-cache")
+        or os.environ.get("AI_LINK_REQUIRE_WORKER_PROFILE") == "1"):
+    PROFILE, _ = private_settings(ENDPOINT_PROFILE, "cache_helper", entry)
+
+ACCOUNT_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+ROOT = Path(PROFILE.get('worker_root') or ACCOUNT_HOME / '.local/share/ai-link-worker')
+REGISTRY = Path(PROFILE.get('repository_registry') or '/usr/local/lib/ai-link/registry.json')
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+DAY = 86400
+CODEX_SESSION_DAYS = 14
+INSTALL_OPTIONS = (
+    'omit', 'include', 'ignore-scripts', 'legacy-peer-deps', 'install-links',
+    'install-strategy', 'bin-links', 'optional', 'production', 'registry',
+    'strict-peer-deps', 'engine-strict', 'cpu', 'os', 'libc', 'script-shell',
+)
+NPM_CONFIG_PREFIX = 'npm_config_'
+BUILD_ENV = ('CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'PYTHON',
+             NPM_CONFIG_PREFIX + 'build_from_source', 'NODE_ENV')
+
+
+def worker_profile():
+    return str(PROFILE.get('worker_profile') or ACCOUNT_HOME / '.local/etc/ai-link-worker/worker.sb')
+
+
+def codex_root():
+    return Path(PROFILE.get('state_root') or ROOT.parent / 'ai-link-codex')
+
+
+def dependency_inputs(workdir, node, npm, env):
+    """Capture exact project bytes and effective install identity, without logging config."""
+    workdir = Path(workdir)
+    if any(not Path(executable).is_absolute() for executable in (node, npm)):
+        raise ValueError('dependency runtime must use absolute executable paths')
+    def read_file(fd, name, optional=False):
+        try:
+            opened = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError:
+            if optional:
+                return None
+            raise
+        with os.fdopen(opened, 'rb') as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError('dependency input is not a regular file')
+            return source.read()
+    with descriptor(nofollow_directory(workdir)) as directory_fd:
+        for unsupported in ('npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock'):
+            if read_file(directory_fd, unsupported, optional=True) is not None:
+                raise ValueError('shared dependency install requires only package-lock.json')
+        manifest = read_file(directory_fd, 'package.json')
+        lockfile = read_file(directory_fd, 'package-lock.json')
+        npmrc = read_file(directory_fd, '.npmrc', optional=True)
+    # npm config does not execute project lifecycle scripts. Explicit runtime
+    # paths and no NODE_OPTIONS prevent ambient Node preload hooks here.
+    environment = {key: value for key, value in env.items() if key != 'NODE_OPTIONS'}
+    def query(argv):
+        result = subprocess.run(argv, cwd=workdir, env=environment, capture_output=True,
+                                text=True, timeout=15)
+        if result.returncode:
+            raise ValueError('dependency runtime/config query failed')
+        return result.stdout
+    runtime = json.loads(query([str(node), '-p', 'JSON.stringify({node:process.version,'
+        'abi:process.versions.modules,platform:process.platform,arch:process.arch})']))
+    runtime['npm'] = query([str(node), str(Path(npm).resolve()), '--version']).strip()
+    config = json.loads(query([str(node), str(Path(npm).resolve()), 'config', 'list', '--json']))
+    # Do not silently drop npm authorization or move owner credentials into
+    # a shared build. Such projects retain their ordinary npm-ci path.
+    auth_names = ('_auth', '_authtoken', '_password', 'username', 'certfile', 'keyfile')
+    if any(value and key.lower().rsplit(':', 1)[-1] in auth_names for key, value in config.items()):
+        raise ValueError('npm authorization is not supported by the shared sample; use ordinary npm ci')
+    configs = [npmrc]
+    for name in ('userconfig', 'globalconfig'):
+        path = config.get(name)
+        if isinstance(path, str) and Path(path).is_absolute():
+            with descriptor(nofollow_directory(Path(path).parent)) as parent:
+                configs.append(read_file(parent, Path(path).name, optional=True))
+    for data in configs:
+        if data and (b'${' in data or re.search(
+                rb'(?im)^\s*[^\r\n=]*?(?:_auth(?:Token)?|_password|username|certfile|keyfile)\s*=', data)):
+            raise ValueError('npm authorization/interpolation requires ordinary npm ci')
+    options = {key: config.get(key) for key in (*INSTALL_OPTIONS, 'workspace', 'workspaces', 'include-workspace-root')}
+    return dict(manifest=manifest, lockfile=lockfile, npmrc=npmrc, runtime=runtime,
+                options=options, build_env={key: environment[key] for key in BUILD_ENV if key in environment})
+
+
+def install_shared_dependencies(workdir, project, *, node, npm, env, wait_seconds=0):
+    """A supervised caller owns its workspace lock; never replace existing dependencies.
+
+    Cold build and warm clone have one path for Heavy and AI-Link. Busy keys
+    raise EWOULDBLOCK for the caller to wait; no duplicate cold install.
+    """
+    workdir = Path(workdir)
+    with descriptor(nofollow_directory(workdir)) as target:
+        try:
+            os.stat('node_modules', dir_fd=target, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError('task dependencies already exist; not replacing them')
+        inputs = dependency_inputs(workdir, node, npm, env)
+        key = installed_dependency_key(project, **inputs, private_lifecycle=True)
+        hook_env = {name: value for name, value in env.items() if name != 'NODE_OPTIONS'}
+        hook_env['PATH'] = str(Path(node).parent) + ':' + env.get('PATH', '/usr/bin:/bin')
+        def hooks(phase):
+            command = ['/usr/bin/sandbox-exec', '-D', 'WORKDIR=' + str(workdir), '-f', worker_profile(),
+                       *project_lifecycle_command(node, npm, workdir, inputs['options'], phase=phase)]
+            if subprocess.run(command, cwd=workdir, env=hook_env, timeout=600).returncode:
+                raise RuntimeError('private dependency lifecycle failed')
+        early = (int(inputs['runtime']['npm'].split('.')[0]) >= 12
+                 and bool(json.loads(inputs['manifest']).get('scripts', {}).get('preinstall'))
+                 and not inputs['options'].get('ignore-scripts'))
+        if early:
+            hooks('before')
+            # A preinstall may configure npm. Never reuse the old sample key
+            # or copy newly introduced credentials into the shared builder.
+            inputs = dependency_inputs(workdir, node, npm, env)
+            key = installed_dependency_key(project, **inputs, private_lifecycle=True)
+        with descriptor(nofollow_directory(ROOT)) as cache, \
+             descriptor(archive_directory(cache, ('npm-installed',), create=True)) as store:
+            def build(staging, entry):
+                build_dependency_sample(staging, ROOT / 'npm-installed' / key / 'build',
+                    key_fd=entry, node=node, npm=npm, **{name: inputs[name] for name in
+                        ('manifest', 'lockfile', 'npmrc', 'options', 'build_env')})
+            deadline = time.monotonic() + wait_seconds
+            announced = False
+            while True:
+                try:
+                    with installed_dependency_sample(store, key, build) as source:
+                        clone_dependency_tree(source, target, 'node_modules', merge_existing=early)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    if not announced:
+                        print('dependency sample is being built or still in use; waiting', file=sys.stderr)
+                        announced = True
+                    time.sleep(min(1, max(0, deadline - time.monotonic())))
+        # The cache cannot be written by project hooks: the sandbox allows
+        # writes to this private workspace and the existing worker temp/home.
+        hooks('after' if early else 'all')
+    return key
+
+
+def inherited_project_fd():
+    return int(os.environ.get("AI_LINK_WORKER_CACHE_FD") or os.environ["PRO_WORKER_CACHE_FD"])
+
+
+def shared_install_entry(kind, target):
+    """Resolve only existing disposable task/worker identities; no arbitrary path install."""
+    def read(path):
+        with descriptor(nofollow_directory(path.parent)) as parent:
+            with os.fdopen(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                   dir_fd=parent), 'rb') as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError('unsafe dependency identity file')
+                return source.read()
+    registry = json.loads(read(REGISTRY))
+    if kind == 'install-heavy':
+        if not NAME.fullmatch(target):
+            raise ValueError('invalid Heavy project')
+        workdir = ROOT / 'projects' / target
+        metadata = json.loads(read(ROOT / 'identities' / (target + '.json')))
+        if metadata.get('remote_name') != target:
+            raise ValueError('Heavy dependency identity mismatch')
+        project = dependency_project(registry, PROFILE.get('coordinator_node', 'linux-node'),
+                                     metadata['repo_slug'])
+        # wrap owns this inherited fd throughout the worker job. Opening a
+        # second EX lock would wait on our own supervisor.
+        workspace_lock = os.dup(inherited_project_fd())
+    elif kind == 'install-codex':
+        workdir = Path(target)
+        endpoint = codex_root()
+        relative = workdir.relative_to(endpoint / 'worktrees')
+        if (len(relative.parts) != 2 or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', relative.parts[0])
+                or not re.fullmatch(r'attempt-[1-9][0-9]*', relative.parts[1])):
+            raise ValueError('invalid Codex dependency worktree')
+        identity = read(endpoint / 'tasks' / ('task-' + relative.parts[0]) /
+                        relative.parts[1] / 'identity').decode().strip().split('|')
+        if len(identity) != 2 or not re.fullmatch('[0-9a-f]{64}', identity[1]):
+            raise ValueError('invalid Codex dependency identity')
+        project = dependency_project(registry, PROFILE.get('host', 'mac-node'), identity[0])
+        workspace_lock = nofollow_directory(workdir)
+    else:
+        raise ValueError('unknown dependency install caller')
+    with descriptor(workspace_lock), descriptor(nofollow_directory(workdir)) as checked:
+        held, actual = os.fstat(workspace_lock), os.fstat(checked)
+        if (held.st_dev, held.st_ino) != (actual.st_dev, actual.st_ino):
+            raise ValueError('dependency workspace lock mismatch')
+        fcntl.flock(workspace_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Match Heavy's preparation environment for both callers. No owner
+        # credentials or ambient Node preload are copied into this environment.
+        with descriptor(nofollow_directory(ROOT)) as cache_root:
+            for name in ('home', 'tmp'):
+                with descriptor(archive_directory(cache_root, (name,), create=True)):
+                    pass
+        env = {'HOME': str(ROOT / 'home'), 'PATH': '/usr/local/bin:/usr/bin:/bin',
+               'TMPDIR': str(ROOT / 'tmp'),
+               **{name: os.environ[name] for name in BUILD_ENV if name in os.environ}}
+        supported = {*INSTALL_OPTIONS, 'workspace', 'workspaces', 'include-workspace-root'}
+        for name, value in os.environ.items():
+            if not name.lower().startswith(NPM_CONFIG_PREFIX) or name in BUILD_ENV:
+                continue
+            option = name.lower().removeprefix(NPM_CONFIG_PREFIX).replace('_', '-')
+            if option in {'cache', 'fetch-retries', 'fetch-retry-mintimeout',
+                          'fetch-retry-maxtimeout'}:
+                continue  # Transport/storage policy does not change installed dependencies.
+            if option not in supported:
+                raise ValueError('unsupported npm environment requires ordinary npm ci')
+            env[name] = value
+        # Never derive the shared sample from Heavy's cross-project writable HOME.
+        with tempfile.TemporaryDirectory(prefix='dependency-home-', dir=ROOT / 'tmp') as home:
+            env['HOME'] = home
+            for name in ('userconfig', 'globalconfig'):
+                config = Path(home) / (name + '.npmrc')
+                with config.open('xb'):
+                    pass
+                env['npm_config_' + name] = str(config)
+            node = '/usr/local/bin/node'
+            npm = '/usr/local/bin/npm'
+            return install_shared_dependencies(workdir, project, node=node, npm=npm, env=env, wait_seconds=600)
+
+
+def dependency_sample_manifest(manifest):
+    """Only the sample's manifest is rewritten; project hooks run privately.
+
+    Do not pass --ignore-scripts to the sample install: dependency packages
+    still need their own native builds. Root scripts and implicit node-gyp
+    must instead be deferred until after cloning into the project.
+    """
+    package = json.loads(manifest)
+    if not isinstance(package, dict):
+        raise ValueError('package manifest must be an object')
+    package.pop('scripts', None)
+    package['gypfile'] = False
+    return json.dumps(package, sort_keys=True, separators=(',', ':')).encode()
+
+
+def build_dependency_sample(staging_fd, staging_path, *, key_fd, manifest, lockfile, npmrc,
+                            node, npm, options, build_env, timeout=600):
+    """Cold install in a private scratch tree, with the existing worker sandbox.
+
+    The caller holds the key lock. This is not an endpoint preflight: cold
+    installation belongs to the supervised job, after durable acceptance.
+    Do not harvest arbitrary node_modules from a completed model task.
+    """
+    staging_path = Path(staging_path)
+    with descriptor(nofollow_directory(staging_path)) as checked:
+        actual, expected = os.fstat(checked), os.fstat(staging_fd)
+        if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+            raise ValueError('dependency build path does not match locked directory')
+    if set(build_env) - set(BUILD_ENV):
+        raise ValueError('unsupported dependency build environment')
+    for executable in (node, npm):
+        if not Path(executable).is_absolute():
+            raise ValueError('dependency runtime must use absolute executable paths')
+    inputs = {'package.json': dependency_sample_manifest(manifest),
+              'package-lock.json': lockfile, 'user.npmrc': b'', 'global.npmrc': b''}
+    if npmrc is not None:
+        inputs['.npmrc'] = npmrc
+    for name, data in inputs.items():
+        with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                               0o600, dir_fd=staging_fd), 'wb') as output:
+            output.write(data)
+    command = ['/usr/bin/sandbox-exec', '-D', 'WORKDIR=' + str(staging_path), '-f',
+               worker_profile(),
+               str(node), str(Path(npm).resolve()), 'ci', '--prefer-offline', '--no-audit', '--no-fund']
+    for key in INSTALL_OPTIONS:
+        value = options.get(key)
+        for item in value if isinstance(value, list) else [value]:
+            if item is not None:
+                text = str(item).lower() if isinstance(item, bool) else str(item)
+                command.append('--' + key + '=' + text)
+    os.mkdir('.home', mode=0o700, dir_fd=staging_fd)
+    env = {'PATH': str(Path(node).parent) + ':/usr/local/bin:/usr/bin:/bin',
+           'HOME': str(staging_path / '.home'), 'TMPDIR': str(staging_path),
+           'npm_config_cache': str(staging_path / '.npm-cache'),
+           'npm_config_userconfig': str(staging_path / 'user.npmrc'),
+           'npm_config_globalconfig': str(staging_path / 'global.npmrc'), **build_env}
+    # npm may retain the staging directory, never the publication lock. After
+    # helper failure, require_idle_sample checks that directory before reuse.
+    result = subprocess.run(command, cwd=staging_path, env=env, pass_fds=(staging_fd,),
+                            capture_output=True, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f'dependency sample install failed: rc={result.returncode}, '
+                           f'stderr_sha256={hashlib.sha256(result.stderr).hexdigest()}')
+    if tree_unused(staging_path, staging_fd) is not True:
+        raise RuntimeError('dependency sample still has active or unverified processes')
+
+
+def require_idle_sample(fd):
+    """Resolve the open directory itself, then use the existing lsof canary."""
+    if sys.platform == 'darwin':
+        path = os.fsdecode(fcntl.fcntl(fd, 50, bytes(1024)).split(b'\0', 1)[0])  # F_GETPATH
+    elif sys.platform.startswith('linux'):
+        path = os.readlink(f'/proc/self/fd/{fd}')
+    else:
+        raise OSError(errno.ENOTSUP, 'sample process inspection unavailable')
+    if tree_unused(path, fd) is not True:
+        raise BlockingIOError(errno.EBUSY, 'sample has active or unverified processes')
+
+
+def freeze_dependency_tree(fd):
+    """Freeze only a just-built private sample, never a task's node_modules."""
+    root = os.fstat(fd)
+    if root.st_uid != os.geteuid() or getattr(root, 'st_flags', 0):
+        raise ValueError('sample ownership or flags are unsuitable')
+    device = root.st_dev
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if info.st_dev != device or getattr(info, 'st_flags', 0):
+            raise ValueError('sample metadata or mount is unsuitable')
+        if stat.S_ISLNK(info.st_mode):
+            continue  # Clone traversal independently validates link resolution.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        if stat.S_ISDIR(info.st_mode):
+            flags |= os.O_DIRECTORY
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('sample contains special files or hardlinks')
+        with descriptor(os.open(name, flags, dir_fd=fd)) as child:
+            current = os.fstat(child)
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                raise ValueError('sample changed during publication')
+            if stat.S_ISDIR(info.st_mode):
+                freeze_dependency_tree(child)
+            else:
+                os.fchmod(child, (stat.S_IMODE(info.st_mode) & 0o555) | 0o400)
+    os.fchmod(fd, 0o555)
+
+
+@contextmanager
+def installed_dependency_sample(store_fd, key, build):
+    """Publish once per key; keep a borrowed sample pinned until caller exits.
+
+    build receives the fresh build-directory fd and locked key fd, and must finish all
+    supervised install processes before returning. Only this trusted builder
+    may populate samples, never harvesting a model's mutable dependencies.
+    Busy keys return EWOULDBLOCK so callers can defer without blocking the
+    global task admission loop. They must not publish an alternative sample.
+    """
+    if not isinstance(key, str) or not re.fullmatch('[0-9a-f]{64}', key):
+        raise ValueError('invalid installed dependency key')
+    with descriptor(archive_directory(store_fd, (key,), create=True)) as entry:
+        def open_complete():
+            fd = os.open('node_modules', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                         dir_fd=entry)
+            if os.fstat(fd).st_mode & 0o222:
+                os.close(fd)
+                raise FileNotFoundError('publication did not finish freezing the sample')
+            return fd
+        fcntl.flock(entry, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        opened = os.fstat(entry)
+        named = os.stat(key, dir_fd=store_fd, follow_symlinks=False)
+        if ((opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+                or opened.st_dev != os.fstat(store_fd).st_dev):
+            raise ValueError('dependency key was detached or mounted')
+        try:
+            sample = open_complete()
+        except FileNotFoundError:
+            fcntl.flock(entry, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            named = os.stat(key, dir_fd=store_fd, follow_symlinks=False)
+            if (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino):
+                raise ValueError('dependency key was detached while upgrading lock')
+            try:
+                sample = open_complete()
+            except FileNotFoundError:
+                sample = None
+            # A crash before publication leaves only build/, not a usable
+            # node_modules. Recover that exact scratch directory under EX.
+            if sample is None:
+                try:
+                    incomplete = os.open('node_modules', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                         dir_fd=entry)
+                except FileNotFoundError:
+                    pass
+                else:
+                    with descriptor(incomplete):
+                        if os.fstat(incomplete).st_dev != opened.st_dev:
+                            raise ValueError('incomplete sample crosses a mount')
+                        require_idle_sample(incomplete)
+                        clear_directory(incomplete, preserve=False)
+                    os.rmdir('node_modules', dir_fd=entry)
+                with descriptor(archive_directory(entry, ('build',), create=True)) as staging:
+                    if os.fstat(staging).st_dev != opened.st_dev:
+                        raise ValueError('sample staging crosses a mount')
+                    require_idle_sample(staging)
+                    clear_directory(staging, preserve=False)
+                    build(staging, entry)
+                    require_idle_sample(staging)
+                    with descriptor(os.open('node_modules', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                            dir_fd=staging)) as built:
+                        if os.fstat(built).st_dev != opened.st_dev:
+                            raise ValueError('sample build crosses a mount')
+                        freeze_dependency_tree(built)
+                        # macOS requires write permission on the directory
+                        # being renamed. EX excludes readers until frozen again.
+                        os.fchmod(built, 0o755)
+                        os.rename('node_modules', 'node_modules', src_dir_fd=staging, dst_dir_fd=entry)
+                        os.fchmod(built, 0o555)
+                    clear_directory(staging, preserve=False)
+                os.rmdir('build', dir_fd=entry)
+                sample = os.open('node_modules', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                 dir_fd=entry)
+        with descriptor(sample):
+            if os.fstat(sample).st_mode & 0o222:
+                raise ValueError('published dependency sample is mutable')
+            os.utime(entry, None)
+            fcntl.flock(entry, fcntl.LOCK_SH)
+            yield sample
+
+
+def project_lifecycle_command(node, npm, workdir, options, *, phase='all'):
+    """Caller must execute this inside the existing project sandbox.
+
+    Use the matching npm's own lifecycle runner, not npm run (which would
+    run pre/post hooks twice). No downloaded tool or separate authority.
+    npm ci runs these root events after installing dependency packages.
+    """
+    settings = {key: options.get(key) for key in INSTALL_OPTIONS}
+    script = r'''
+const fs = require('fs'), path = require('path');
+const [npm, workdir, serialized, phase] = process.argv.slice(1);
+const settings = JSON.parse(serialized);
+const cli = fs.realpathSync(npm);
+const npmPath = path.resolve(path.dirname(cli), '..');
+const earlyPreinstall = Number(require(path.join(npmPath, 'package.json')).version.split('.')[0]) >= 12;
+const load = name => require(path.join(npmPath, 'node_modules', name));
+const runScript = load('@npmcli/run-script');
+const Config = load('@npmcli/config');
+const definitions = load('@npmcli/config/lib/definitions');
+process.chdir(workdir);
+process.env.npm_command = 'ci';
+process.env.npm_execpath = cli;
+process.env.npm_node_execpath = process.execPath;
+process.env.INIT_CWD = workdir;
+(async () => {
+  const argv = [process.execPath, cli, 'ci'];
+  for (const [key, value] of Object.entries(settings)) {
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (item !== null) argv.push(`--${key}=${item}`);
+    }
+  }
+  const config = new Config({...definitions, npmPath, argv, warn: false});
+  await config.load();
+  const effective = config.flat; // npm normalizes include/omit and NODE_ENV.
+  if (effective.ignoreScripts) return;
+  // Shared installation has no root hooks. Cloning changes node_modules in
+  // this private project, so its dependencies hooks belong here too.
+  const modules = path.join(workdir, 'node_modules');
+  const changed = fs.existsSync(modules) && fs.readdirSync(modules).some(n => !n.startsWith('.'));
+  let events = ['preinstall', 'install', 'postinstall', 'prepublish', 'preprepare', 'prepare', 'postprepare'];
+  if (earlyPreinstall) events.shift();
+  if (changed) events.unshift('predependencies', 'dependencies', 'postdependencies');
+  if (earlyPreinstall && phase !== 'after') events.unshift('preinstall');
+  if (phase === 'before') events = earlyPreinstall ? ['preinstall'] : [];
+  for (const event of events) {
+    await runScript({path: workdir, event, args: [], stdio: 'inherit',
+      scriptShell: effective.scriptShell || undefined});
+  }
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+'''
+    return [str(node), '-e', script, str(npm), str(workdir), json.dumps(settings), phase]
+
+
+def dependency_project(registry, host, name):
+    """Resolve existing worker/endpoint metadata through the shared registry.
+
+    The adapter supplies a coordinator checkout name. Codex supplies the
+    checkout name recorded for its endpoint. Registry node IDs match exactly.
+    """
+    if (host not in (PROFILE.get('host', 'mac-node'), PROFILE.get('coordinator_node', 'linux-node'))
+            or not isinstance(name, str) or not NAME.fullmatch(name)):
+        raise ValueError('invalid dependency project identity')
+    candidates = set()
+    for project, repository in registry['repositories'].items():
+        target = repository.get('hosts', {}).get(host)
+        if not target:
+            continue
+        if (name == project or registry.get('aliases', {}).get(name) == project
+                or Path(target['path']).name == name):
+            candidates.add(project)
+    if len(candidates) != 1:
+        raise ValueError('dependency project is unregistered or ambiguous')
+    return candidates.pop()
+
+
+def installed_dependency_key(project, *, lockfile, manifest, npmrc, runtime, options, build_env,
+                             private_lifecycle=False):
+    """One content key for private clones, independent of task/worktree paths.
+
+    Runtime is the measured Node version/ABI, npm version and platform/arch.
+    Build settings are supplied explicitly, never a dump of the environment.
+    The result carries no config contents or credentials.
+    """
+    if not isinstance(project, str) or not NAME.fullmatch(project):
+        raise ValueError('invalid dependency project')
+    if set(runtime) != {'node', 'abi', 'npm', 'platform', 'arch'} or any(
+            not isinstance(value, str) or not value for value in runtime.values()):
+        raise ValueError('incomplete dependency runtime identity')
+    if not isinstance(lockfile, bytes) or not lockfile or not isinstance(manifest, bytes) or not manifest:
+        raise ValueError('dependency inputs must be exact nonempty bytes')
+    if npmrc is not None and not isinstance(npmrc, bytes):
+        raise ValueError('npmrc must be exact bytes or absent')
+    package, lock = json.loads(manifest), json.loads(lockfile)
+    if (package.get('workspaces') or any(options.get(key) not in (None, False, [])
+            for key in ('workspace', 'workspaces', 'include-workspace-root'))):
+        raise ValueError('workspace installs are not shared')
+    if not private_lifecycle and any(key in package.get('scripts', {}) for key in (
+            'preinstall', 'install', 'postinstall', 'prepare', 'prepublish',
+            'preprepare', 'postprepare')):
+        raise ValueError('project lifecycle scripts are not shared')
+    dependency_sections = {'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'}
+    def reject_spec(value):
+        if isinstance(value, str) and value.startswith(('file:', 'link:', 'workspace:', './', '../', '/')):
+            raise ValueError('local dependency inputs are not shared')
+    def check_package(entry):
+        if entry.get('link') is True:
+            raise ValueError('local dependency links are not shared')
+        for key in ('resolved', 'version'):
+            reject_spec(entry.get(key))
+        for section in dependency_sections:
+            for value in entry.get(section, {}).values():
+                if isinstance(value, dict):  # npm lockfile v1 nested entries
+                    check_package(value)
+                else:
+                    reject_spec(value)
+    check_package(package)
+    check_package(lock)
+    for entry in lock.get('packages', {}).values():
+        check_package(entry)
+    value = {
+        'project': project, 'runtime': runtime,
+        'lockfile': hashlib.sha256(lockfile).hexdigest(),
+        'manifest': hashlib.sha256(manifest).hexdigest(),
+        'npmrc': None if npmrc is None else hashlib.sha256(npmrc).hexdigest(),
+        'options': {key: options.get(key) for key in INSTALL_OPTIONS},
+        'build_env': build_env,
+    }
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def clone_dependency_tree(source_fd, parent_fd, name, *, merge_existing=False):
+    """Clone a locked immutable sample into a locked private workspace.
+
+    Callers retain the sample/workspace directory locks through publication.
+    Every regular file must clone successfully; no space-consuming copy
+    fallback. Use fd-relative traversal, including cleanup of a partial clone.
+    """
+    if not NAME.fullmatch(name) or name in {'.', '..'}:
+        raise ValueError('invalid dependency clone name')
+    if sys.platform != 'darwin':
+        raise OSError(errno.ENOTSUP, 'dependency clones require APFS')
+    library = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    clone = library.fclonefileat
+    clone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    clone.restype = ctypes.c_int
+    device = os.fstat(source_fd).st_dev
+
+    def copy_directory(source, target, relative):
+        if os.fstat(target).st_dev != device:
+            raise ValueError('dependency destination is mounted')
+        info = os.fstat(source)
+        if not stat.S_ISDIR(info.st_mode) or info.st_dev != device or info.st_mode & 0o222:
+            raise ValueError('dependency sample directory is mutable or mounted')
+        for child in os.listdir(source):
+            entry = os.stat(child, dir_fd=source, follow_symlinks=False)
+            if entry.st_dev != device:
+                raise ValueError('dependency sample crosses a mount')
+            if stat.S_ISLNK(entry.st_mode):
+                link = os.readlink(child, dir_fd=source)
+                resolved = posixpath.normpath(posixpath.join(*relative, link))
+                if link.startswith('/') or resolved == '..' or resolved.startswith('../'):
+                    raise ValueError('dependency link escapes the sample')
+                # Check the original component order, before collapsing '..'.
+                # Chained links are deliberately unsupported: lexical normpath
+                # alone would accept a -> '.', b -> a/../outside.
+                stack = list(relative)
+                for component in link.split('/'):
+                    if component in ('', '.'):
+                        continue
+                    if component == '..':
+                        if not stack:
+                            raise ValueError('dependency link escapes the sample')
+                        stack.pop()
+                        continue
+                    root = os.dup(source_fd)
+                    try:
+                        for directory_name in stack:
+                            following = os.open(directory_name, os.O_RDONLY | os.O_DIRECTORY
+                                                | os.O_NOFOLLOW, dir_fd=root)
+                            os.close(root)
+                            root = following
+                        target_info = os.stat(component, dir_fd=root, follow_symlinks=False)
+                        if stat.S_ISLNK(target_info.st_mode):
+                            raise ValueError('chained dependency links are not shared')
+                    finally:
+                        os.close(root)
+                    stack.append(component)
+                os.symlink(link, child, dir_fd=target)
+            elif stat.S_ISDIR(entry.st_mode):
+                try:
+                    os.mkdir(child, 0o700, dir_fd=target)
+                except FileExistsError:
+                    if not merge_existing:
+                        raise
+                with descriptor(os.open(child, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                        dir_fd=source)) as src, \
+                     descriptor(os.open(child, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                        dir_fd=target)) as dst:
+                    copy_directory(src, dst, (*relative, child))
+            elif stat.S_ISREG(entry.st_mode):
+                with descriptor(os.open(child, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                        dir_fd=source)) as src:
+                    opened = os.fstat(src)
+                    if (not stat.S_ISREG(opened.st_mode) or opened.st_dev != device
+                            or opened.st_mode & 0o222 or opened.st_nlink != 1):
+                        raise ValueError('dependency sample file is mutable or shared by hardlink')
+                    if clone(src, target, os.fsencode(child), 0):
+                        raise OSError(ctypes.get_errno(), 'APFS clone unavailable; no copy fallback')
+                    with descriptor(os.open(child, os.O_RDONLY | os.O_NOFOLLOW,
+                                            dir_fd=target)) as dst:
+                        os.fchmod(dst, (stat.S_IMODE(opened.st_mode) & 0o777) | 0o200)
+            else:
+                raise ValueError('special file in dependency sample')
+
+    created = False
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+        created = True
+    except FileExistsError:
+        if not merge_existing:
+            raise
+    with descriptor(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=parent_fd)) as destination:
+        try:
+            copy_directory(source_fd, destination, ())
+        except BaseException:
+            if created:
+                clear_directory(destination, preserve=False)
+                os.rmdir(name, dir_fd=parent_fd)
+            raise
+
+
+def nofollow_directory(path):
+    """Open an absolute directory without following any symlink component."""
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError('unsafe absolute directory')
+    fd = directory('/')
+    try:
+        for component in path.parts[1:]:
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def session_task_metadata(path):
+    with descriptor(nofollow_directory(path.parent)) as parent, \
+         descriptor(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)) as fd:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            raise ValueError('unsafe session task metadata')
+        raw = os.read(fd, 65537)
+        if len(raw) > 65536:
+            raise ValueError('oversized session task metadata')
+        return json.loads(raw)
+
+
+def prune_codex_sessions():
+    """Rotate only inactive, terminal AI-Link transcripts; ambiguity preserves data."""
+    sessions = Path(PROFILE.get('codex_sessions') or ACCOUNT_HOME / '.codex/sessions')
+    endpoint = codex_root()
+    trees = endpoint / 'worktrees'
+    if sessions.resolve() != sessions or endpoint.resolve() != endpoint:
+        return 0
+    cutoff = time.time() - CODEX_SESSION_DAYS * DAY
+    candidates = []
+    for path in sessions.glob('*/*/*/*.jsonl'):
+        try:
+            if path.resolve() != path:
+                continue
+            with descriptor(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as fd:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
+                    continue
+                with os.fdopen(os.dup(fd), 'rb') as stream:
+                    header = json.loads(stream.readline(65537))
+            if not isinstance(header, dict) or header.get('type') != 'session_meta':
+                continue
+            payload = header.get('payload')
+            if not isinstance(payload, dict) or not isinstance(payload.get('cwd'), str):
+                continue
+            cwd = Path(payload['cwd'])
+            if not cwd.is_absolute() or cwd.resolve() != cwd:
+                continue
+            if cwd.is_relative_to(trees):
+                parts = cwd.relative_to(trees).parts
+            else:
+                review = cwd.relative_to(endpoint / 'tasks').parts
+                if len(review) < 3 or not review[0].startswith('task-') or review[2] != 'review-repo':
+                    continue
+                parts = (review[0][5:], review[1])
+            if (len(parts) < 2 or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', parts[0])
+                    or not re.fullmatch(r'attempt-[1-9][0-9]*', parts[1])):
+                continue
+            attempt = endpoint / 'tasks' / ('task-' + parts[0]) / parts[1]
+            meta = attempt / 'meta.json'
+            if meta.resolve() != meta or (attempt / 'needs-finalize.json').exists():
+                continue
+            state = session_task_metadata(meta)
+            if (not isinstance(state, dict) or state.get('state') not in {'done', 'failed', 'crashed', 'cancelled'}
+                    or state.get('work_preserved')):
+                continue
+            candidates.append((path, info, trees / parts[0], attempt))
+        except (OSError, ValueError, TypeError):
+            continue
+    if not candidates:
+        return 0
+    # One process inspection for the batch, never hundreds of lsof invocations.
+    removed = 0
+    with descriptor(nofollow_directory(sessions)) as session_fd:
+        scan = subprocess.run(['/usr/sbin/lsof', '-n', '-P', '-u', str(os.getuid()), '-F', 'pftn0'],
+                              capture_output=True, timeout=15)
+        for path, previous, task_tree, attempt in candidates:
+            inspection = tree_unused(sessions, session_fd, scan=scan,
+                                     roots=(str(path), str(task_tree), str(attempt.parent)))
+            if inspection is None:
+                return removed
+            if not inspection:
+                continue
+            try:
+                # Reuse the endpoint's claim guard. While held, no task-lock
+                # owner can appear between lifecycle checks and unlink.
+                locks = endpoint / 'run/task-locks'
+                with descriptor(nofollow_directory(locks)) as lock_parent, \
+                     descriptor(os.open('.claim.guard', os.O_RDWR | os.O_NOFOLLOW,
+                                        dir_fd=lock_parent)) as guard:
+                    if not stat.S_ISREG(os.fstat(guard).st_mode):
+                        continue
+                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if any(name.startswith(task_tree.name + '.attempt-') and name.endswith('.lock')
+                           for name in os.listdir(lock_parent)):
+                        continue
+                    state = session_task_metadata(attempt / 'meta.json')
+                    if (not isinstance(state, dict) or state.get('state') not in {'done', 'failed', 'crashed', 'cancelled'}
+                            or state.get('work_preserved') or os.path.lexists(attempt / 'needs-finalize.json')):
+                        continue
+                    alive = False
+                    for name in ('runner.pid', 'child.pid', 'pgid'):
+                        marker = attempt / name
+                        if not os.path.lexists(marker):
+                            continue
+                        pid = session_task_metadata(marker)
+                        if type(pid) is not int or not 1 < pid < 2147483648:
+                            alive = True
+                            break
+                        try:
+                            os.kill(-pid if name == 'pgid' else pid, 0)
+                            alive |= not pid_reused(marker, pid)
+                        except ProcessLookupError:
+                            pass
+                    if alive:
+                        continue
+                    with descriptor(nofollow_directory(path.parent)) as parent:
+                        current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                        if (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_size) != (
+                                previous.st_dev, previous.st_ino, previous.st_mtime_ns, previous.st_size):
+                            continue
+                        os.unlink(path.name, dir_fd=parent)
+                    removed += 1
+            except (OSError, ValueError) as error:
+                cleanup_error('Codex session rotation', error)
+    if removed:
+        print('pruned_codex_sessions=' + str(removed), flush=True)
+    return removed
+
+
+def lockfile_archives(workdir):
+    """Only hash-addressed downloads; no package names/URLs become paths."""
+    try:
+        with descriptor(os.open(Path(workdir) / 'package-lock.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as fd:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return set()
+            with os.fdopen(os.dup(fd), 'rb') as stream:
+                raw = stream.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            return set()  # cache optimization only, never an admission limit
+        lock = json.loads(raw)
+        if (not isinstance(lock, dict) or type(lock.get('lockfileVersion')) is not int
+                or lock['lockfileVersion'] not in {1, 2, 3}):
+            return set()
+        pending, digests = [lock], set()
+        while pending:
+            item = pending.pop()
+            integrity = item.get('integrity')
+            resolved = item.get('resolved', '')
+            # Share only unscoped public npm registry tarballs. Private/scoped,
+            # URL, git and local dependencies retain ordinary private caching.
+            public_archive = isinstance(resolved, str) and re.fullmatch(
+                r'https://registry\.npmjs\.org/[a-z0-9][a-z0-9._-]*/-/[a-zA-Z0-9._-]+\.tgz', resolved)
+            if isinstance(integrity, str) and public_archive:
+                for part in integrity.split():
+                    if part.startswith('sha512-'):
+                        try:
+                            value = base64.b64decode(part[7:], validate=True)
+                        except ValueError:
+                            continue
+                        if len(value) == 64:
+                            digests.add(value.hex())
+            for field in ('packages', 'dependencies'):
+                children = item.get(field)
+                if isinstance(children, dict):
+                    pending.extend(value for value in children.values() if isinstance(value, dict))
+        return digests
+    except (OSError, ValueError, RecursionError):
+        return set()
+
+
+def clone_archive(source_fd, destination_fd, name, digest):
+    """Publish a private CoW snapshot, never a hardlink to mutable source bytes."""
+    if not re.fullmatch(r"[0-9a-f]{128}", digest) or name != digest[4:]:
+        raise ValueError("invalid npm archive digest")
+    source_info = os.fstat(source_fd)
+    if not stat.S_ISREG(source_info.st_mode):
+        raise ValueError("archive source is not a regular file")
+    if source_info.st_size > 512 * 1024**2 or getattr(source_info, 'st_flags', 0):
+        raise ValueError('archive metadata or size not suitable for optional cache')
+    library = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    attributes = library.flistxattr
+    attributes.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    attributes.restype = ctypes.c_ssize_t
+    clone = library.fclonefileat
+    clone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    clone.restype = ctypes.c_int
+    temporary = '.clone-' + secrets.token_hex(16)
+    try:
+        if clone(source_fd, destination_fd, os.fsencode(temporary), 0):
+            raise OSError(ctypes.get_errno(), "archive clone unavailable; no full-copy fallback")
+        checksum = hashlib.sha512()
+        with descriptor(os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW,
+                                dir_fd=destination_fd)) as fd:
+            flags = library.fchflags
+            flags.argtypes = [ctypes.c_int, ctypes.c_uint]
+            flags.restype = ctypes.c_int
+            if flags(fd, 0):  # Only our new private inode; never the source.
+                raise ValueError('cloned archive flags cannot be cleared')
+            size = attributes(fd, None, 0, 0)
+            if size < 0 or size > 65536:
+                raise ValueError('cloned archive attributes unavailable')
+            if size:
+                names = ctypes.create_string_buffer(size)
+                count = attributes(fd, names, size, 0)
+                if count < 0:
+                    raise ValueError('cloned archive attributes unavailable')
+                remove = library.fremovexattr
+                remove.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+                remove.restype = ctypes.c_int
+                for attribute_name in names.raw[:count].split(b'\0'):
+                    if attribute_name and remove(fd, attribute_name, 0):
+                        raise ValueError('cloned archive attribute cannot be removed')
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                checksum.update(chunk)
+        if checksum.hexdigest() != digest:
+            raise ValueError("archive content differs from its digest")
+        with descriptor(os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=destination_fd)) as fd:
+            os.fchmod(fd, 0o444)
+            os.utime(fd)
+        try:
+            # Link our verified private inode atomically, without replacing an
+            # existing entry. Never link the original source inode.
+            os.link(temporary, name, src_dir_fd=destination_fd,
+                    dst_dir_fd=destination_fd, follow_symlinks=False)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=destination_fd)
+        except FileNotFoundError:
+            pass
+
+
+def archive_directory(root_fd, parts, create=False):
+    fd = os.dup(root_fd)
+    try:
+        for part in parts:
+            if not re.fullmatch(r'[A-Za-z0-9._-]+', part) or part in {'.', '..'}:
+                raise ValueError('invalid cache directory component')
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def transfer_archives(source_fd, destination_fd, digests, touch_source=False):
+    """Missing or unusable archives are cache misses, never task failures."""
+    copied = set()
+    for digest in sorted(digests):
+        if not re.fullmatch(r'[0-9a-f]{128}', digest):
+            continue
+        parts, name = ('sha512', digest[:2], digest[2:4]), digest[4:]
+        try:
+            if touch_source:
+                with descriptor(archive_directory(source_fd, parts)) as source_dir:
+                    if stat.S_ISREG(os.stat(name, dir_fd=source_dir, follow_symlinks=False).st_mode):
+                        os.utime(name, dir_fd=source_dir, follow_symlinks=False)
+            try:
+                with descriptor(archive_directory(destination_fd, parts)) as destination_dir:
+                    existing = os.stat(name, dir_fd=destination_dir, follow_symlinks=False)
+                    if stat.S_ISREG(existing.st_mode):
+                        os.utime(name, dir_fd=destination_dir, follow_symlinks=False)
+                    continue
+            except FileNotFoundError:
+                pass
+            with descriptor(archive_directory(source_fd, parts)) as source_dir, \
+                 descriptor(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                    dir_fd=source_dir)) as archive, \
+                 descriptor(archive_directory(destination_fd, parts, create=True)) as destination_dir:
+                if clone_archive(archive, destination_dir, name, digest):
+                    copied.add(digest)
+        except TimeoutError:
+            raise
+        except OSError as error:
+            if error.errno in {errno.ENOTSUP, errno.ENOSYS, errno.EXDEV, errno.ENOSPC, errno.EDQUOT}:
+                break  # never fall back to full copies of the archive store
+        except ValueError:
+            pass  # corrupt or non-regular entry; npm can fetch it normally
+    return copied
+
+
+def index_archives(cache, digests):
+    """Use npm's own index API; unindexed content is reclaimed by npm verify."""
+    integrities = ['sha512-' + base64.b64encode(bytes.fromhex(digest)).decode()
+                   for digest in sorted(digests) if re.fullmatch(r'[0-9a-f]{128}', digest)]
+    if not integrities:
+        return
+    program = r'''
+const cache = process.argv[1];
+const cacache = require(process.argv[2]);
+let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => { input += chunk; });
+process.stdin.on('end', async () => {
+  try {
+    for (const integrity of JSON.parse(input)) {
+      const content = await cacache.get.hasContent(cache, integrity);
+      if (content) await cacache.index.insert(cache, integrity, integrity, {size: content.size});
+    }
+  } catch (_) { process.exitCode = 1; }
+});
+'''
+    profile = '(version 1)(allow default)(deny file-write*)(deny network*)(allow file-write* (subpath (param "CACHE")))'
+    node = '/usr/local/bin/node'
+    cacache = '/usr/local/lib/node_modules/npm/node_modules/cacache'
+    result = subprocess.run(['/usr/bin/sandbox-exec', '-D', 'CACHE=' + str(cache), '-p', profile,
+                             str(node), '-e', program, str(cache), str(cacache)],
+                            input=json.dumps(integrities), text=True, capture_output=True,
+                            env={'PATH': '/usr/local/bin:/usr/bin:/bin'}, cwd='/', timeout=30)
+    if result.returncode:
+        raise ValueError('npm archive indexing failed')
+
+def archive_budget():
+    return min(8 * 1024**3, max(0, shutil.disk_usage(ROOT).free - 12 * 1024**3))
+
+
+def dependency_tree_bytes(fd):
+    """Conservative logical size; never follow links or cross mounts."""
+    device, total = os.fstat(fd).st_dev, 0
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if info.st_dev != device:
+            raise ValueError('dependency cache crosses a mount')
+        if stat.S_ISDIR(info.st_mode):
+            with descriptor(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                    dir_fd=fd)) as child:
+                opened = os.fstat(child)
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise ValueError('dependency directory changed during sizing')
+                total += dependency_tree_bytes(child)
+        elif stat.S_ISREG(info.st_mode):
+            total += info.st_size
+        elif not stat.S_ISLNK(info.st_mode):
+            raise ValueError('special file in dependency cache')
+    return total
+
+
+def trim_dependency_images(store_fd, budget):
+    """Age/LRU pruning of cache-only keys; borrowers/builders lock key dirs.
+
+    An active key is never removed. Recheck inode and last-use time after the
+    size scan. Detach under its exclusive lock, then delete without a catalog
+    lock. The existing .pruned naming also recovers interrupted deletions.
+    Returns remaining bytes, or None when a builder prevents a stable scan.
+    """
+    entries, total = [], 0
+    device = os.fstat(store_fd).st_dev
+    for name in os.listdir(store_fd):
+        abandoned = re.fullmatch(r'\.pruned\.[0-9]+\.[0-9]+', name)
+        if not abandoned and not re.fullmatch('[0-9a-f]{64}', name):
+            continue
+        try:
+            with descriptor(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                    dir_fd=store_fd)) as child:
+                fcntl.flock(child, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                info = os.fstat(child)
+                if info.st_dev != device:
+                    raise ValueError('mounted dependency cache entry')
+                size = dependency_tree_bytes(child)
+                total += size
+                entries.append((0 if abandoned else info.st_mtime_ns, name, info, size))
+        except BlockingIOError:
+            return None
+        except (OSError, ValueError) as error:
+            cleanup_error('dependency cache scan', error)
+            return None
+    cutoff = time.time_ns() - 3 * DAY * 10**9
+    for last_use, name, previous, size in sorted(entries):
+        if last_use and total <= budget and last_use >= cutoff:
+            continue
+        try:
+            with descriptor(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                    dir_fd=store_fd)) as child:
+                fcntl.flock(child, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                current = os.fstat(child)
+                named = os.stat(name, dir_fd=store_fd, follow_symlinks=False)
+                if ((current.st_dev, current.st_ino) != (previous.st_dev, previous.st_ino)
+                        or (named.st_dev, named.st_ino) != (current.st_dev, current.st_ino)
+                        or current.st_mtime_ns != previous.st_mtime_ns):
+                    continue
+                require_idle_sample(child)
+                detached = name if not last_use else f'.pruned.{os.getpid()}.{time.time_ns()}'
+                if detached != name:
+                    os.rename(name, detached, src_dir_fd=store_fd, dst_dir_fd=store_fd)
+                clear_directory(child, preserve=False)
+                os.rmdir(detached, dir_fd=store_fd)
+                total -= size
+        except (OSError, ValueError) as error:
+            if not isinstance(error, (FileNotFoundError, BlockingIOError)):
+                cleanup_error('dependency cache pruning', error)
+    return total
+
+
+def trim_archives(root_fd, budget=8 * 1024**3, temporaries_only=False):
+    """Bound only the disposable archive store; private clones remain valid."""
+    entries = []
+
+    def collect(fd, prefix=()):
+        for name in os.listdir(fd):
+            try:
+                if len(prefix) < 2:
+                    if re.fullmatch('[0-9a-f]{2}', name):
+                        with descriptor(archive_directory(fd, (name,))) as child:
+                            collect(child, (*prefix, name))
+                        try:
+                            os.rmdir(name, dir_fd=fd)
+                        except OSError as error:
+                            if error.errno != errno.ENOTEMPTY:
+                                raise
+                    continue
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if re.fullmatch('[0-9a-f]{124}', name) and not temporaries_only:
+                    entries.append((info.st_mtime, info.st_size, *prefix, name))
+                elif re.fullmatch(r'\.clone-[0-9a-f]{32}', name):
+                    # Every publisher holds the store lock, so this is abandoned.
+                    entries.append((0, info.st_size, *prefix, name))
+            except TimeoutError:
+                raise
+            except OSError as error:
+                cleanup_error('npm archive scan', error)
+
+    try:
+        with descriptor(archive_directory(root_fd, ('sha512',))) as algorithm:
+            collect(algorithm)
+    except FileNotFoundError:
+        return
+    total = sum(item[1] for item in entries)
+    for timestamp, size, first, second, name in sorted(entries):
+        if total <= budget and time.time() - timestamp <= 3 * DAY:
+            continue
+        try:
+            with descriptor(archive_directory(root_fd, ('sha512', first, second))) as leaf:
+                os.unlink(name, dir_fd=leaf)
+            total -= size
+        except TimeoutError:
+            raise
+        except FileNotFoundError:
+            total -= size
+        except OSError as error:
+            cleanup_error('npm archive unlink', error)
+
+
+def sync_heavy_archives(project, harvest=False, codex=False):
+    def expired(_signum, _frame):
+        raise TimeoutError('optional archive cache deadline exceeded')
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(10 if harvest else 3)
+    try:
+        return _sync_codex_archives(project, harvest) if codex else _sync_heavy_archives(project, harvest)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _sync_heavy_archives(project, harvest=False):
+    if not NAME.fullmatch(project):
+        raise ValueError('invalid cache project')
+    workdir = ROOT / 'projects' / project
+    return sync_tree_archives(workdir, ('.worker', 'cache', 'npm'), harvest)
+
+
+def _sync_codex_archives(path, harvest=False):
+    workdir = Path(path)
+    relative = workdir.relative_to(codex_root() / 'worktrees')
+    if (len(relative.parts) != 2 or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', relative.parts[0])
+            or not re.fullmatch(r'attempt-[1-9][0-9]*', relative.parts[1])):
+        raise ValueError('invalid Codex cache worktree')
+    return sync_tree_archives(workdir, ('.git', 'ai-link-npm-cache'), harvest)
+
+
+def sync_tree_archives(workdir, cache_parts, harvest):
+    if workdir.resolve() != workdir:
+        raise ValueError('unsafe archive workdir')
+    digests = lockfile_archives(workdir)
+    if not digests:
+        if harvest:
+            try:
+                with descriptor(directory(workdir)) as tree, \
+                     descriptor(archive_directory(tree, (*cache_parts, '_cacache', 'content-v2'))) as private:
+                    trim_archives(private, budget=0, temporaries_only=True)
+            except OSError as error:
+                if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    raise
+        return
+    with descriptor(directory(ROOT)) as root, \
+         descriptor(archive_directory(root, ('npm-archives',), create=True)) as shared:
+        try:
+            fcntl.flock(shared, (fcntl.LOCK_EX if harvest else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not harvest:
+                return  # cache optimization must not queue a build
+            fcntl.flock(shared, fcntl.LOCK_EX)  # interrupted by the 10s deadline
+        with descriptor(directory(workdir)) as tree, \
+             descriptor(archive_directory(tree, (*cache_parts, '_cacache', 'content-v2'), create=not harvest)) as private:
+            if harvest:
+                # Caller has stopped the task and holds its existing cleanup lock.
+                trim_archives(private, budget=0, temporaries_only=True)
+                if archive_budget() == 0:
+                    return
+            copied = transfer_archives(private if harvest else shared, shared if harvest else private,
+                                       digests, touch_source=not harvest)
+        if harvest and copied:
+            trim_archives(shared, budget=archive_budget())
+    if not harvest:
+        index_archives(workdir.joinpath(*cache_parts, '_cacache'), copied)
+
+
+def prune_codex_dependencies():
+    """Drop reproducible dependencies, never task code, Git or result artifacts."""
+    root = codex_root()
+    if not root.is_dir() or root.resolve() != root:
+        return 0
+    # Some agents link dependencies from an older attempt rather than install.
+    shared = {p.resolve() for p in (root / "worktrees").glob("*/attempt-*/node_modules")
+              if p.is_symlink()}
+    removed = 0
+    for meta in (root / "tasks").glob("task-*/attempt-*/meta.json"):
+        attempt, task = meta.parent, meta.parent.parent.name
+        if not re.fullmatch(r"task-[0-9a-f-]{36}", task) or not re.fullmatch(r"attempt-[1-9][0-9]*", attempt.name):
+            continue
+        try:
+            if meta.resolve() != meta:
+                continue
+            state = session_task_metadata(meta)
+            if not isinstance(state, dict) or state.get("state") not in {'done', 'failed', 'crashed', 'cancelled'}:
+                continue
+            if os.path.lexists(attempt / "needs-finalize.json"):
+                continue
+            alive = False
+            for name in ("runner.pid", "child.pid", "pgid"):
+                marker = attempt / name
+                if os.path.lexists(marker):
+                    pid = session_task_metadata(marker)
+                    if type(pid) is not int or not 1 < pid < 2147483648:
+                        alive = True
+                        break
+                    try:
+                        os.kill(-pid if name == "pgid" else pid, 0)
+                        alive |= not pid_reused(marker, pid)
+                    except ProcessLookupError:
+                        pass
+            if alive:
+                continue
+            tree = root / "worktrees" / task[5:] / attempt.name
+            if not (tree / ".git").exists() or (tree / ".git").is_symlink():
+                continue
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(tree.parent)
+            for relative in ('node_modules', '.git/ai-link-npm-cache'):
+                target = tree / relative
+                if not target.is_dir() or target.resolve() != target or target in shared:
+                    continue
+                # Tracked dependencies can be source. Leave them untouched.
+                tracked = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(tree),
+                                          "ls-files", "--", relative],
+                                         env=env, capture_output=True, timeout=15)
+                if tracked.returncode or tracked.stdout:
+                    continue
+                if relative != 'node_modules':
+                    try:
+                        sync_heavy_archives(str(tree), harvest=True, codex=True)
+                    except Exception as error:
+                        cleanup_error('Codex archive harvest', error)
+                # Inspect outside the global claim guard: lsof/harvest and
+                # recursive unlink must not hold up unrelated task starts.
+                with descriptor(nofollow_directory(target)) as opened:
+                    if not tree_unused(target, opened):
+                        continue
+                    with descriptor(nofollow_directory(root / 'run/task-locks')) as locks, \
+                         descriptor(os.open('.claim.guard', os.O_RDWR | os.O_NOFOLLOW,
+                                            dir_fd=locks)) as guard:
+                        if not stat.S_ISREG(os.fstat(guard).st_mode):
+                            continue
+                        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if any(name.startswith(task[5:] + '.attempt-') and name.endswith('.lock')
+                               for name in os.listdir(locks)):
+                            continue
+                        if session_task_metadata(meta) != state or os.path.lexists(attempt / 'needs-finalize.json'):
+                            continue
+                        held, current = os.fstat(opened), target.lstat()
+                        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+                            continue
+                        # Reuse Heavy's detached-directory cleanup, including
+                        # its existing crash recovery scan of .pruned.*.
+                        with descriptor(nofollow_directory(ROOT / 'projects')) as projects:
+                            if os.fstat(projects).st_dev != held.st_dev:
+                                continue
+                            detached = ROOT / 'projects' / ('.pruned.%s.%s' % (os.getpid(), time.time_ns()))
+                            target.rename(detached)
+                remove_tree(detached)
+                removed += 1
+                print("pruned_codex_dependencies=" + task + "/" + attempt.name + '/' + relative, flush=True)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print("codex dependency cleanup skipped: " + task + ": " + str(error), file=sys.stderr)
+    return removed
+
+
+def clear_directory(parent_fd, preserve=True):
+    opened = os.fstat(parent_fd)
+    device = opened.st_dev
+    # Disposable outputs can be made read-only by a build. Restore only our
+    # own directory access, through the already validated fd; never chown.
+    if opened.st_uid == os.geteuid() and opened.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+        os.fchmod(parent_fd, stat.S_IMODE(opened.st_mode) | stat.S_IRWXU)
+    for name in os.listdir(parent_fd):
+        expected = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISDIR(expected.st_mode):
+            if preserve and name in {"node_modules", ".worker"}:
+                continue
+            with descriptor(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                    dir_fd=parent_fd)) as child:
+                actual = os.fstat(child)
+                if actual.st_dev != device or (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+                    raise OSError(errno.EXDEV, "refusing mounted or replaced directory", name)
+                clear_directory(child, preserve)
+            try:
+                os.rmdir(name, dir_fd=parent_fd)
+            except OSError as error:
+                if error.errno != errno.ENOTEMPTY or not preserve:
+                    raise
+        else:
+            os.unlink(name, dir_fd=parent_fd)
+
+
+def remove_tree(path):
+    with descriptor(directory(path.parent)) as parent:
+        with descriptor(directory(path)) as child:
+            if os.fstat(parent).st_dev != os.fstat(child).st_dev:
+                raise OSError(errno.EXDEV, "refusing mounted cleanup root", str(path))
+            clear_directory(child, preserve=False)
+        os.rmdir(path.name, dir_fd=parent)
+
+
+def cleanup_error(name, error):
+    try:
+        print("cleanup skipped: " + str(name) + ": " + str(error), file=sys.stderr)
+    except OSError:
+        pass
+
+
+def clean_outputs(project, fd=None):
+    inherited = fd is None
+    if inherited:
+        fd = inherited_project_fd()
+    try:
+        return _clean_outputs(project, fd)
+    finally:
+        if inherited:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _clean_outputs(project, fd):
+    if not NAME.fullmatch(project) or live(project):
+        return
+    target = ROOT / "projects" / project
+    # The supervisor retains this exact lock through child-process cleanup.
+    held, actual = os.fstat(fd), target.lstat()
+    if (held.st_dev != (ROOT / "projects").stat().st_dev
+            or (held.st_dev, held.st_ino) != (actual.st_dev, actual.st_ino) or target.is_symlink()):
+        raise ValueError("worker lock does not match copy")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return  # another sync/job has acquired the same copy
+    # Written only after the supervisor has stopped the job's process tree.
+    # Keep it on interrupted deletion; a new sync/run clears it under its lock.
+    marker = ROOT / "run" / (project + ".finished")
+    with descriptor(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)):
+        pass
+    try:
+        sync_heavy_archives(project, harvest=True)
+    except Exception as error:
+        cleanup_error('npm archive harvest', error)
+    clear_directory(fd)
+    marker.unlink()
+    (ROOT / "run" / (project + ".pid")).unlink(missing_ok=True)
+
+
+def directory(path):
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+@contextmanager
+def descriptor(fd):
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def touch(project):
+    identity = ROOT / "identities" / (project + ".json")
+    if identity.is_file() and not identity.is_symlink():
+        os.utime(identity, None, follow_symlinks=False)
+
+
+def pid_reused(path, pid):
+    """Ignore a recycled PID only when all matching process/group identities are newer."""
+    try:
+        stamp = path.stat().st_mtime + 1  # ps lstart has one-second resolution
+        result = subprocess.run(['/bin/ps', '-axo', 'pid=,pgid=,lstart='],
+            capture_output=True, text=True, env=dict(os.environ, LC_ALL='C', TZ='UTC0'), timeout=5)
+        if result.returncode or result.stderr:
+            return False
+        matched = False
+        leader = False
+        for line in result.stdout.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) != 3:
+                return False
+            if pid not in (int(fields[0]), int(fields[1])):
+                continue
+            matched = True
+            leader |= int(fields[0]) == pid
+            if calendar.timegm(time.strptime(fields[2].strip(), '%a %b %d %H:%M:%S %Y')) <= stamp:  # ps pads lstart
+                return False
+        return matched and leader  # younger children alone do NOT prove leader PID reuse
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def live(project, suffixes=(".pid", ".codex-review.pid")):
+    for suffix in suffixes:
+        try:
+            path = ROOT / "run" / (project + suffix)
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                return True
+            pid = int(path.read_text())
+            if pid <= 1:
+                return True
+            for candidate in (pid, -pid):
+                try:
+                    os.kill(candidate, 0)
+                except ProcessLookupError:
+                    continue
+                except PermissionError:
+                    pass  # existence is known; start identity may still be readable
+                if not pid_reused(path, pid):
+                    return True
+                break
+        except FileNotFoundError:
+            pass
+        except ProcessLookupError:
+            pass
+        except (ValueError, OverflowError, PermissionError):
+            cleanup_error(project, ValueError('invalid or inaccessible PID; recovery deferred'))
+            return True
+    return False
+
+
+def tree_unused(target, fd, *, scan=None, roots=None):
+    """Conservative recovery gate; not proof against a daemon retaining only a path string."""
+    try:
+        if scan is None:
+            scan = subprocess.run(['/usr/sbin/lsof', '-n', '-P', '-u', str(os.getuid()), '-F', 'pftn0'],
+                                  capture_output=True, timeout=15)
+        if scan.returncode or scan.stderr:
+            cleanup_error('recovery scan', RuntimeError(
+                f'lsof rc={scan.returncode}, stderr_sha256={hashlib.sha256(scan.stderr).hexdigest()}'))
+            return None
+        root = os.path.realpath(target)
+        roots = (root,) if roots is None else roots
+        records, entry, pid = [], {}, None
+        for field in scan.stdout.split(b'\0'):
+            field = field.lstrip(b'\n')
+            if not field:
+                continue
+            tag, value = chr(field[0]), os.fsdecode(field[1:])
+            if tag in ('p', 'f'):
+                if entry:
+                    records.append((pid, entry))
+                    entry = {}
+                if tag == 'p':
+                    pid = int(value)
+                else:
+                    entry['f'] = value
+            else:
+                entry[tag] = value
+        if entry:
+            records.append((pid, entry))
+        canary = False
+        for owner, item in records:
+            name = item.get('n')
+            if item.get('t') in ('REG', 'DIR') and not name:
+                cleanup_error('recovery scan', ValueError('unnamed vnode; incomplete inspection'))
+                return None
+            if not name:
+                continue
+            path = name  # lsof emits resolved vnode paths; never stat unrelated mounts.
+            if owner == os.getpid():
+                canary |= item.get('f') == str(fd) and item.get('t') == 'DIR' and path == root
+            elif any(path == item_root or path.startswith(item_root + os.sep) for item_root in roots):
+                return False
+        if not canary:
+            cleanup_error('recovery scan', ValueError('open-directory canary missing'))
+            return None
+        return True
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        cleanup_error('recovery scan', error)
+        return None
+
+
+def prune(limit=None):
+    projects = ROOT / "projects"
+    removed = 0
+    # Existing directories are locks: no service, lockfile or lease registry.
+    with descriptor(directory(ROOT / "identities")) as identity_lock:
+        try:
+            fcntl.flock(identity_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        installed_bytes = 0
+        try:
+            with descriptor(nofollow_directory(ROOT)) as root, \
+                 descriptor(archive_directory(root, ('npm-installed',))) as images:
+                installed_bytes = trim_dependency_images(images, archive_budget())
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as error:
+            installed_bytes = None
+            cleanup_error('installed dependency pruning', error)
+        try:
+            with descriptor(directory(ROOT)) as root, \
+                 descriptor(archive_directory(root, ('npm-archives',))) as archives:
+                fcntl.flock(archives, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if installed_bytes is not None:
+                    trim_archives(archives, budget=max(0, archive_budget() - installed_bytes))
+        except (OSError, ValueError) as error:
+            if not isinstance(error, (FileNotFoundError, BlockingIOError)):
+                cleanup_error('npm archive pruning', error)
+        # Same existing singleton as Heavy cleanup; runs off the admission path.
+        for cleanup in (prune_codex_dependencies, prune_codex_sessions):
+            try:
+                cleanup()
+            except Exception as error:
+                # One corrupt/disappearing dependency tree must not suppress
+                # transcript rotation, nor either operation block Heavy GC.
+                try:
+                    print("codex cleanup failed: " + str(error), file=sys.stderr)
+                except OSError:
+                    pass
+        for leftover in projects.glob(".pruned.*"):
+            if re.fullmatch(r"\.pruned\.[0-9]+\.[0-9]+", leftover.name) and not leftover.is_symlink():
+                try:
+                    remove_tree(leftover)
+                except Exception as error:
+                    cleanup_error(leftover, error)
+                    continue
+                removed += 1
+                if limit is not None and removed >= limit:
+                    return removed
+        entries = []
+        for identity in (ROOT / "identities").glob("*.json"):
+            name = identity.stem
+            try:
+                if NAME.fullmatch(name) and identity.is_file() and not identity.is_symlink():
+                    target = projects / name
+                    if target.is_dir() and not target.is_symlink():
+                        entries.append((identity.stat().st_mtime, name))
+            except OSError as error:
+                cleanup_error(name, error)
+        for _, name in sorted(entries):
+            if limit is not None and removed >= limit:
+                break
+            try:
+                removed += prune_project(name)
+            except Exception as error:
+                cleanup_error(name, error)
+    return removed
+
+
+def prune_project(name):
+    projects = ROOT / "projects"
+    target = projects / name
+    identity = ROOT / "identities" / (name + ".json")
+    with descriptor(directory(projects)) as root_lock:
+        try:
+            fcntl.flock(root_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        with descriptor(directory(target)) as project_lock:
+            try:
+                fcntl.flock(project_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            fcntl.flock(root_lock, fcntl.LOCK_UN)
+            age = time.time() - identity.stat().st_mtime
+            if live(name):
+                return 0
+            if age < 3 * DAY:
+                marker = ROOT / "run" / (name + ".finished")
+                abandoned = ROOT / "run" / (name + ".pid")
+                if not ((marker.is_file() and not marker.is_symlink()) or
+                        (abandoned.is_file() and not abandoned.is_symlink())):
+                    return 0
+            # Keep this copy exclusive, but never block unrelated admission
+            # on lsof (up to 15s) or output cleanup.
+            if not tree_unused(target, project_lock):
+                return 0
+            if age < 3 * DAY:
+                clean_outputs(name, project_lock)
+                return 0
+            try:
+                fcntl.flock(root_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+            held, actual = os.fstat(project_lock), target.lstat()
+            if target.is_symlink() or (held.st_dev, held.st_ino) != (actual.st_dev, actual.st_ino):
+                return 0
+            detached = projects / (".pruned.%s.%s" % (os.getpid(), time.time_ns()))
+            target.rename(detached)
+            identity.unlink()
+            (ROOT / "run" / (name + ".finished")).unlink(missing_ok=True)
+            (ROOT / "run" / (name + ".pid")).unlink(missing_ok=True)
+    remove_tree(detached)
+    print("pruned=" + name, flush=True)
+    return 1
+
+
+def worker_helper(key, variable, name):
+    """Resolve a sibling heavy helper the way dispatch does.
+
+    The validated installation profile wins. Unprofiled layouts use the
+    AI_LINK_WORKER_* settings dispatch already applied, then its defaults.
+    """
+    value = PROFILE.get(key) or os.environ.get(variable)
+    if value:
+        return Path(value)
+    return Path(os.environ.get("AI_LINK_WORKER_LIBEXEC") or ACCOUNT_HOME / ".local/libexec") / name
+
+
+def worker_run_command(project, encoded, deadline):
+    """Build the runner invocation after acquiring the disposable mirror lock."""
+    runner = worker_helper("runner", "AI_LINK_WORKER_RUNNER", "ai-link-worker-runner.py")
+    capacity = worker_helper("capacity_helper", "AI_LINK_WORKER_CAPACITY", "ai-link-provider-capacity")
+    executor = worker_helper("exec_helper", "AI_LINK_WORKER_EXEC", "ai-link-worker-exec")
+    prefix = "partner:" if project.startswith("p-") else ""
+    owner, review_owner = (f"{prefix}heavy-worker:{project}", f"{prefix}heavy-review:{project}")
+    # wrap() has already checked the worker PID and recovered stale outputs.
+    # Keep the review PID fence for legacy launches and check both pool owners.
+    if live(project, (".codex-review.pid",)):
+        raise BlockingIOError(errno.EAGAIN, "a heavy review is already running", project)
+    # This is the same read-only check as the capacity CLI. Load the fixed,
+    # host-installed helper here to avoid booting a second Python for it.
+    if not capacity.is_file() or not os.access(capacity, os.X_OK):
+        print("worker capacity helper is missing or is not executable", file=sys.stderr)
+        raise SystemExit(70)
+    try:
+        provider = runpy.run_path(str(capacity))
+    except (OSError, SyntaxError) as error:
+        print(f"worker capacity helper could not be loaded: {error}", file=sys.stderr)
+        raise SystemExit(70) from error
+    try:
+        already_running = provider["lookup"](owner, review_owner)
+    except provider["CensusUnavailable"] as error:
+        provider["die"](str(error), 70)
+    if already_running is not None:
+        raise BlockingIOError(errno.EAGAIN, "a heavy job is already running", project)
+    if not os.access(runner, os.X_OK):
+        print("worker timeout supervisor is missing", file=sys.stderr)
+        raise SystemExit(70)
+    budget = deadline - int(time.time())
+    if not 60 < budget <= 2700:
+        raise SystemExit(124)
+    return [str(runner), "--budget-seconds", str(budget), "--capacity-helper", str(capacity),
+            "--capacity-owner", owner, "--", str(executor), encoded,
+            str(ROOT / "projects" / project), str(ROOT / "run" / (project + ".pid"))]
+
+
+def gate_stamp(name):
+    value = os.environ.get(name, "")
+    return int(value) if re.fullmatch(r"[0-9]{1,20}", value) else 0
+
+
+def wrap(project, command, *, enter_project=False, deadline=None):
+    entered = time.time_ns()
+    if not NAME.fullmatch(project) or not command:
+        raise ValueError("invalid cache invocation")
+    projects = ROOT / "projects"
+    while True:
+        with descriptor(directory(projects)) as root_lock:
+            fcntl.flock(root_lock, fcntl.LOCK_SH)
+            target = projects / project
+            if deadline is None:
+                target.mkdir(exist_ok=True)
+            try:
+                project_fd = directory(target)
+            except (FileNotFoundError, NotADirectoryError):
+                if deadline is None:
+                    raise
+                print(f"worker copy not found: {project}", file=sys.stderr)
+                raise SystemExit(66)
+            try:
+                fcntl.flock(project_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(project_fd)
+                raise BlockingIOError(errno.EAGAIN, 'project copy is locked by another operation', project)
+            else:
+                break
+    try:
+        pidfile = ROOT / "run" / (project + ".pid")
+        if pidfile.exists() or pidfile.is_symlink():
+            if pidfile.is_symlink() or not pidfile.is_file() or pidfile.stat().st_size > 32:
+                raise ValueError('unsafe worker PID file; inspect before retrying')
+            if not 1 < int(pidfile.read_text()) < 2147483648:
+                raise ValueError('invalid worker PID file; inspect before retrying')
+            if live(project, (".pid",)):
+                raise BlockingIOError(errno.EAGAIN, 'previous worker run still active or unverified', project)
+            inspection = tree_unused(target, project_fd)
+            if inspection is None:
+                raise OSError(errno.EIO, 'worker process inspection failed; inspect cache-cleanup.log', project)
+            if not inspection:
+                raise BlockingIOError(errno.EAGAIN, 'previous worker descendants still active', project)
+            pidfile.unlink()
+        (ROOT / "run" / (project + ".finished")).unlink(missing_ok=True)
+        touch(project)
+        # The installer replaces the helper before dispatch. Both generations
+        # must recognize the same inherited project lock during that window.
+        env = dict(os.environ, AI_LINK_WORKER_CACHE_WRAPPED=project,
+                   AI_LINK_WORKER_CACHE_FD=str(project_fd),
+                   PRO_WORKER_CACHE_WRAPPED=project, PRO_WORKER_CACHE_FD=str(project_fd))
+        if deadline is not None:
+            locked = time.time_ns()
+            command = worker_run_command(project, command[0], deadline)
+            env["AI_LINK_WORKER_CLEANUP_ROOT"] = env["KZC_WORKER_CLEANUP_ROOT"] = str(target)
+            start = gate_stamp("KZC_GATE_START_NS")
+            parsed = gate_stamp("KZC_GATE_PARSED_NS")
+            ready = time.time_ns()
+            if 0 < start <= parsed <= entered <= locked <= ready:
+                parse = (parsed - start) / 1e9
+                dispatch = (entered - parsed) / 1e9
+                cache = (locked - entered) / 1e9
+                idle = (ready - locked) / 1e9
+                print(f"[heavy] gate-times parse={parse:.3f} dispatch={dispatch:.3f} "
+                      f"cache={cache:.3f} idle={idle:.3f}", file=sys.stderr, flush=True)
+        elif enter_project:
+            # Use the held inode as cwd, with no unguarded path lookup or shell.
+            os.fchdir(project_fd)
+            start = gate_stamp("KZC_GATE_START_NS")
+            ready = time.time_ns()
+            if 0 < start <= ready:
+                print(f"[heavy] sync-gate={(ready - start) / 1e9:.3f}s", file=sys.stderr, flush=True)
+        # Preserve the original SSH process/signal path; only inherit its lock.
+        os.set_inheritable(project_fd, True)
+        os.execvpe(command[0], command, env)
+    finally:
+        os.close(project_fd)
+
+
+def schedule_prune():
+    # Admission on a full disk must not wait for thousands of unlink calls.
+    # The identities-directory lock allows only one sweep at a time.
+    log = ROOT / "run/cache-cleanup.log"
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        if os.fstat(fd).st_size > 262144:
+            os.ftruncate(fd, 0)
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "prune"],
+                         stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
+                         start_new_session=True)
+    finally:
+        os.close(fd)
+
+
+def main():
+    if sys.argv[1:] == ["prune"]:
+        os.nice(10)
+    if not ROOT.is_absolute() or '..' in ROOT.parts or any(
+            path.is_symlink() for path in (ROOT, ROOT / "projects", ROOT / "identities", ROOT / "run")):
+        raise ValueError("unsafe worker cache root")
+    if len(sys.argv) == 3 and sys.argv[1] in {'install-heavy', 'install-codex'}:
+        print('shared_dependencies=' + shared_install_entry(sys.argv[1], sys.argv[2]))
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] in {'seed', 'seed-codex', 'harvest-codex'}:
+        try:
+            sync_heavy_archives(sys.argv[2], harvest=sys.argv[1] == 'harvest-codex',
+                                codex=sys.argv[1] != 'seed')
+        except Exception as error:
+            cleanup_error('npm archive seed', error)
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "finish":
+        try:
+            clean_outputs(sys.argv[2])
+        finally:
+            if os.environ.get("AI_LINK_WORKER_SCHEDULE_PRUNE",
+                              os.environ.get("PRO_WORKER_SCHEDULE_PRUNE")) == "1":
+                schedule_prune()
+        return 0
+    if sys.argv[1:] == ["prune"]:
+        print("pruned_count=" + str(prune()))
+        return 0
+    if sys.argv[1:] == ["auto"]:
+        schedule_prune()
+        return 0
+    if len(sys.argv) >= 4 and sys.argv[1] == "wrap":
+        return wrap(sys.argv[2], sys.argv[3:])
+    if len(sys.argv) >= 4 and sys.argv[1] == "wrap-rsync":
+        return wrap(sys.argv[2], sys.argv[3:], enter_project=True)
+    if len(sys.argv) == 5 and sys.argv[1] == "wrap-run":
+        if not (re.fullmatch(r"[A-Za-z0-9+/=]+", sys.argv[3]) and re.fullmatch(r"[0-9]{1,12}", sys.argv[4])):
+            raise ValueError("invalid worker invocation")
+        return wrap(sys.argv[2], sys.argv[3:4], deadline=int(sys.argv[4]))
+    raise ValueError("usage: ai-link-worker-cache prune|auto|wrap PROJECT COMMAND...|wrap-rsync PROJECT COMMAND..."
+                     "|wrap-run PROJECT BASE64_COMMAND DEADLINE")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BlockingIOError as error:
+        print("worker cache busy: " + str(error), file=sys.stderr)
+        sys.exit(75)
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired) as error:
+        print("worker cache: " + str(error), file=sys.stderr)
+        sys.exit(74)

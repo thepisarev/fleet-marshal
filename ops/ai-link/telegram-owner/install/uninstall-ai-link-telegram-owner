@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Recoverable, path-confined sidecar removal. Owner action/outbox state and
+# secrets are kept unless --purge-state is explicit.
+set -Eeuo pipefail
+
+purge_state=0
+root_prefix=/
+test_command_dir=
+while (( $# )); do
+  case "$1" in
+    --purge-state) purge_state=1; shift ;;
+    --test-root) root_prefix="${2:?--test-root needs a directory}"; shift 2 ;;
+    --test-command-dir)
+      test_command_dir="${2:?--test-command-dir needs a directory}"; shift 2 ;;
+    *)
+      echo "usage: $0 [--purge-state] [--test-root DIR --test-command-dir DIR]" >&2
+      exit 64
+      ;;
+  esac
+done
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+safe_remove="$here/safe-uninstall-sidecar-path.py"
+poller_preflight="$here/assert-poller-stopped-disabled"
+[[ -f "$safe_remove" && ! -L "$safe_remove" ]] \
+  || { echo "missing regular sidecar removal helper: $safe_remove" >&2; exit 70; }
+[[ -f "$poller_preflight" && -x "$poller_preflight" && ! -L "$poller_preflight" ]] \
+  || { echo "missing regular poller preflight: $poller_preflight" >&2; exit 70; }
+
+test_mode=0
+if [[ "$root_prefix" != / || -n "$test_command_dir" ]]; then
+  test_mode=1
+  [[ "$root_prefix" != / && -n "$test_command_dir" ]] \
+    || { echo "test mode requires both --test-root and --test-command-dir" >&2; exit 64; }
+  [[ -d "$root_prefix" && ! -L "$root_prefix" ]] \
+    || { echo "test root must be an existing non-symlink directory" >&2; exit 64; }
+  root_prefix="$(cd -P -- "$root_prefix" && pwd -P)"
+  [[ "$root_prefix" != / ]] || { echo "refusing / as a test root" >&2; exit 64; }
+  marker="$root_prefix/.ai-link-telegram-owner-uninstall-test-root"
+  [[ -f "$marker" && ! -L "$marker" \
+     && "$(<"$marker")" == AI-LINK-TELEGRAM-OWNER-UNINSTALL-TEST-ROOT ]] \
+    || { echo "test root lacks the exact sidecar uninstall marker" >&2; exit 64; }
+  [[ -d "$test_command_dir" && ! -L "$test_command_dir" ]] \
+    || { echo "test command dir must be an existing non-symlink directory" >&2; exit 64; }
+  test_command_dir="$(cd -P -- "$test_command_dir" && pwd -P)"
+  case "$test_command_dir/" in
+    "$root_prefix"/*/) ;;
+    *) echo "test command dir must resolve beneath the test root" >&2; exit 64 ;;
+  esac
+else
+  (( EUID == 0 )) || { echo "uninstaller must run as root" >&2; exit 77; }
+fi
+
+resolve_command() {
+  local name=$1 candidate
+  if (( test_mode )); then
+    candidate="$test_command_dir/$name"
+    [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]] \
+      || { echo "missing regular fake command: $candidate" >&2; return 70; }
+    printf '%s\n' "$candidate"
+  else
+    command -v "$name" \
+      || { echo "required command is unavailable: $name" >&2; return 70; }
+  fi
+}
+
+systemctl_bin="$(resolve_command systemctl)"
+unit=ai-link-telegram-owner.service
+package_paths=(
+  /etc/systemd/system/ai-link-telegram-owner.service
+  /usr/lib/tmpfiles.d/ai-link-telegram-owner.conf
+  /usr/local/lib/ai-link-telegram-owner
+)
+private_paths=(
+  /var/lib/ai-link-owner-telegram
+  /etc/ai-link/telegram-owner.json
+  /etc/ai-link/telegram-owner.token
+)
+selected_paths=("${package_paths[@]}")
+(( purge_state == 0 )) || selected_paths+=("${private_paths[@]}")
+
+safe_path() {
+  python3 "$safe_remove" --root "$root_prefix" "$@"
+}
+
+# Phase 1 is wholly read-only. Validate every selected namespace and the exact
+# systemd state vocabulary before stop/disable or the first unlink. This makes
+# an unsafe purge target a refusal, not a partially removed package.
+for logical in "${selected_paths[@]}"; do
+  safe_path check "$logical" >/dev/null
+done
+poller_state="$("$poller_preflight" --inspect --systemctl "$systemctl_bin")"
+[[ $poller_state == present || $poller_state == absent ]] \
+  || { echo "poller preflight returned an unknown classification" >&2; exit 70; }
+
+# Phase 2 changes service state. A disable failure is itself fatal even if a
+# later query happens to say inactive. Then prove both inactive and disabled.
+if [[ $poller_state == present ]]; then
+  "$systemctl_bin" disable --now "$unit" >/dev/null
+fi
+"$poller_preflight" --systemctl "$systemctl_bin" >/dev/null
+
+# Phase 3 removes only the exact, already-preflighted objects. The helper
+# revalidates with pinned descriptors immediately before each deletion.
+for logical in "${selected_paths[@]}"; do
+  safe_path remove "$logical" >/dev/null
+done
+"$systemctl_bin" daemon-reload
+# The manager view is part of the uninstall result too: do not report success
+# if reload exposed a remaining active/enabled alias or an unknown state.
+"$poller_preflight" --systemctl "$systemctl_bin" >/dev/null
+for logical in "${selected_paths[@]}"; do
+  safe_path absent "$logical" >/dev/null
+done
+
+if (( purge_state )); then
+  echo "Sidecar and explicitly requested private Telegram state removed."
+else
+  echo "Sidecar removed. Preserved /var/lib/ai-link-owner-telegram and private owner configuration."
+fi

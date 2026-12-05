@@ -1,0 +1,28 @@
+{
+  "schema_version": 2,
+  "generation": 1,
+  "nodes": {
+    "linux-node": {
+      "platform": "linux",
+      "agents": {
+        "codex": {
+          "node_id": "nd-00000000000000000000000000000077",
+          "instance_id": "in-00000000000000000000000000000077",
+          "authority_epoch": 1,
+          "capacity": 1,
+          "state": "disabled",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "ssh",
+              "endpoint": "linux-node-ssh",
+              "preference": 1
+            }
+          },
+          "default_route": "primary",
+          "description": "Codex CLI on the second Debian server"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Fleet Marshal Codex provider slice
+
+[Slice]
+# Cap each active provider slice to reserve capacity for the Linux node.
+MemoryHigh=1280M
+MemoryMax=1536M
+MemorySwapMax=256M
+TasksMax=64
+CPUQuota=100%
+IOWeight=25

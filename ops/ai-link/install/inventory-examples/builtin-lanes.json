@@ -1,0 +1,78 @@
+{
+  "schema_version": 2,
+  "generation": 1,
+  "nodes": {
+    "node-a": {
+      "platform": "linux",
+      "agents": {
+        "claude": {
+          "node_id": "nd-00000000000000000000000000000002",
+          "authority_epoch": 1,
+          "capacity": 8,
+          "default_route": "primary",
+          "description": "persistent Claude Code sessions on the coordinator",
+          "exclusive_write": true,
+          "fingerprints": [],
+          "instance_id": "in-00000000000000000000000000000002",
+          "routes": {
+            "primary": {
+              "description": "persistent Claude Code sessions on the coordinator",
+              "endpoint": "node-a-claude",
+              "preference": 1,
+              "transport": "local"
+            }
+          },
+          "state": "disabled"
+        }
+      }
+    },
+    "builder": {
+      "platform": "darwin",
+      "agents": {
+        "codex": {
+          "node_id": "nd-00000000000000000000000000000004",
+          "authority_epoch": 1,
+          "capacity": 1,
+          "default_route": "primary",
+          "description": "Codex CLI through the executor gateway",
+          "exclusive_write": true,
+          "fingerprints": [],
+          "instance_id": "in-00000000000000000000000000000004",
+          "routes": {
+            "primary": {
+              "description": "Codex CLI through the executor gateway",
+              "endpoint": "builder-codex",
+              "preference": 1,
+              "transport": "ssh"
+            }
+          },
+          "state": "disabled"
+        }
+      }
+    },
+    "node-b": {
+      "platform": "linux",
+      "agents": {
+        "codex": {
+          "node_id": "nd-00000000000000000000000000000008",
+          "capacity": 1,
+          "state": "disabled",
+          "authority_epoch": 1,
+          "instance_id": "in-00000000000000000000000000000008",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "ssh",
+              "endpoint": "node-b-codex",
+              "preference": 1,
+              "description": "Codex CLI through the Linux executor endpoint"
+            }
+          },
+          "default_route": "primary",
+          "fingerprints": [],
+          "description": "Codex CLI through the Linux executor endpoint"
+        }
+      }
+    }
+  }
+}

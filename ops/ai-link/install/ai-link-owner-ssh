@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Local owner workstation transport gate. The signed frame is stdin; no task value is ever
+# interpreted as an SSH option, hostname or remote command.
+set -Eeuo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+profile="$(/usr/bin/python3 -B "$here/owner_workstation_profile.py" gate)" || exit "$?"
+{
+  IFS= read -r expected_target
+  IFS= read -r identity
+  IFS= read -r known_hosts
+  IFS= read -r control_dir
+  IFS= read -r mux_socket_name
+  IFS= read -r ssh_port
+} <<< "$profile"
+readonly expected_target identity known_hosts control_dir mux_socket_name ssh_port
+[[ $# == 1 && "$1" == "$expected_target" ]] || {
+  echo 'ai-link-owner-ssh: target is pinned' >&2
+  exit 64
+}
+
+# Keep this key's connection separate from interactive and worker SSH. Each
+# channel still carries its own signed owner request; no command is replayed.
+mux_opts=(-o ControlMaster=no -o ControlPath=none)
+/bin/mkdir -m 700 "$control_dir" 2>/dev/null || true
+if [[ -e "$control_dir" || -L "$control_dir" ]]; then
+  if [[ $OSTYPE == darwin* ]]; then
+    control_owner_mode=$(/usr/bin/stat -f '%u:%Lp' "$control_dir" 2>/dev/null) || control_owner_mode=
+  else
+    control_owner_mode=$(/usr/bin/stat -c '%u:%a' "$control_dir" 2>/dev/null) || control_owner_mode=
+  fi
+  [[ -d "$control_dir" && ! -L "$control_dir" && "$control_owner_mode" == "$EUID:700" ]] || {
+    echo 'ai-link-owner-ssh: control directory must be private to its owner' >&2
+    exit 77
+  }
+  if [[ -w "$control_dir" ]]; then
+    control_path="$control_dir/$mux_socket_name"
+    # A profile port change must not reuse a master connected to another port.
+    if [[ "$ssh_port" != 22 ]]; then
+      control_path+="-%p"
+    fi
+    mux_opts=(-o ControlMaster=auto -o ControlPersist=60 -o ControlPath="$control_path")
+  fi
+fi
+
+exec /usr/bin/ssh \
+  -F /dev/null \
+  -T \
+  -o BatchMode=yes \
+  -o IdentitiesOnly=yes \
+  "${mux_opts[@]}" \
+  -o ClearAllForwardings=yes \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile="$known_hosts" \
+  -o ConnectTimeout=10 \
+  -o ConnectionAttempts=1 \
+  -o ServerAliveInterval=5 \
+  -o ServerAliveCountMax=3 \
+  -o TCPKeepAlive=yes \
+  -o IPQoS=none \
+  -o LogLevel=ERROR \
+  -p "$ssh_port" \
+  -i "$identity" \
+  -- "$expected_target"

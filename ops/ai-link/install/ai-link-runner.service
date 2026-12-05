@@ -1,0 +1,61 @@
+[Unit]
+Description=ai-link scheduler (drains the lane queues)
+Documentation=file:///usr/local/share/doc/ai-link/E2E-CHECKLIST.md
+# The scheduler asks the control service for every state change, so it is
+# useless without it and should follow it up and down.
+After=network.target ai-link-control.service
+Wants=ai-link-control.service
+# A restart storm would burn the attempt budget of every queued task. These
+# keys belong to [Unit]; systemd ignores them under [Service].
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# Lane threads share two glibc arenas instead of retaining one heap per thread.
+# No concurrency limit: large freed buffers return to the operating system.
+Environment=MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072
+Type=simple
+User=ai-link-runner
+# Keep the systemd-managed state tree on the runner's private group. The fresh
+# raw-client group reaches control.sock; `ai-link` remains CAS-only. Making
+# both supplementary avoids recursively re-owning the private cache and its
+# executor's snapshot subtree.
+Group=ai-link-runner
+SupplementaryGroups=ai-link-control-client ai-link
+# --executor live is the point of running this as a service: a scheduler that
+# refuses to run anything is not a scheduler. It is still never a default —
+# `ai-link runner tick` stays plan-only unless told otherwise. Install this unit
+# only after step 7 of E2E-CHECKLIST.md.
+ExecStart=/usr/local/bin/ai-link runner serve --executor live
+# Let the scheduler drain its workers before systemd signals their children.
+# The timeout still bounds a hung shutdown and kills the entire control group.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=900
+Restart=always
+RestartSec=5
+WorkingDirectory=/var/lib/ai-link-runner
+# The installer owns and verifies this tree.  StateDirectory= would make
+# systemd recursively normalize it at every start, stripping the setgid
+# executor's group contract from state/memory-snapshots.
+UMask=0027
+
+# sudo is the only crossing to the root-owned execution helpers. Sandbox
+# options that imply NoNewPrivileges=yes (RestrictNamespaces, ProtectClock,
+# LockPersonality, …) make sudo refuse to run and every live start looks
+# like "target preflight boundary is unavailable".
+NoNewPrivileges=false
+PrivateTmp=true
+ProtectSystem=strict
+# The first path is runner cache. The other two are root-boundary publication
+# roots; ProtectSystem would otherwise make sudo inherit a read-only /var/lib
+# mount, review-context publication, memory publication or exact-base export
+# would fail.
+# No broader /var/lib write exception is granted.
+# The optional source checkout keeps its own Unix permissions.
+ReadWritePaths=/var/lib/ai-link-runner /var/lib/ai-link-memory-publications /var/lib/ai-link-base-spool /var/lib/ai-link-review-contexts@runner_extra_write_path@
+TasksMax=256
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

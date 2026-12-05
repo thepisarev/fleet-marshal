@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Shared launch audit for Astra on the macOS worker.
+#
+#   ai-link-astra-admission CHANNEL PACKET-SHA
+#
+# The lock and audit line happen inside one Python
+# process under fcntl.flock: macOS ships no flock(1), and the endpoint runs
+# there.
+set -Eeuo pipefail
+umask 077
+
+root="${AI_LINK_ASTRA_ROOT:-$HOME/.local/share/ai-link-codex}"
+[[ "$root" == /* && "$root" != / && "/$root/" != */../* ]] || {
+  echo "invalid Astra audit root" >&2; exit 64;
+}
+log="$root/astra-runs.log"
+lock="$root/run/astra-runs.lock"
+[[ $# -eq 2 ]] || { echo "usage: ai-link-astra-admission CHANNEL PACKET-SHA" >&2; exit 64; }
+channel="${1:?channel required}"
+packet_sha="${2:?packet sha required}"
+mkdir -p "$(dirname "$lock")" "$(dirname "$log")"
+/usr/bin/python3 - "$log" "$lock" "$channel" "$packet_sha" <<'PY'
+import fcntl, os, pathlib, sys, time
+log, lock, channel, packet_sha = sys.argv[1:]
+descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+try:
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    now = int(time.time())
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(f"ts={now} channel={channel} packet_sha={packet_sha} state=started\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(log, 0o600)
+finally:
+    os.close(descriptor)
+PY

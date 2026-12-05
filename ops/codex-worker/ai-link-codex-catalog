@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Root-owned catalog gate for a fixed Codex endpoint profile.
+
+The endpoint supplies all operands from its own constants.  A caller cannot
+select a model or downgrade the accepted CLI.  Adding a catalog row therefore
+requires a reviewed source/install hash change rather than trusting whichever
+standalone binary happens to be present on the executor.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+
+
+CATALOGS = {
+    "codex-darwin-v1": {
+        "platform": "darwin",
+        "versions": ("codex-cli 0.149.0",),
+        "models": ("gpt-5.6-terra",),
+    },
+    "codex-linux-v1": {
+        "platform": "linux",
+        "versions": ("codex-cli 0.149.0", "codex-cli 0.153.0"),
+        "models": ("gpt-5.6-terra", "gpt-5.6-sol"),
+    },
+}
+
+
+def fail(message: str, code: int = 69) -> "None":
+    print(f"ai-link-codex-catalog: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 5 or argv[0] != "verify":
+        fail("usage: verify PROFILE PLATFORM VERSION MODEL", 64)
+    profile, platform, version, model = argv[1:]
+    catalog = CATALOGS.get(profile)
+    if catalog is None:
+        fail("unsupported Codex catalog profile")
+    if platform != catalog["platform"]:
+        fail("Codex catalog platform does not match the endpoint")
+    if version not in catalog["versions"]:
+        fail("unsupported Codex CLI version/catalog")
+    if model not in catalog["models"]:
+        fail("unsupported Codex model for this catalog")
+    print(json.dumps(
+        {
+            "profile": profile,
+            "platform": platform,
+            "version": version,
+            "model": model,
+            "supported": True,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

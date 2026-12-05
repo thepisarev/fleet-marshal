@@ -1,0 +1,49 @@
+# Fleet Marshal remote endpoint manifest. Profiles supply installation-specific coordinates.
+# role	source	target	owner	mode	notes
+# worker: sources are resolved in the reviewed executor source directory.
+coordinator	ops/ai-link/bin/ai-link-remote	/home/marshal-agent/.local/bin/ai-link-remote	marshal-agent	0755	the only remote-capable binary in the executor allowlist
+coordinator	ops/ai-link/bin/ai-link-owner-gateway	/usr/local/libexec/ai-link/ai-link-owner-gateway	root	0755	forced command for complete signed owner RPC arriving only from the owner workstation
+coordinator	ops/ai-link/bin/ai-link-agent-gateway	/usr/local/libexec/ai-link/ai-link-agent-gateway	root	0755	purpose-limited canonical family frames from registered coordinator/Mac node agent clients; never owner RPC/raw ledger
+coordinator	ops/ai-link/bin/ai-link-owner-keygen	/usr/local/libexec/ai-link/ai-link-owner-keygen	root	0755	one-shot key creation outside the forced-command surface; never prints the secret
+coordinator	ops/ai-link/ai-link	/home/marshal-agent/.local/bin/ai-link	marshal-agent	0755	agent CLI; purpose-limited family protocol permits bounded submit/read and exposes no approval/control operation
+coordinator	ops/ai-link/bin/alink	/home/marshal-agent/.local/bin/alink	marshal-agent	0755	short agent wrapper; never receives owner config/key
+coordinator	ops/ai-link/bin/marshal	/home/marshal-agent/.local/bin/marshal	marshal-agent	0755	Fleet Marshal entry point with the same agent authority
+coordinator	ops/ai-link/skills/ai-link/SKILL.md	/home/marshal-agent/.agents/skills/ai-link/SKILL.md	marshal-agent	0644	global inherited-delegation instructions; owner-only global actions remain restricted to the owner workstation
+mac-node	worker:ai-link-codex-task	/usr/local/libexec/ai-link/ai-link-codex-task	root	0755	immutable forced-command Codex endpoint; runs gpt-5.6-sol by default, maps spark-apply-v1 and astra-investigate-v1 to their fixed local catalog slugs and is not writable by executor
+mac-node	worker:ai-link-verify-capability	/usr/local/libexec/ai-link/ai-link-verify-capability	root	0755	immutable standalone verifier; every non-health endpoint verb fails closed through it
+mac-node	worker:ai-link-astra-admission	/usr/local/libexec/ai-link/ai-link-astra-admission	root	0755	root-owned Astra launch audit shared by the Codex endpoint and heavy review; no daily quota
+mac-node	-	/usr/local/libexec/ai-link/remote-authority.allowed_signers	root	0644	public Mac node verifier identity only; lives next to the forced command, never under Homebrew-writable /usr/local/etc
+mac-node	worker:ai-link-restore-bundle	/private/var/db/marshal/mac-node/.local/bin/ai-link-restore-bundle	marshal	0755	applies a handoff bundle inside one task worktree
+mac-node	worker:ai-link-authority-floor	/usr/local/libexec/ai-link/ai-link-authority-floor	root	0755	root-only monotonic epoch pin; run during a coordinator restore so a fenced control plane is refused here
+mac-node	ops/ai-link/bin/ai-link-agent-relay	/usr/local/libexec/ai-link/ai-link-agent-relay	root	0755	purpose-limited registration client; reaches only the root relay registration socket and holds no coordinator key or family bearer
+mac-node	ops/ai-link/install/pro-agent-relayd.py	/usr/local/libexec/ai-link/agent-relayd.py	root	0755	root launchd relay binds managed and manual process sessions before forwarding canonical family frames
+mac-node	-	/Library/LaunchDaemons/com.ai-link.agent-relay.plist	root	0644	root launchd service with fixed config, store, manual socket, registration socket and group ID arguments
+mac-node	-	/usr/local/etc/ai-link/agent-relay.json	root	0600	atomic generated root-only relay authority; fixed gateway argv and endpoint paths/uids, never key or capability bytes
+mac-node	-	/usr/local/etc/ai-link/agent-gateway.identity	root	0600	externally provisioned distinct family-gateway private key; referenced in place, never copied/generated/authorized/removed by the endpoint installer
+mac-node	-	/usr/local/etc/ai-link/agent-gateway.known_hosts	root	0600	externally provisioned root-only coordinator host pin; provider sessions cannot read or replace it and uninstall preserves it
+mac-node	-	/usr/local/var/db/ai-link/agent-relay.sqlite3	root	0600	root-only process/session binding store created and verified before endpoint admission opens
+mac-node	ops/ai-link/ai-link	/private/var/db/marshal/mac-node/.local/bin/ai-link	marshal	0755	family-scoped CLI; Mac node config exposes no owner or raw-ledger backend
+mac-node	ops/ai-link/bin/alink	/private/var/db/marshal/mac-node/.local/bin/alink	marshal	0755	friendly consult/delegate/children aliases over the bounded family client
+mac-node	ops/ai-link/bin/marshal	/private/var/db/marshal/mac-node/.local/bin/marshal	marshal	0755	Fleet Marshal entry point with the same family authority
+mac-node	ops/ai-link/ai_link	/usr/local/lib/ai-link/ai_link	root	0755	exact root-owned Python package tree used by the family client
+mac-node	-	/usr/local/lib/ai-link/registry.json	root	0644	registered repository identities and checkout mappings used for exact source preflight
+mac-node	ops/ai-link/skills/ai-link/SKILL.md	/private/var/db/marshal/mac-node/.agents/skills/ai-link/SKILL.md	marshal	0644	installed inherited-delegation instructions for new and existing Codex sessions
+mac-node	-	/private/var/db/marshal/mac-node/.config/ai-link/config.json	marshal	0600	atomic generated agent-only config uses the stable root relay socket; managed sessions override it with a process-bound task socket
+linux-node	worker:ai-link-codex-task	/usr/local/libexec/ai-link/ai-link-codex-linux-task	root	0755	portable reviewed terminal/result endpoint under the fixed Linux profile basename
+linux-node	worker:ai-link-verify-capability	/usr/local/libexec/ai-link/ai-link-verify-capability	root	0755	immutable verifier binds exact profile host and endpoint, packet, capability and argv
+linux-node	worker:ai-link-codex-catalog	/usr/local/libexec/ai-link/ai-link-codex-catalog	root	0755	fixed supported CLI/model/platform catalog; provider cannot select a model
+linux-node	worker:ai-link-restore-bundle	/usr/local/libexec/ai-link/ai-link-restore-bundle	root	0755	portable bounded handoff restore helper
+linux-node	worker:@capacity-helper@	/usr/local/libexec/ai-link/codex-provider-capacity	root	0755	process-identity fenced capacity helper; endpoint pins limit one
+linux-node	worker:ai-link-codex-login-shell	/usr/local/libexec/ai-link/ai-link-codex-login-shell	root	0755	narrow executable shell boundary needed for pre-existing nologin executor and sshd forced command
+linux-node	ops/ai-link/install/verify-ai-link-linux-node.py	/usr/local/libexec/ai-link/verify-ai-link-linux-node	root	0755	hash-bound installed verifier executed from the staged bundle, never from executor checkout
+linux-node	ops/ai-link/ai_link	/usr/local/lib/ai-link/ai_link	root	0755	exact root-owned result/terminal package shared with the reviewed endpoint
+linux-node	ops/ai-link/install/ai-link-codex.slice	/etc/systemd/user/ai-link-codex.slice	root	0644	Linux node cgroup boundary: 1536M memory, 256M swap, 64 tasks, one CPU
+linux-node	-	/usr/local/libexec/ai-link/linux-node.allowed_signers	root	0644	endpoint-specific public Linux node verifier identity only; isolated from Mac node signer
+linux-node	-	/var/lib/ai-link-codex/.ssh/authorized_keys	ai-link-codex	0600	preserved unrelated entries plus one tagged dedicated forced-command block
+linux-node	-	/etc/ai-link/linux-node-endpoint.json	root	0600	transaction marker with source hashes and account/linger/auth-metadata pre-state
+mac-node	-	/usr/local/libexec/ai-link/ai-link-codex-task.json	root	0644	installed endpoint profile with exact node, lane and signer bindings; a private installation ships its reviewed worker profile instead
+linux-node	-	/usr/local/libexec/ai-link/ai-link-codex-linux-task.json	root	0644	installed endpoint profile with exact node, lane and signer bindings; a private installation ships its reviewed worker profile instead
+mac-node	-	/usr/local/libexec/ai-link/ai-link-verify-capability.json	root	0644	public verifier's copy of the installed endpoint bindings
+linux-node	-	/usr/local/libexec/ai-link/ai-link-verify-capability.json	root	0644	public verifier's copy of the installed endpoint bindings
+linux-node	ops/ai-link/install/install_profile.py	/usr/local/libexec/ai-link/install_profile.py	root	0644	secure profile reader for the installed verifier
+linux-node	ops/ai-link/install/linux_install_profile.py	/usr/local/libexec/ai-link/linux_install_profile.py	root	0644	installed verifier profile validation

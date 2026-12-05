@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="316" viewBox="0 0 1280 316" role="img" aria-labelledby="title description">
+  <title id="title">One task in, one result out</title>
+  <desc id="description">Fix CSV export enters Fleet Marshal. Implementation and review travel to Codex and Grok, then return and leave the box as one completed result.</desc>
+  <style>
+    text { fill: #F1F5F4; font-family: Inter, system-ui, sans-serif }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, monospace }
+    .machine { fill: #B4C2CA; font-size: 20px }
+    .packet { opacity: 0; animation-duration: 6s; animation-timing-function: linear; animation-iteration-count: infinite }
+    .intake { animation-name: intake }
+    .dispatch { animation-name: dispatch }
+    .implement { --turn: -75px }
+    .review { --turn: 75px }
+    .result { animation-name: result }
+
+    /* The intake ends at 2s, the children turn back at 4s, and the merged result exits at 6s. */
+    @keyframes intake {
+      0% { opacity: 0; transform: translate(-120px, 157px) }
+      1% { opacity: 1; transform: translate(-120px, 157px) }
+      29% { opacity: 1; transform: translate(525px, 157px) }
+      33.333%, 100% { opacity: 0; transform: translate(525px, 157px) }
+    }
+    @keyframes dispatch {
+      0%, 33.333% { transform: translate(525px, 157px) }
+      0%, 41% { opacity: 0 }
+      40% { transform: translate(668px, 157px) }
+      47% { opacity: 1; transform: translate(744px, calc(157px + var(--turn))) }
+      60%, 66.667% { opacity: 1; transform: translate(870px, calc(157px + var(--turn))) }
+      72% { opacity: 1; transform: translate(744px, calc(157px + var(--turn))) }
+      77% { opacity: 0; transform: translate(668px, 157px) }
+      81%, 100% { opacity: 0; transform: translate(525px, 157px) }
+    }
+    @keyframes result {
+      0%, 81% { opacity: 0; transform: translate(525px, 157px) }
+      84% { opacity: 1; transform: translate(525px, 157px) }
+      99% { opacity: 1; transform: translate(1408px, 157px) }
+      100% { opacity: 0; transform: translate(1408px, 157px) }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .packet { animation: none }
+      .intake { opacity: 1; transform: translate(202px, 157px) }
+      .dispatch { opacity: 1; transform: translate(870px, calc(157px + var(--turn))) }
+    }
+  </style>
+
+  <defs>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M28 0H0V28" fill="none" stroke="#B4C2CA" stroke-opacity=".09"/>
+    </pattern>
+    <g id="sheet" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+      <path d="M0 0H14L22 8V29H0Z M14 0V8H22"/>
+      <path d="M6 15V17L5 18M11 15V17L10 18M16 15V17L15 18" stroke-linecap="round"/>
+    </g>
+    <g id="server" fill="none" stroke="#B4C2CA" stroke-width="2" stroke-linecap="round">
+      <rect width="42" height="19" rx="4"/>
+      <path d="M16 7H34M16 12H34"/>
+      <circle cx="8" cy="9.5" r="2" fill="#66DEC3" stroke="none"/>
+    </g>
+  </defs>
+
+  <rect width="1280" height="316" rx="24" fill="#10151C"/>
+  <rect x="21" y="21" width="1238" height="274" rx="14" fill="url(#grid)" stroke="#B4C2CA" stroke-opacity=".16"/>
+  <g fill="none" stroke="#66DEC3" stroke-width="2.5" stroke-linejoin="round">
+    <path d="M53 157H668L744 82H1004M668 157L744 232H1004" stroke-opacity=".62"/>
+    <path d="M668 157H1227" stroke-opacity=".4" stroke-dasharray="6 8"/>
+  </g>
+  <circle cx="668" cy="157" r="5" fill="#66DEC3"/>
+
+  <g fill="#1B2530" stroke="#B4C2CA" stroke-opacity=".45" stroke-width="2">
+    <rect x="1004" y="36" width="226" height="92" rx="15"/>
+    <rect x="1004" y="186" width="226" height="92" rx="15"/>
+  </g>
+  <g fill="#66DEC3">
+    <circle cx="1004" cy="82" r="4.5"/>
+    <circle cx="1004" cy="232" r="4.5"/>
+  </g>
+  <use href="#server" x="1022" y="56"/>
+  <path d="M1028 205H1022V226H1028M1058 205H1064V226H1058M1033 205H1053V226H1033Z M1038 212H1048M1038 219H1048" fill="none" stroke="#B4C2CA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <g font-size="25" font-weight="700">
+    <text x="1080" y="76">Codex</text>
+    <text x="1080" y="226">Grok</text>
+  </g>
+  <text class="mono machine" x="1022" y="108">Home server</text>
+  <text class="mono machine" x="1022" y="258">VPS</text>
+
+  <g class="packet intake">
+    <rect x="-115" y="-21" width="230" height="42" rx="8" fill="#1B2530" stroke="#66DEC3" stroke-width="2"/>
+    <use href="#sheet" x="-102" y="-14.5" color="#66DEC3"/>
+    <text class="mono" x="-69" y="7" font-size="20">Fix CSV export</text>
+  </g>
+
+  <g stroke="#66DEC3" stroke-width="2" stroke-linejoin="round">
+    <path d="M525 101L623 157L525 211L427 157Z" fill="#10151C"/>
+    <path d="M427 157L525 211V274L427 220Z" fill="#1B2530"/>
+    <path d="M525 211L623 157V220L525 274Z" fill="#1B2530"/>
+    <path d="M525 211L623 157V220L525 274Z" fill="#66DEC3" fill-opacity=".14" stroke="none"/>
+    <path d="M525 101V165L492 194M525 165L558 194" fill="none" stroke-opacity=".3"/>
+  </g>
+
+  <g class="packet dispatch implement">
+    <rect x="-124" y="-21" width="248" height="42" rx="8" fill="#1B2530" stroke="#66DEC3" stroke-width="2"/>
+    <use href="#sheet" x="-111" y="-14.5" color="#66DEC3"/>
+    <text class="mono" x="-78" y="6" font-size="17">Implement fix</text>
+  </g>
+  <g class="packet dispatch review">
+    <rect x="-124" y="-21" width="248" height="42" rx="8" fill="#1B2530" stroke="#66DEC3" stroke-width="2"/>
+    <use href="#sheet" x="-111" y="-14.5" color="#66DEC3"/>
+    <text class="mono" x="-78" y="6" font-size="17">Review export spec</text>
+  </g>
+  <g class="packet result">
+    <rect x="-124" y="-21" width="248" height="42" rx="8" fill="#66DEC3"/>
+    <path d="M-111-14H-97L-89-6V15H-111Z M-97-14V-6H-89 M-106 3L-102 7L-94-1" fill="none" stroke="#10151C" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <text class="mono" x="-78" y="7" font-size="20" style="fill: #10151C">Combined result</text>
+  </g>
+</svg>

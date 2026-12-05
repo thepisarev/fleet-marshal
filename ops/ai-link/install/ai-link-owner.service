@@ -1,0 +1,42 @@
+[Unit]
+Description=Fleet Marshal central owner RPC backend
+After=ai-link-control.service ai-link-blob.socket ai-link-owner.socket
+Requires=ai-link-control.service ai-link-blob.socket ai-link-owner.socket
+
+[Service]
+# Let the allocator release memory from freed JSON and projection buffers.
+Environment=MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072
+Type=simple
+User=ai-link-owner
+Group=ai-link-owner
+SupplementaryGroups=ai-link-control-client ai-link
+ExecStart=/usr/bin/python3 /usr/local/lib/ai-link/ownerd.py --socket /run/ai-link/owner.sock --control /run/ai-link/control.sock --blob /run/ai-link/blob.sock --state /var/lib/ai-link-owner/client --receipts /var/lib/ai-link-owner/backend-rpc --registry /etc/ai-link/registry.json
+UMask=0077
+Restart=always
+RestartSec=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/ai-link-owner
+TasksMax=64
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target

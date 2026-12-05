@@ -1,0 +1,235 @@
+#!/usr/bin/python3 -I
+"""Forced-command gate for a dedicated worker SSH key."""
+
+from __future__ import annotations
+
+import os
+import stat
+import base64
+import json
+import pwd
+import re
+import shlex
+import sys
+import time
+from pathlib import Path, PurePosixPath
+
+
+# Standalone entry points share this bootstrap before any adjacent code can run.
+def private_settings(path, role, entry, public_validator=None):
+    anchor = Path("/")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(anchor, directory_flags)
+    try:
+        for part in (*path.parent.relative_to(anchor).parts, None):
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("unsafe installation directory")
+            if part is not None:
+                if part == "..":
+                    raise ValueError("invalid installation directory")
+                child = os.open(part, directory_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+
+        def read_file(name, limit, exact_mode=True):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                mode = stat.S_IMODE(info.st_mode)
+                if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or mode & 0o022
+                        or (exact_mode and mode != 0o644)
+                        or info.st_nlink != 1 or info.st_size > limit):
+                    raise ValueError("unsafe installation file: " + name)
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("oversized installation file: " + name)
+                return data
+        if public_validator is not None:
+            return public_validator(read_file(path.name, 16384, exact_mode=False)), {}
+        reader = {"__name__": "worker_profile"}
+        exec(compile(read_file("worker-profile.py", 65536), "worker-profile.py", "exec"), reader)
+        return reader["settings_for"](read_file(path.name, 16384), role, entry)
+    finally:
+        os.close(fd)
+
+
+ENDPOINT_PROFILE = Path("/usr/local/libexec/ai-link/ai-link-codex-task.json")
+entry = Path(__file__).absolute()
+PROFILE = {}
+profile_environment = {}
+if str(entry).endswith(("/.local/bin/claude-worker-ssh-gate", "/.local/libexec/claude-worker-ssh-gate")):
+    PROFILE, profile_environment = private_settings(ENDPOINT_PROFILE, "gate", entry)
+
+ACCOUNT_HOME = pwd.getpwuid(os.getuid()).pw_dir
+DISPATCH = PROFILE.get("dispatch") or f"{ACCOUNT_HOME}/.local/bin/ai-link-worker-dispatch"
+WORKER_ROOT = PROFILE.get("worker_root") or f"{ACCOUNT_HOME}/.local/share/ai-link-worker"
+PROJECT_ROOT = f"{WORKER_ROOT}/projects"
+SANDBOX = PROFILE.get("worker_profile") or f"{ACCOUNT_HOME}/.local/etc/ai-link-worker/worker.sb"
+RSYNC = "/usr/local/bin/rsync"
+LIBEXEC = f"{ACCOUNT_HOME}/.local/libexec"
+CACHE = PROFILE.get("cache_helper") or f"{LIBEXEC}/ai-link-worker-cache"
+PROJECT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+PREPARE_ACTIONS = {"prepare", "select-prepare"}
+BASE64_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
+# Exact rsync 3.2+ receiver argv for the sender's -a --delete, with/without -z.
+# Keep the old form during gate-first rollout and client rollback.
+RSYNC_SERVER_OPTIONS = {"-logDtpre.iLsfxCIvu", "-logDtprze.iLsfxCIvu"}
+
+
+def reject(message: str = "worker SSH command is not allowed") -> "NoReturn":
+    print(message, file=sys.stderr)
+    raise SystemExit(126)
+
+
+def valid_target(value: str) -> bool:
+    path = PurePosixPath(value.rstrip("/"))
+    root = PurePosixPath(PROJECT_ROOT)
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return False
+    if len(relative.parts) != 1 or PROJECT_RE.fullmatch(relative.parts[0]) is None:
+        return False
+    # If a previous prepare left a symlink, rsync must not follow it out of the
+    # disposable root. Nonexistent targets are created normally by rsync.
+    if os.path.lexists(value.rstrip("/")):
+        expected = os.path.join(os.path.realpath(PROJECT_ROOT), relative.parts[0])
+        return not os.path.islink(value.rstrip("/")) and os.path.realpath(value.rstrip("/")) == expected
+    return True
+
+
+def sandbox_command(workdir: str, command: list[str]) -> list[str]:
+    """Build a sandbox invocation with the profile's required path parameter.
+
+    ``worker.sb`` deliberately has no broad fallback when WORKDIR is absent.
+    On macOS an unbound ``(param "WORKDIR")`` becomes a boolean and
+    sandbox-exec aborts while compiling the path filter. Keep the definition
+    adjacent to the profile argument so a receiver refactor cannot drop it.
+    """
+    return [
+        "/usr/bin/sandbox-exec",
+        "-D",
+        f"WORKDIR={workdir}",
+        "-f",
+        SANDBOX,
+        *command,
+    ]
+
+
+def valid_budget(value: str) -> bool:
+    return re.fullmatch(r"[0-9]{1,4}", value) is not None and 1 <= int(value) <= 2700
+
+
+def absolute_path(value: str) -> bool:
+    path = PurePosixPath(value)
+    return path.root == "/" and len(path.parts) > 1 and str(path) == value and ".." not in path.parts
+
+
+def partner_source_roots() -> tuple[str, ...]:
+    roots = []
+    for key in ("source_roots", "partner_only_roots"):
+        values = PROFILE.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(value, str) and absolute_path(value) for value in values):
+            reject("invalid worker source-root configuration")
+        roots.extend(value + "/" for value in values)
+    if not roots:
+        reject("worker source roots are not configured")
+    return tuple(roots)
+
+
+def main(arguments=()) -> None:
+    started = time.time_ns()
+    if list(arguments) not in ([], ["--partner"]):
+        reject()
+    if not all(map(absolute_path, (DISPATCH, PROJECT_ROOT, SANDBOX, RSYNC, CACHE))):
+        reject("invalid worker path configuration")
+    partner = list(arguments) == ["--partner"]
+    original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    os.environ.clear()
+    os.environ.update(HOME=ACCOUNT_HOME, PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                      AI_LINK_WORKER_ROOT=WORKER_ROOT, AI_LINK_WORKER_PROFILE=SANDBOX,
+                      AI_LINK_WORKER_LIBEXEC=LIBEXEC)
+    if PROFILE:
+        os.environ.update(profile_environment)
+    if partner:
+        os.environ["AI_LINK_WORKER_PARTNER"] = "1"
+    try:
+        argv = shlex.split(original)
+    except ValueError:
+        reject()
+
+    if partner:
+        project = (argv[2] if len(argv) >= 3 and argv[0] == DISPATCH
+                   else PurePosixPath(argv[-1]).name if argv and argv[0] in {"rsync", "/usr/bin/rsync"} else None)
+        if argv not in (["test", "-x", DISPATCH], [DISPATCH, "health"], [DISPATCH, "status-all"]):
+            if not project or not project.startswith("p-") or argv == [DISPATCH, "prune"]:
+                reject()
+        if len(argv) >= 4 and argv[0] == DISPATCH and argv[1] in PREPARE_ACTIONS:
+            try:
+                path = json.loads(base64.b64decode(argv[3], validate=True))["canonical_path"]
+                if not isinstance(path, str) or not absolute_path(path) or not path.startswith(partner_source_roots()):
+                    reject()
+            except (ValueError, KeyError, TypeError):
+                reject()
+
+    if argv == ["test", "-x", DISPATCH]:
+        raise SystemExit(0 if os.access(DISPATCH, os.X_OK) else 1)
+
+    if argv == [DISPATCH, "health"]:
+        os.execv(DISPATCH, argv)
+
+    if argv == [DISPATCH, "status-all"]:
+        os.execv(DISPATCH, argv)
+
+    if argv == [DISPATCH, "prune"]:
+        os.execv(DISPATCH, argv)
+
+    if argv and argv[0] == DISPATCH:
+        if len(argv) not in (3, 4, 5):
+            reject()
+        action, project = argv[1:3]
+        if action not in PREPARE_ACTIONS and action not in {"run", "review", "review-astra", "status", "logs", "stop", "reset"}:
+            reject()
+        if PROJECT_RE.fullmatch(project) is None:
+            reject()
+        if action in PREPARE_ACTIONS:
+            if len(argv) != 4 or BASE64_RE.fullmatch(argv[3]) is None:
+                reject()
+        elif action == "run":
+            if len(argv) not in (4, 5) or BASE64_RE.fullmatch(argv[3]) is None:
+                reject()
+            if len(argv) == 5 and not valid_budget(argv[4]):
+                reject()
+            os.environ["KZC_GATE_START_NS"] = str(started)
+            os.environ["KZC_GATE_PARSED_NS"] = str(time.time_ns())
+        elif action in {"review", "review-astra"}:
+            if len(argv) not in (3, 4) or (len(argv) == 4 and not valid_budget(argv[3])):
+                reject()
+        elif len(argv) != 3:
+            reject()
+        os.execv(DISPATCH, argv)
+
+    if len(argv) == 6 and argv[0] in {"rsync", "/usr/bin/rsync"}:
+        if argv[1] != "--server" or "--sender" in argv:
+            reject()
+        if argv[-2] != "." or not valid_target(argv[-1]):
+            reject()
+        if argv[2] not in RSYNC_SERVER_OPTIONS or argv[3] != "--delete":
+            reject()
+        # The sandbox deliberately hides the rest of the worker project root.
+        # Starting rsync in its parent makes rsync's initial getcwd() fail even
+        # though the destination itself is allowed. prepare creates this exact
+        # validated directory before rsync, so enter the per-job workdir.
+        workdir = argv[-1].rstrip("/")
+        # Hold the mirror lock throughout transfer, not just during prepare.
+        # Enter cwd inside the lock so pruning cannot remove it first.
+        os.environ["KZC_GATE_START_NS"] = str(started)
+        command = sandbox_command(workdir, [RSYNC, *argv[1:]])
+        os.execv(CACHE, [CACHE, "wrap-rsync", PurePosixPath(workdir).name, *command])
+
+    reject()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

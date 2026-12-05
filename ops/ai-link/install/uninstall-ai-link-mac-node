@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Remove only the capability-gated Pro endpoint installed by AI-Link.
+# Task results/worktrees are retained unless --purge-state is explicit.
+set -Eeuo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$here/../../.." && pwd)"
+helper="$here/pro-endpoint-transaction.py"
+
+allowed_signers=
+transport_public_key=
+executor=
+profile=
+purge_state=0
+root_prefix=/
+test_command_dir=
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: sudo uninstall-ai-link-mac-node \
+  [--profile FILE] --allowed-signers FILE --transport-public-key FILE \
+  [--executor USER] [--purge-state]
+
+The separately provisioned root-only agent-gateway identity and host pin are
+always preserved.
+The default installation profile is /usr/local/libexec/ai-link/mac-node-install.json.
+USAGE
+  exit 64
+}
+
+while (( $# )); do
+  case "$1" in
+    --allowed-signers) allowed_signers="${2:?missing FILE}"; shift 2 ;;
+    --transport-public-key) transport_public_key="${2:?missing FILE}"; shift 2 ;;
+    --profile) profile="${2:?missing FILE}"; shift 2 ;;
+    --executor) executor="${2:?missing USER}"; shift 2 ;;
+    --purge-state) purge_state=1; shift ;;
+    --test-root) root_prefix="${2:?missing DIR}"; shift 2 ;;
+    --test-command-dir) test_command_dir="${2:?missing DIR}"; shift 2 ;;
+    -h|--help) usage ;;
+    *) echo "unknown option: $1" >&2; usage ;;
+  esac
+done
+
+[[ -n "$allowed_signers" && -n "$transport_public_key" ]] || usage
+[[ -z "$executor" || "$executor" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] \
+  || { echo "unsafe executor account name" >&2; exit 64; }
+
+test_mode=0
+if [[ "$root_prefix" != / || -n "$test_command_dir" ]]; then
+  test_mode=1
+  [[ "$root_prefix" != / && -n "$test_command_dir" ]] \
+    || { echo "test mode requires both --test-root and --test-command-dir" >&2; exit 64; }
+  [[ -d "$root_prefix" && ! -L "$root_prefix" ]] \
+    || { echo "test root must be an existing non-symlink directory" >&2; exit 64; }
+  root_prefix="$(cd -P "$root_prefix" && pwd -P)"
+  [[ "$root_prefix" != / ]] || { echo "refusing / as test root" >&2; exit 64; }
+  [[ -f "$root_prefix/.ai-link-pro-install-test-root" \
+     && ! -L "$root_prefix/.ai-link-pro-install-test-root" \
+     && "$(<"$root_prefix/.ai-link-pro-install-test-root")" == AI-LINK-PRO-INSTALL-TEST-ROOT ]] \
+    || { echo "test root lacks exact marker" >&2; exit 64; }
+  [[ -d "$test_command_dir" && ! -L "$test_command_dir" \
+     && -f "$test_command_dir/.ai-link-pro-test-commands" ]] \
+    || { echo "unsafe test command directory" >&2; exit 64; }
+  PATH="$test_command_dir:/usr/bin:/bin"
+else
+  (( EUID == 0 )) \
+    || { echo "uninstall-ai-link-mac-node must run as root" >&2; exit 77; }
+  profile="${profile:-/usr/local/libexec/ai-link/mac-node-install.json}"
+  [[ "$(uname -s)" == Darwin ]] \
+    || { echo "uninstall-ai-link-mac-node is for macOS only" >&2; exit 78; }
+fi
+
+command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 78; }
+[[ -f "$helper" && ! -L "$helper" ]] || { echo "missing transaction helper" >&2; exit 78; }
+python3 - "$helper" <<'PY'
+import pathlib, sys
+compile(pathlib.Path(sys.argv[1]).read_bytes(), sys.argv[1], "exec")
+PY
+
+args=(uninstall
+  --root "$root_prefix"
+  --repo-root "$repo_root"
+  --allowed-signers "$allowed_signers"
+  --transport-public-key "$transport_public_key")
+(( purge_state )) && args+=(--purge-state)
+[[ -z "$executor" ]] || args+=(--executor "$executor")
+[[ -z "$profile" ]] || args+=(--profile "$profile")
+(( test_mode )) && args+=(--test-mode)
+python3 "$helper" "${args[@]}"

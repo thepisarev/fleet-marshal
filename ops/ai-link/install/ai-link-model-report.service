@@ -1,0 +1,15 @@
+[Unit]
+Description=AI-Link model usage report
+After=ai-link-control.service
+Wants=ai-link-control.service
+
+[Service]
+Type=oneshot
+User=ai-link-control
+Group=ai-link-control
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/libexec/ai-link/ai-link-model-report
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ai-link

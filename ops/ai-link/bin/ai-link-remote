@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""The only way ai-link reaches remote executors.
+
+This exists so that `LiveExecutor` has exactly one remote-capable binary in its
+allowlist, and so that binary can only express a bounded vocabulary:
+
+    ai-link-remote codex ENDPOINT health
+    ai-link-remote codex ENDPOINT preflight PROJECT TASK-ID ATTEMPT PAYLOAD-SHA BASE-SHA MODE SCOPE-SHA REPO-IDENTITY [investigate-readonly|spark-apply-v1|astra-investigate-v1]
+    ai-link-remote codex ENDPOINT prepare PROJECT TASK-ID ATTEMPT PAYLOAD-SHA BASE-SHA
+    ai-link-remote codex ENDPOINT restore PROJECT TASK-ID ATTEMPT PAYLOAD-SHA ARCHIVE-SHA BUNDLE-SHA DOCUMENT-SHA < bundle
+    ai-link-remote codex ENDPOINT import-base PROJECT TASK-ID ATTEMPT PACKET-SHA BASE-SHA REPO-IDENTITY [HAVE-SHA] PACK-BYTES PACK-SHA < pack
+    ai-link-remote codex ENDPOINT export-base PROJECT TASK-ID ATTEMPT PACKET-SHA BASE-SHA REPO-IDENTITY > pack
+    ai-link-remote codex ENDPOINT start   PROJECT TASK-ID ATTEMPT PAYLOAD-SHA [--write [spark-apply-v1] | --read-only-base BASE [investigate-readonly|astra-investigate-v1]] < packet
+    ai-link-remote codex ENDPOINT status|get|cancel|cleanup PROJECT TASK-ID ATTEMPT PAYLOAD-SHA
+    ai-link-remote codex ENDPOINT manifest PROJECT TASK-ID ATTEMPT PAYLOAD-SHA GENERATION
+    ai-link-remote codex ENDPOINT chunk PROJECT TASK-ID ATTEMPT PAYLOAD-SHA GENERATION NAME OFFSET LENGTH
+    ai-link-remote AGENT ENDPOINT health
+    ai-link-remote AGENT ENDPOINT preflight TASK-ID ATTEMPT PACKET-SHA BASE-SHA MODE SCOPE-SHA REPO-IDENTITY
+    ai-link-remote AGENT ENDPOINT start|status|get|cancel|cleanup TASK-ID ATTEMPT PAYLOAD-SHA
+
+The second operand is the exact endpoint ID pinned by the authority. Only the
+installed transport table can map that ID to a host and a gate.
+
+Every argument is validated here before it is placed into an argv vector.  There
+is no option to pass a command and no shell on either side.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import os
+import re
+import runpy
+import signal
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+
+local_prefix = Path(__file__).resolve().parent.parent
+for package_root in (local_prefix, local_prefix / "lib/ai-link", Path("/usr/local/lib/ai-link")):
+    if (package_root / "ai_link" / "result_transfer.py").is_file():
+        sys.path.insert(0, str(package_root))
+        break
+else:
+    raise SystemExit("ai-link-remote: installed transport library is missing")
+
+from ai_link.result_transfer import (  # noqa: E402
+    MAX_CHUNK_BYTES,
+    MAX_TRANSFER_BYTES,
+    MAX_TRANSPORT_CONTROL_STDOUT,
+    OUTPUT_LIMIT_EXIT,
+    InvalidPack,
+    OutputLimitExceeded,
+    nonblocking_input,
+    relay_transport,
+    terminate_transport_on_signal,
+    verified_pack_blocks,
+)
+
+
+READ_AGENT_PROTOCOL = "read-agent-v1"
+
+
+#: The already-deployed, authorized transports, keyed by **pinned endpoint
+#: name**.  Each row names the exact local gate program, its single pinned
+#: argument and the forced-command entry point on the far side.  This script
+#: never builds an ssh command line of its own, and it never accepts an endpoint
+#: that is not a key here.
+#:
+#: The private table, when present, replaces the defaults in the public profile.
+def public_endpoints(directory):
+    # Load the data module by path so PYTHONPATH cannot choose the endpoint table.
+    relative = Path("ai_link/profiles/public.py")
+    for root in (directory.parent, Path("/usr/local/lib/ai-link")):
+        profile = root / relative
+        if profile.is_file():
+            return runpy.run_path(str(profile))["REMOTE_ENDPOINTS"]
+    raise ValueError("public endpoint profile is not installed")
+
+
+def installed_endpoints(directory):
+    """Load the installed endpoint table with the private override, if present."""
+    config = directory / "private"
+    try:
+        directory_fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        rows = public_endpoints(directory)
+    except OSError as error:
+        raise ValueError("cannot open endpoint profile directory") from error
+    else:
+        try:
+            owner = Path(__file__).stat().st_uid
+            info = os.fstat(directory_fd)
+            if info.st_uid != owner or info.st_mode & 0o022:
+                raise ValueError("unsafe endpoint profile directory")
+            fd = os.open("remote-endpoints.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory_fd)
+            with os.fdopen(fd, encoding="utf-8") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+                    raise ValueError("unsafe endpoint profile")
+                rows = json.load(stream)
+        except OSError as error:
+            raise ValueError("cannot open endpoint profile") from error
+        finally:
+            os.close(directory_fd)
+
+    result = {}
+    for endpoint, row in rows.items():
+        provider = row["provider"]
+        read_agent = row.get("protocol") == READ_AGENT_PROTOCOL
+        if read_agent:
+            if provider == "codex" or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", provider):
+                raise ValueError("invalid read-agent provider")
+        elif provider not in {"codex", "grok"}:
+            raise ValueError("invalid endpoint provider")
+        for value in (endpoint, row["host"]):
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}", value):
+                raise ValueError("invalid endpoint identity")
+        entry = {"provider": provider, "host": row["host"]}
+        if provider == "codex" or read_agent:
+            if not re.fullmatch(r"ai-link-[a-z0-9-]+-transport", row["helper"]):
+                raise ValueError("invalid transport helper")
+            entry["gate"] = ("/usr/bin/sudo", "/usr/local/libexec/ai-link/" + row["helper"])
+        result[endpoint] = entry
+    return result
+
+
+try:
+    ENDPOINT_TRANSPORTS = installed_endpoints(Path(__file__).resolve().parent)
+except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+    raise SystemExit(f"cannot load installed endpoint profile: {error}") from error
+
+
+VERBS = {
+    "codex": {
+        "health": 0,
+        "preflight": (8, 9),
+        "prepare": 5,
+        "restore": 7,
+    "import-base": (8, 9),
+        "export-base": 6,
+        "start": (4, 5, 6, 7),
+        "status": 4,
+        "get": 4,
+        "manifest": 5,
+        "chunk": 8,
+        "cancel": 4,
+        "cleanup": 4,
+    },
+    READ_AGENT_PROTOCOL: {
+        "health": 0,
+        "preflight": 7,
+        "start": 3,
+        "status": 3,
+        "get": 3,
+        "cancel": 3,
+        "cleanup": 3,
+    },
+}
+
+TASK_ID_RE = re.compile(
+    r"^task-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
+PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+PAYLOAD_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+MODE_RE = re.compile(r"^(?:ask|review|implement|audit)$")
+REPO_IDENTITY_RE = re.compile(r"^github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+ATTEMPT_RE = re.compile(r"^[1-5]$")
+GENERATION_RE = re.compile(r"^[1-9][0-9]?")
+RESULT_FILE_RE = re.compile(r"^(?:meta|final|patch|agent_result)$")
+
+MAX_STDIN_BYTES = 512 * 1024
+#: A handoff bundle carries a binary patch and untracked files, so it is bounded
+#: separately and much more generously than a task packet.
+MAX_BUNDLE_BYTES = 24 * 1024 * 1024
+MAX_IMPORT_BYTES = 768 * 1024 * 1024
+MAX_EXPORT_STDOUT = MAX_IMPORT_BYTES
+DEFAULT_TIMEOUT = 3600
+CONTROL_SOCKET = "/run/ai-link/control.sock"
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def limit_for(verb: str) -> int:
+    if verb == "import-base":
+        return MAX_IMPORT_BYTES
+    if verb == "restore":
+        return MAX_BUNDLE_BYTES
+    return MAX_STDIN_BYTES
+
+
+def fail(message: str, code: int = 64) -> "None":
+    print(f"ai-link-remote: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def verbs_for(provider: str) -> dict:
+    return VERBS["codex" if provider == "codex" else READ_AGENT_PROTOCOL]
+
+
+def validate(provider: str, verb: str, operands: list[str]) -> None:
+    """Each operand must match its kind exactly; nothing is passed through."""
+    expected = verbs_for(provider)[verb]
+    allowed = expected if isinstance(expected, tuple) else (expected,)
+    if len(operands) not in allowed:
+        fail(f"{provider} {verb} takes {' or '.join(str(n) for n in allowed)} operand(s)")
+
+    if provider == "codex":
+        if verb == "health":
+            return
+        if not PROJECT_RE.fullmatch(operands[0]):
+            fail("project name is not a bare, safe identifier")
+        if not TASK_ID_RE.fullmatch(operands[1]):
+            fail("task id is malformed")
+        if not ATTEMPT_RE.fullmatch(operands[2]):
+            fail("attempt must be an integer from 1 to 5")
+        if not PAYLOAD_SHA_RE.fullmatch(operands[3]):
+            fail("payload sha must be exactly 64 lowercase hex characters")
+        if verb in ("manifest", "chunk") and not GENERATION_RE.fullmatch(operands[4]):
+            fail("result generation is outside its bounded range")
+        if verb == "chunk":
+            if not RESULT_FILE_RE.fullmatch(operands[5]):
+                fail("result file name is not in the fixed transfer vocabulary")
+            if (not operands[6].isascii() or not operands[6].isdigit()
+                    or not operands[7].isascii() or not operands[7].isdigit()
+                    or (operands[5] != "patch" and int(operands[6]) > MAX_TRANSFER_BYTES)
+                    or not 1 <= int(operands[7]) <= MAX_CHUNK_BYTES):
+                fail("result chunk range is outside its bounded range")
+        if verb in ("prepare", "preflight", "export-base") and not SHA_RE.fullmatch(operands[4]):
+            fail("base must be a full lowercase hex commit sha")
+        if verb == "preflight":
+            if not MODE_RE.fullmatch(operands[5]):
+                fail("preflight mode is invalid")
+            if not PAYLOAD_SHA_RE.fullmatch(operands[6]):
+                fail("scope sha must be exactly 64 lowercase hex characters")
+            if not REPO_IDENTITY_RE.fullmatch(operands[7]):
+                fail("repository identity must be canonical github.com/owner/repo")
+            if len(operands) == 9 and operands[8] not in {
+                "investigate-readonly", "spark-apply-v1", "astra-investigate-v1", "astra-apply-v1",
+                "sol6-investigate-v1", "sol6-apply-v1", "terra-investigate-v1", "terra-apply-v1",
+                "luna6-investigate-v1", "luna6-apply-v1",
+                "sol61-investigate-v1", "sol61-apply-v1", "terra61-investigate-v1", "terra61-apply-v1",
+                "sol62-investigate-v1", "sol62-apply-v1", "astra62-investigate-v1", "astra62-apply-v1",
+            }:
+                fail("unknown Codex execution profile")
+        if verb == "restore":
+            for field, value in zip(
+                ("archive sha", "bundle sha", "bundle document sha"), operands[4:7]
+            ):
+                if not PAYLOAD_SHA_RE.fullmatch(value):
+                    fail(f"{field} must be exactly 64 lowercase hex characters")
+        if verb == "import-base":
+            if not SHA_RE.fullmatch(operands[4]):
+                fail("base must be a full lowercase hex commit sha")
+            if not REPO_IDENTITY_RE.fullmatch(operands[5]):
+                fail("repository identity must be canonical github.com/owner/repo")
+            size_index = 7 if len(operands) == 9 else 6
+            digest_index = size_index + 1
+            if size_index == 7 and not SHA_RE.fullmatch(operands[6]):
+                fail("have must be a full lowercase hex commit sha")
+            if not operands[size_index].isdigit() or not 0 < int(operands[size_index]) <= MAX_IMPORT_BYTES:
+                fail("pack byte count is outside the import bound")
+            if not PAYLOAD_SHA_RE.fullmatch(operands[digest_index]):
+                fail("pack sha must be exactly 64 lowercase hex characters")
+        if verb == "export-base" and not REPO_IDENTITY_RE.fullmatch(operands[5]):
+            fail("repository identity must be canonical github.com/owner/repo")
+        if verb == "start":
+            if len(operands) == 4:
+                pass  # legacy self-contained read-only packet
+            elif len(operands) == 5:
+                if operands[4] != "--write":
+                    fail("the only flag accepted as a one-operand start mode is --write")
+            elif (
+                len(operands) == 6
+                and operands[4] == "--write"
+            ):
+                if operands[5] not in {"spark-apply-v1", "astra-apply-v1", "sol6-apply-v1", "terra-apply-v1", "luna6-apply-v1", "sol61-apply-v1", "terra61-apply-v1", "sol62-apply-v1", "astra62-apply-v1"}:
+                    fail("unknown Codex execution profile")
+            elif (
+                len(operands) == 7
+                and operands[4] == "--read-only-base"
+                and SHA_RE.fullmatch(operands[5])
+                and operands[6] in {"investigate-readonly", "astra-investigate-v1", "sol6-investigate-v1", "terra-investigate-v1", "luna6-investigate-v1", "sol61-investigate-v1", "terra61-investigate-v1", "sol62-investigate-v1", "astra62-investigate-v1"}
+            ):
+                pass
+            elif (
+                len(operands) != 6
+                or operands[4] != "--read-only-base"
+                or not SHA_RE.fullmatch(operands[5])
+            ):
+                fail("read-only start needs an exact base, or Spark needs its fixed profile")
+    else:
+        if verb == "health":
+            return
+        if not TASK_ID_RE.fullmatch(operands[0]):
+            fail("task id is malformed")
+        if not ATTEMPT_RE.fullmatch(operands[1]):
+            fail("attempt must be an integer from 1 to 5")
+        if not PAYLOAD_SHA_RE.fullmatch(operands[2]):
+            fail("payload sha must be exactly 64 lowercase hex characters")
+        if verb == "preflight":
+            if not SHA_RE.fullmatch(operands[3]):
+                fail("base must be a full lowercase hex commit sha")
+            if not MODE_RE.fullmatch(operands[4]):
+                fail("preflight mode is invalid")
+            if not PAYLOAD_SHA_RE.fullmatch(operands[5]):
+                fail("scope sha must be exactly 64 lowercase hex characters")
+            if not REPO_IDENTITY_RE.fullmatch(operands[6]):
+                fail("repository identity must be canonical github.com/owner/repo")
+
+
+def remote_capability(
+    provider: str, host: str, endpoint: str, verb: str, operands: list[str],
+    payload_sha256: str,
+) -> str:
+    """Ask the authority; the caller's proposed fields are not trusted there."""
+    task_index = 1 if provider == "codex" else 0
+    attempt_index = task_index + 1
+    task_id = operands[task_index]
+    attempt = int(operands[attempt_index])
+    # The runner deliberately sends no lease/fence projection. The broker
+    # derives it from its authoritative store while holding the store lock;
+    # this request stays bounded even after years of ledger growth.
+    request = {
+        "op": "remote_mint",
+        "request": {
+            "provider": provider,
+            "host": host,
+            "endpoint": endpoint,
+            "verb": verb,
+            "task_id": task_id,
+            "attempt": attempt,
+            "operands": operands,
+            "payload_sha256": payload_sha256,
+        },
+    }
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(20)
+            connection.connect(CONTROL_SOCKET)
+            connection.sendall(json.dumps(request).encode("utf-8") + b"\n")
+            with connection.makefile("rb") as stream:
+                raw = stream.readline(64 * 1024)
+        response = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        fail(f"remote capability authority is unavailable: {error}", 69)
+    if not isinstance(response, dict) or not response.get("ok"):
+        fail(f"remote capability refused: {response.get('error', 'unknown refusal')}", 65)
+    token = response.get("token")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{32,8192}", token):
+        fail("remote capability authority returned a malformed token", 69)
+    # This short-lived signed authority object is deliberately transportable in
+    # SSH_ORIGINAL_COMMAND. It contains no private key or credential, and this
+    # client never prints or logs it.
+    return token
+
+
+def run_transport(command, verb, blocks, stdout_limit, *, source=None):
+    try:
+        return relay_transport(
+            command, verb, DEFAULT_TIMEOUT, stdout_limit, blocks, source=source,
+            via_sudo=command[0] == "/usr/bin/sudo", reject_helper_overflow=True,
+        )
+    except FileNotFoundError:
+        fail(f"transport is missing: {command[0]}", 69)
+    except InvalidPack as error:
+        fail(str(error), 65)
+    except OutputLimitExceeded as error:
+        fail(f"pinned {verb} {error}", OUTPUT_LIMIT_EXIT)
+    except subprocess.TimeoutExpired:
+        fail(f"{verb} transport timed out", 69)
+    except OSError as error:
+        fail(f"pinned {verb} transport failed: {error}", 69)
+
+
+def stream_import(command: list[str], frame: dict, size: int, digest: str) -> int:
+    """Copy one signed pack to the root transport without buffering it."""
+    header = json.dumps(frame, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    with nonblocking_input(sys.stdin.buffer) as source:
+        blocks = itertools.chain((header,), verified_pack_blocks(source, size, digest))
+        return run_transport(command, "import-base", blocks, MAX_TRANSPORT_CONTROL_STDOUT, source=source)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 3:
+        fail("usage: ai-link-remote PROVIDER ENDPOINT VERB [OPERAND ...]")
+    provider, endpoint, verb, *operands = argv
+    transport = ENDPOINT_TRANSPORTS.get(endpoint)
+    if transport is None:
+        fail(
+            f"unknown endpoint: {endpoint}; ai-link never executes a caller-named "
+            "host, path or wrapper, so only an installed pinned endpoint is "
+            f"reachable ({', '.join(sorted(ENDPOINT_TRANSPORTS))})"
+        )
+    if transport["provider"] != provider:
+        fail(f"endpoint {endpoint} reaches {transport['provider']}, not {provider}")
+    host = transport["host"]
+    if verb not in verbs_for(provider):
+        fail(f"{provider} has no verb {verb!r}")
+    validate(provider, verb, operands)
+    if provider == "grok" and verb == "health":
+        # Health must not imply that an unserved privileged endpoint exists.
+        # In this release Grok is a known lane which is administratively off;
+        # no SSH transport, signer or remote executable is consulted.
+        print(json.dumps({"available": False, "disabled": True, "provider": "grok"}))
+        return 0
+
+    # Validate the whole request before looking at the transport. A malformed
+    # call must be refused for being malformed, not for the accident that this
+    # machine happens to have no gate installed — otherwise the argument
+    # contract is only enforced where the gate exists.
+    payload = b""
+    needs_stdin = verb in ("start", "restore", "import-base")
+    streaming_import = provider == "codex" and verb == "import-base"
+    streaming_export = provider == "codex" and verb == "export-base"
+    import_size_index = 7 if streaming_import and len(operands) == 9 else 6
+    import_sha_index = import_size_index + 1
+    if needs_stdin and not streaming_import:
+        payload = sys.stdin.buffer.read(limit_for(verb) + 1)
+        if not payload:
+            fail(f"{verb} reads its payload from stdin")
+        if len(payload) > limit_for(verb):
+            fail(f"the {verb} payload exceeds {limit_for(verb) // 1024} KiB")
+        if verb == "start":
+            claimed_sha = operands[3] if provider == "codex" else operands[2]
+            if hashlib.sha256(payload).hexdigest() != claimed_sha:
+                fail("payload sha does not match stdin", 65)
+        elif verb == "restore":
+            if hashlib.sha256(payload).hexdigest() != operands[6]:
+                fail("bundle document sha does not match stdin", 65)
+
+    if provider == "grok":
+        fail(
+            "Grok execution is administratively disabled until its endpoint "
+            "has an immutable capability-verifying cutover",
+            69,
+        )
+
+    gate, target = transport["gate"]
+    if not Path(gate).exists():
+        fail(f"the authorized SSH gate is not installed: {gate}", 69)
+
+    if verb == "health":
+        capability = None
+    else:
+        payload_sha256 = (
+            operands[import_sha_index]
+            if streaming_import
+            else hashlib.sha256(payload).hexdigest() if needs_stdin else EMPTY_SHA256
+        )
+        capability = remote_capability(
+            provider, host, endpoint, verb, operands, payload_sha256
+        )
+    frame = {
+        "provider": provider, "host": host, "endpoint": endpoint, "verb": verb,
+        "capability": capability, "operands": operands,
+        "payload_bytes": int(operands[import_size_index]) if streaming_import else len(payload),
+        "payload_sha256": operands[import_sha_index] if streaming_import else hashlib.sha256(payload).hexdigest(),
+    }
+    command = [gate, "-n", target]
+    if streaming_import:
+        return stream_import(
+            command, frame, int(operands[import_size_index]), operands[import_sha_index]
+        )
+    header = json.dumps(frame, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    stdout_limit = MAX_TRANSPORT_CONTROL_STDOUT
+    if streaming_export:
+        stdout_limit = MAX_EXPORT_STDOUT
+    elif verb == "get":
+        stdout_limit = MAX_TRANSFER_BYTES
+    elif verb == "chunk":
+        stdout_limit = int(operands[-1])
+    return run_transport(command, verb, iter((header, payload)), stdout_limit)
+
+
+if __name__ == "__main__":
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, terminate_transport_on_signal)
+    raise SystemExit(main(sys.argv[1:]))

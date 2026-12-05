@@ -1,0 +1,288 @@
+#!/bin/bash
+# KZC_WORKER_TIMING_FD=9
+set -Eeuo pipefail
+
+worker_timing="${KZC_WORKER_TIMING:-}"
+unset KZC_WORKER_TIMING
+worker_phase() {
+  if [[ "$worker_timing" == 1 ]]; then
+    printf '%s\n' "$1" 2>/dev/null >&9 || :
+  fi
+}
+
+worker_phase exec_start
+
+# Direct invocations and SSH-dispatched jobs use the same installed settings.
+profile_dir=/usr/local/libexec/ai-link
+if [[ "${0##*/}" == "claude-worker-exec" ]]; then
+  settings="$(/usr/bin/python3 -I - "$profile_dir" "$0" <<'PY_SETTINGS'
+import os, stat, sys
+from pathlib import Path
+
+# Standalone entry points share this bootstrap before any adjacent code can run.
+def private_settings(path, role, entry, public_validator=None):
+    anchor = Path("/")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(anchor, directory_flags)
+    try:
+        for part in (*path.parent.relative_to(anchor).parts, None):
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("unsafe installation directory")
+            if part is not None:
+                if part == "..":
+                    raise ValueError("invalid installation directory")
+                child = os.open(part, directory_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+
+        def read_file(name, limit, exact_mode=True):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                mode = stat.S_IMODE(info.st_mode)
+                if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or mode & 0o022
+                        or (exact_mode and mode != 0o644)
+                        or info.st_nlink != 1 or info.st_size > limit):
+                    raise ValueError("unsafe installation file: " + name)
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("oversized installation file: " + name)
+                return data
+        if public_validator is not None:
+            return public_validator(read_file(path.name, 16384, exact_mode=False)), {}
+        reader = {"__name__": "worker_profile"}
+        exec(compile(read_file("worker-profile.py", 65536), "worker-profile.py", "exec"), reader)
+        return reader["settings_for"](read_file(path.name, 16384), role, entry)
+    finally:
+        os.close(fd)
+
+_, settings = private_settings(Path(sys.argv[1]) / "ai-link-codex-task.json", "exec_helper", sys.argv[2])
+for key, value in settings.items():
+    print(f"{key}\t{value}")
+PY_SETTINGS
+)"
+  while IFS=$'\t' read -r name value; do
+    [[ -z "$name" ]] || export "$name=$value"
+  done <<<"$settings"
+fi
+
+worker_libexec="${AI_LINK_WORKER_LIBEXEC:-$HOME/.local/libexec}"
+
+if [[ $# -ne 3 || ! "$1" =~ ^[A-Za-z0-9+/=]+$ ]]; then
+  echo "invalid worker invocation" >&2
+  exit 64
+fi
+
+command_text="$(printf '%s' "$1" | base64 -D)" || {
+  echo "invalid encoded command" >&2
+  exit 64
+}
+[[ -n "$command_text" ]] || {
+  echo "empty command" >&2
+  exit 64
+}
+# The macOS worker has no cgroups. Reject explicit daemon/detach requests; normal
+# test/build subprocesses remain allowed and are supervised by census+cwd scan.
+detached_pattern='(^|[[:space:];|&])(setsid|nohup|daemonize)([[:space:];|&]|$)|--daemon([[:space:]=]|$)|(^|[[:space:]])(disown)([[:space:];|&]|$)'
+shopt -s nocasematch
+if [[ "$command_text" =~ $detached_pattern ]]; then
+  echo "detached/daemonized commands are not supported on the macOS worker" >&2
+  exit 64
+fi
+shopt -u nocasematch
+
+workdir="$2"
+pidfile="$3"
+worker_root="${AI_LINK_WORKER_ROOT:-$HOME/.local/share/ai-link-worker}"
+sandbox_profile="${AI_LINK_WORKER_PROFILE:-$HOME/.local/etc/ai-link-worker/worker.sb}"
+capacity_helper="${AI_LINK_WORKER_CAPACITY:-$worker_libexec/ai-link-provider-capacity}"
+capacity_home="$HOME"
+
+for configured_path in "$worker_root" "$worker_libexec" "$sandbox_profile"; do
+  [[ "$configured_path" == /* && "$configured_path" != / && "$configured_path/" != */../* ]] || {
+    echo "invalid worker path configuration" >&2; exit 64;
+  }
+done
+
+case "$workdir/" in
+  "$worker_root/projects/"*/) ;;
+  *) echo "invalid worker directory" >&2; exit 64 ;;
+esac
+[[ ! -L "$workdir" ]] || { echo "worker directory must not be a symlink" >&2; exit 64; }
+root_real="$(cd "$worker_root/projects" && pwd -P)"
+workdir_real="$(cd "$workdir" && pwd -P)"
+[[ "$pidfile" == "$worker_root/run/${workdir_real##*/}.pid" ]] || {
+  echo "worker PID path does not match project" >&2; exit 64
+}
+[[ "$workdir_real" == "$root_real/"* && "${workdir_real#"$root_real/"}" != */* ]] || {
+  echo "worker directory escaped the disposable root" >&2
+  exit 64
+}
+[[ -f "$sandbox_profile" ]] || {
+  echo "worker sandbox profile is missing" >&2
+  exit 70
+}
+[[ -x "$capacity_helper" ]] || { echo "provider capacity helper is missing" >&2; exit 70; }
+# A direct entry uses the same tree supervisor as dispatch. An inherited
+# lease is proved from live process ancestry, never a task environment marker.
+if ! "$capacity_helper" inherited "$$" >/dev/null; then
+  export AI_LINK_WORKER_CLEANUP_ROOT="$workdir_real"
+  exec "${AI_LINK_WORKER_RUNNER:-$worker_libexec/ai-link-worker-runner.py}" --capacity-helper "$capacity_helper" \
+    --capacity-owner "heavy-worker:${workdir_real##*/}" -- "$0" "$@"
+fi
+worker_phase exec_validated
+
+# Inside the runner's supervised process group, before changing HOME.
+# An unavailable cache remains a normal network-backed install.
+cache_helper="${AI_LINK_WORKER_CACHE:-$worker_libexec/ai-link-worker-cache}"
+if [[ -x "$cache_helper" && -f "$workdir_real/package-lock.json" ]]; then
+  "$cache_helper" seed "${workdir_real##*/}" 9>&- || true
+fi
+worker_phase exec_seeded
+
+export HOME="$worker_root/home"
+export AI_LINK_PROVIDER_CAPACITY_HOME="$capacity_home"
+export PATH="/usr/local/bin:$HOME/.deno/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export DENO_DIR="$workdir_real/.worker/cache/deno"
+export npm_config_cache="$workdir_real/.worker/cache/npm"
+npm_config_prefix=npm_config_
+export "${npm_config_prefix}fetch_retries=5" \
+  "${npm_config_prefix}fetch_retry_mintimeout=2000" \
+  "${npm_config_prefix}fetch_retry_maxtimeout=30000"
+# Vitest 4 uses MAX_WORKERS; retain legacy pool settings and explicit Node options.
+export NODE_OPTIONS="${NODE_OPTIONS-}"
+export VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS-2}"
+export VITEST_MAX_THREADS="${VITEST_MAX_THREADS-2}" VITEST_MAX_FORKS="${VITEST_MAX_FORKS-2}"
+export VITEST_MIN_THREADS="${VITEST_MIN_THREADS-1}" VITEST_MIN_FORKS="${VITEST_MIN_FORKS-1}"
+job_tmp="$worker_root/tmp/job-$$"
+pid_published=0
+# The following functions are invoked indirectly by signal/EXIT traps.
+# shellcheck disable=SC2329
+cleanup() {
+  worker_phase exec_exit
+  # The supervisor clears this only after descendants and outputs are gone.
+  # A dead PID then distinguishes an abandoned run from a prepared mirror.
+  if (( pid_published )) && [[ -z "${AI_LINK_WORKER_CACHE_FD:-${PRO_WORKER_CACHE_FD:-}}" ]]; then
+    rm -f "$pidfile"
+  fi
+  rm -rf "$job_tmp"
+}
+# shellcheck disable=SC2329
+terminate() {
+  local signum="$1"
+  trap - HUP INT TERM
+  cleanup
+  trap - EXIT
+  exit $((128 + signum))
+}
+trap cleanup EXIT
+trap 'terminate 1' HUP
+trap 'terminate 2' INT
+trap 'terminate 15' TERM
+
+mkdir -p "$HOME" "$DENO_DIR" "$npm_config_cache" "$worker_root/run" "$job_tmp"
+chmod 700 "$worker_root/run" "$job_tmp"
+(umask 077; printf '%s\n' "$$" > "$pidfile.$$.tmp")
+mv -f "$pidfile.$$.tmp" "$pidfile"
+pid_published=1
+export TMPDIR="$job_tmp"
+
+# Admission is owned by the outer tree supervisor before cache preparation.
+# Retain the disk floor immediately before dependency installation and spawn.
+disk_report="$(exec /bin/df -Pm "$worker_root")" || exit 69
+read -r _ _ _ available_disk_mb _ <<<"${disk_report#*$'\n'}"
+if [[ ! "$available_disk_mb" =~ ^[0-9]+$ ]] || (( available_disk_mb < 10240 )); then
+  echo "worker low on disk or disk check failed: ${available_disk_mb:-unknown} MiB available" >&2
+  exit 69
+fi
+worker_phase exec_environment
+
+# The sending dispatcher scans the source delta before rsync. The committed
+# repository is the transfer baseline; rescanning every historical fixture on
+# the mirror would treat intentional test JWTs and public API identifiers as
+# newly introduced credentials.
+
+cd "$workdir_real"
+
+npm_ci() {
+  local attempt
+  if [[ ! -e node_modules && ! -L node_modules && -f package-lock.json && -x "$cache_helper" ]]; then
+    if HOME="$capacity_home" "$cache_helper" install-heavy "${workdir_real##*/}" 9>&-; then
+      return 0
+    else
+      local cache_rc=$?
+      # Do not duplicate an installation which still owns this shared key.
+      [[ "$cache_rc" != 75 ]] || return 75
+      echo "[heavy] shared dependencies unavailable; using ordinary npm ci" >&2
+    fi
+  fi
+  for attempt in 1 2 3; do
+    /usr/bin/sandbox-exec -D "WORKDIR=$workdir_real" -f "$sandbox_profile" \
+      /usr/bin/nice -n 5 npm ci --prefer-offline 9>&- && return 0
+    if (( attempt < 3 )); then
+      echo "[heavy] npm ci failed (attempt $attempt/3); retrying" >&2
+      sleep $((attempt * 5))
+    fi
+  done
+  return 1
+}
+
+dependency_fingerprint() {
+  local lockfile="$1" npm_version
+  npm_version="$(npm --version)" || return 1
+  {
+    # Hash effective install options, including env/user/global npm settings.
+    # Never print the complete npm config: it can contain credentials.
+    npm config list --json | node -e '
+      let input=""; process.stdin.on("data", x => input+=x);
+      process.stdin.on("end", () => {
+        const c=JSON.parse(input), keys=["omit","include","ignore-scripts",
+          "legacy-peer-deps","install-links","install-strategy","bin-links",
+          "optional","production","registry","strict-peer-deps"];
+        process.stdout.write("heavy-deps-v3\nnode="+process.version+"/"+process.versions.modules+
+          "\nplatform="+process.platform+"/"+process.arch+"\nnpm="+process.argv[1]+"\n");
+        process.stdout.write(JSON.stringify(keys.map(k => [k,c[k]])));
+      });' "$npm_version" || return 1
+    shasum -a 256 "$lockfile" || return 1
+    [[ ! -f package.json ]] || shasum -a 256 package.json
+    [[ ! -f .npmrc ]] || shasum -a 256 .npmrc
+  } | shasum -a 256 | awk '{print $1}'
+}
+
+lockfiles=()
+for candidate in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml yarn.lock; do
+  [[ ! -f "$candidate" ]] || lockfiles+=("$candidate")
+done
+(( ${#lockfiles[@]} <= 1 )) || {
+  echo "[heavy] multiple package-manager lockfiles are not supported" >&2
+  exit 65
+}
+if (( ${#lockfiles[@]} == 1 )); then
+  lockfile="${lockfiles[0]}"
+  case "$lockfile" in
+    package-lock.json|npm-shrinkwrap.json) ;;
+    *) echo "[heavy] unsupported package manager lockfile: $lockfile" >&2; exit 65 ;;
+  esac
+  mkdir -p .worker
+  fingerprint="$(dependency_fingerprint "$lockfile")"
+  old_fingerprint="$(cat .worker/dependency.sha256 2>/dev/null || true)"
+  if [[ ! -d node_modules || ! -f .worker/install.ok || "$fingerprint" != "$old_fingerprint" ]]; then
+    echo "[heavy] dependency identity changed or prior install was incomplete; running npm ci" >&2
+    rm -f .worker/install.ok
+    npm_ci
+    printf '%s\n' "$fingerprint" > .worker/dependency.sha256.tmp
+    mv .worker/dependency.sha256.tmp .worker/dependency.sha256
+    : > .worker/install.ok.tmp
+    mv .worker/install.ok.tmp .worker/install.ok
+  fi
+fi
+
+worker_phase sandbox_launch
+if [[ "$worker_timing" == 1 ]]; then
+  # Close the trace before executing task text. No additional shell or clock
+  # subprocess is needed to mark the first instruction inside the sandbox.
+  command_text='printf "sandbox_ready\n" 2>/dev/null >&9; exec 9>&-; '"$command_text"
+fi
+/usr/bin/sandbox-exec -D "WORKDIR=$workdir_real" -f "$sandbox_profile" \
+  /usr/bin/nice -n 5 /bin/bash -c "$command_text"

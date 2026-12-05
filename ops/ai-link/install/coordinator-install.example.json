@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "role": "coordinator",
+  "accounts": {
+    "executor_user": "marshal-agent",
+    "agent_group": "marshal-agent",
+    "grok_user": "marshal-grok",
+    "grok_group": "marshal-grok"
+  },
+  "homes": {
+    "executor_home_logical": "/home/marshal-agent",
+    "grok_home_logical": "/home/marshal-grok",
+    "managed_claude_home_logical": "/home/marshal-managed-claude"
+  },
+  "hosts": {
+    "coordinator_host": "coordinator",
+    "mac_host": "mac-node",
+    "linux_host": "linux-node"
+  },
+  "registry_source": "/etc/marshal/registry-source.json",
+  "linux_node": {
+    "host": "linux-node.example.net",
+    "user": "ai-link-codex",
+    "port": 2222,
+    "identity": "/etc/ai-link/ssh/linux-node.key",
+    "known_hosts": "/etc/ai-link/ssh/linux-node.known_hosts"
+  },
+  "runner_lanes": ["linux-node-codex"],
+  "local_lanes": []
+}

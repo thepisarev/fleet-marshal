@@ -1,0 +1,47 @@
+[Unit]
+Description=Telegram owner console for AI-Link
+After=network-online.target ai-link-owner.socket ai-link-control.service ai-link-blob.socket
+Wants=network-online.target
+Requires=ai-link-owner.socket ai-link-control.service ai-link-blob.socket
+
+[Service]
+Type=simple
+User=ai-link-owner
+Group=ai-link-owner
+SupplementaryGroups=ai-link
+ExecStart=/usr/bin/python3 /usr/local/lib/ai-link-telegram-owner/ai-link-telegram-owner --config /etc/ai-link/telegram-owner.json
+ExecStartPre=/usr/bin/python3 /usr/local/lib/ai-link-telegram-owner/ai-link-telegram-owner --config /etc/ai-link/telegram-owner.json --check
+UMask=0077
+Restart=on-failure
+RestartSec=10
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/ai-link-owner-telegram -/var/lib/ai-link-owner/rpc
+ReadOnlyPaths=-/etc/ai-link/telegram-owner.json /usr/local/lib/ai-link /usr/local/lib/ai-link-telegram-owner /usr/local/libexec/ai-link
+TasksMax=32
+MemoryHigh=128M
+MemoryMax=192M
+
+[Install]
+WantedBy=multi-user.target

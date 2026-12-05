@@ -1,0 +1,228 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+# Direct invocations and SSH-dispatched jobs use the same installed settings.
+profile_dir=/usr/local/libexec/ai-link
+if [[ "${0##*/}" == "codex-review-exec" ]]; then
+  settings="$(/usr/bin/python3 -I - "$profile_dir" "$0" <<'PY_SETTINGS'
+import os, stat, sys
+from pathlib import Path
+
+# Standalone entry points share this bootstrap before any adjacent code can run.
+def private_settings(path, role, entry, public_validator=None):
+    anchor = Path("/")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(anchor, directory_flags)
+    try:
+        for part in (*path.parent.relative_to(anchor).parts, None):
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("unsafe installation directory")
+            if part is not None:
+                if part == "..":
+                    raise ValueError("invalid installation directory")
+                child = os.open(part, directory_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+
+        def read_file(name, limit, exact_mode=True):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                mode = stat.S_IMODE(info.st_mode)
+                if (info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or mode & 0o022
+                        or (exact_mode and mode != 0o644)
+                        or info.st_nlink != 1 or info.st_size > limit):
+                    raise ValueError("unsafe installation file: " + name)
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("oversized installation file: " + name)
+                return data
+        if public_validator is not None:
+            return public_validator(read_file(path.name, 16384, exact_mode=False)), {}
+        reader = {"__name__": "worker_profile"}
+        exec(compile(read_file("worker-profile.py", 65536), "worker-profile.py", "exec"), reader)
+        return reader["settings_for"](read_file(path.name, 16384), role, entry)
+    finally:
+        os.close(fd)
+
+_, settings = private_settings(Path(sys.argv[1]) / "ai-link-codex-task.json", "review_helper", sys.argv[2])
+for key, value in settings.items():
+    print(f"{key}\t{value}")
+PY_SETTINGS
+)"
+  while IFS=$'\t' read -r name value; do
+    [[ -z "$name" ]] || export "$name=$value"
+  done <<<"$settings"
+fi
+
+worker_libexec="${AI_LINK_WORKER_LIBEXEC:-$HOME/.local/libexec}"
+
+if [[ $# -ne 1 && $# -ne 2 ]]; then
+  echo "invalid Codex review invocation" >&2
+  exit 64
+fi
+astra="${2:-}"
+[[ -z "$astra" || "$astra" == "--astra" ]] || { echo "invalid Codex review invocation" >&2; exit 64; }
+
+# A direct entry uses the same tree supervisor as dispatch. An inherited
+# lease is proved from live process ancestry, never a task environment marker.
+worker_root="${AI_LINK_WORKER_ROOT:-$HOME/.local/share/ai-link-worker}"
+capacity_helper="${AI_LINK_WORKER_CAPACITY:-$worker_libexec/ai-link-provider-capacity}"
+for configured_path in "$worker_root" "$worker_libexec"; do
+  [[ "$configured_path" == /* && "$configured_path" != / && "$configured_path/" != */../* ]] || {
+    echo "invalid worker path configuration" >&2; exit 64;
+  }
+done
+[[ -x "$capacity_helper" ]] || { echo "provider capacity helper is missing" >&2; exit 70; }
+if ! "$capacity_helper" inherited "$$" >/dev/null; then
+  mkdir -p "$worker_root/codex-review"
+  export AI_LINK_WORKER_CLEANUP_ROOT="$(mktemp -d "$worker_root/codex-review/run.XXXXXXXX")"
+  export KZC_WORKER_CLEANUP_ROOT="$AI_LINK_WORKER_CLEANUP_ROOT"
+  exec "${AI_LINK_WORKER_RUNNER:-$worker_libexec/ai-link-worker-runner.py}" --capacity-helper "$capacity_helper" \
+    --capacity-owner "heavy-review:$(basename "$1" .codex-review.pid)" -- "$0" "$@"
+fi
+
+prompt="$(cat)"
+[[ -n "$prompt" ]] || { echo "empty review packet" >&2; exit 64; }
+(( ${#prompt} <= 524288 )) || { echo "review packet exceeds 512 KiB" >&2; exit 64; }
+
+
+pidfile="$1"
+review_root="$worker_root/codex-review"
+execution_root="${AI_LINK_WORKER_CLEANUP_ROOT:-${KZC_WORKER_CLEANUP_ROOT:?review execution directory missing}}"
+# One root-owned limiter shared with the AI-Link endpoint (same path there).
+astra_admission="/usr/local/libexec/ai-link/ai-link-astra-admission"
+codex="$HOME/.local/bin/codex"
+# Sol for every ordinary review; Astra only on the explicit `--astra` operand
+# that the dispatcher passes for the `review-astra` gate action.
+review_model="gpt-5.6-sol"
+[[ "$astra" != "--astra" ]] || review_model="gpt-6-astra"
+request_sha="$(printf '%s' "$prompt" | shasum -a 256 | awk '{print $1}')"
+review_id="$(date -u +%Y%m%dT%H%M%SZ)-${request_sha:0:16}-$$"
+result_file="$review_root/result-$review_id.txt"
+staged_result="$review_root/.result-$review_id.tmp"
+error_file="$review_root/error-$$.log"
+
+[[ "$pidfile/" == "$worker_root/run/"*.codex-review.pid/ ]] || {
+  echo "invalid Codex review pidfile" >&2
+  exit 64
+}
+[[ -x "$codex" ]] || { echo "Codex CLI is missing" >&2; exit 70; }
+
+mkdir -p "$worker_root/run" "$review_root"
+chmod 700 "$worker_root" "$worker_root/run" "$review_root"
+
+printf '%s\n' "$$" > "$pidfile"
+chmod 600 "$pidfile"
+
+# Invoked indirectly by traps.
+# shellcheck disable=SC2329
+cleanup() {
+  rm -f "$pidfile"
+  rm -f "$staged_result" "$error_file"
+}
+# shellcheck disable=SC2329
+terminate() {
+  local signum="$1"
+  trap - EXIT HUP INT TERM
+  cleanup
+  exit $((128 + signum))
+}
+trap cleanup EXIT
+trap 'terminate 1' HUP
+trap 'terminate 2' INT
+trap 'terminate 15' TERM
+
+# The outer tree supervisor owns admission for the complete review lifecycle.
+if [[ "$astra" == "--astra" ]]; then
+  [[ -x "$astra_admission" ]] || { echo "Astra admission helper is missing" >&2; exit 70; }
+  "$astra_admission" heavy-review "$request_sha"
+fi
+available_disk_mb="$(df -Pm "$worker_root" | awk 'NR == 2 {print $4}')"
+(( available_disk_mb >= 10240 )) || { echo "worker low on disk: ${available_disk_mb} MiB available" >&2; exit 69; }
+
+review_prompt=$'You are an independent adversarial reviewer. Analyze only the self-contained packet below. You have no tools by design. Find concrete correctness, security, reliability, performance, and operability defects. Rank findings by severity, cite the supplied file/function/line context, distinguish confirmed defects from uncertainty, and say explicitly when no blocking issue is proven. Do not ask for repository access.\n\n'
+review_prompt+="$prompt"
+
+helpers="${AI_LINK_CODEX_MAX_HELPERS-3}"
+[[ "$helpers" =~ ^[1-9][0-9]{0,9}$ ]] && (( 10#$helpers <= 2147483647 )) || {
+  echo "AI_LINK_CODEX_MAX_HELPERS must be an integer from 1 to 2147483647" >&2
+  exit 64
+}
+
+set +e
+printf '%s' "$review_prompt" | env -i \
+  HOME="$HOME" \
+  CODEX_HOME="$HOME/.codex" \
+  USER="$(id -un)" \
+  LOGNAME="$(id -un)" \
+  LANG="${LANG:-en_US.UTF-8}" \
+  PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin" \
+  NODE_OPTIONS="${NODE_OPTIONS-}" \
+  VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS-2}" \
+  VITEST_MAX_THREADS="${VITEST_MAX_THREADS-2}" VITEST_MAX_FORKS="${VITEST_MAX_FORKS-2}" \
+  VITEST_MIN_THREADS="${VITEST_MIN_THREADS-1}" VITEST_MIN_FORKS="${VITEST_MIN_FORKS-1}" \
+  /usr/bin/nice -n 5 "$codex" exec \
+    --ignore-user-config \
+    --ephemeral \
+    --skip-git-repo-check \
+    --sandbox read-only \
+    --color never \
+    -C "$execution_root" \
+    -m "$review_model" \
+    -c 'model_reasoning_effort="high"' \
+    -c 'approval_policy="never"' \
+    -c 'features.shell_tool=false' \
+    -c 'web_search="disabled"' \
+    -c 'agents.enabled=false' \
+    -c "agents.max_concurrent_threads_per_session=$helpers" \
+    --output-last-message "$staged_result" \
+    - >/dev/null 2>"$error_file"
+rc=$?
+set -e
+if (( rc != 0 )); then
+  cat "$error_file" >&2
+fi
+printf 'ts=%s model=%s packet_sha=%s rc=%d\n' "$(date -u +%s)" \
+  "$review_model" "$request_sha" "$rc" >> "$review_root/runs.log"
+if [[ -s "$staged_result" ]]; then
+  chmod 600 "$staged_result"
+  /usr/bin/python3 - "$staged_result" <<'PY'
+import os, sys
+descriptor = os.open(sys.argv[1], os.O_RDONLY)
+try: os.fsync(descriptor)
+finally: os.close(descriptor)
+PY
+  mv "$staged_result" "$result_file"
+  /usr/bin/python3 - "$review_root" <<'PY'
+import os, sys
+directory = os.open(sys.argv[1], os.O_RDONLY)
+try: os.fsync(directory)
+finally: os.close(directory)
+PY
+  cat "$result_file"
+  printf '\n[heavy] review retained: %s packet_sha256=%s exit_code=%d\n' \
+    "$result_file" "$request_sha" "$rc" >&2
+fi
+
+/usr/bin/python3 - "$review_root" <<'PY'
+import os, pathlib, re, shutil, stat, sys, time
+root = pathlib.Path(sys.argv[1])
+pattern = re.compile(r"^result-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-[0-9]+\.txt$")
+files = []
+for item in root.iterdir():
+    info = item.lstat()
+    # A killed supervisor cannot remove its invocation directory. Retain these
+    # for one day (well beyond the 45-minute job limit), then reclaim them.
+    if stat.S_ISDIR(info.st_mode) and re.fullmatch(r"[A-Za-z0-9._-]+\.[A-Za-z0-9]{8}", item.name):
+        if info.st_mtime < time.time() - 24 * 60 * 60: shutil.rmtree(item)
+        continue
+    if not pattern.fullmatch(item.name): continue
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1: files.append((info.st_mtime, item))
+files.sort(reverse=True)
+cutoff = time.time() - 30 * 24 * 60 * 60
+for index, (mtime, item) in enumerate(files):
+    if index >= 50 or mtime < cutoff: item.unlink()
+PY
+exit "$rc"

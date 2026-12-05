@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Read-only state classifier for the Telegram owner poller.  A non-zero
+# systemctl status is not automatically "off": DBus/permission failures and
+# new/unknown states must fail closed rather than authorizing an install.
+set -Eeuo pipefail
+
+inspect_only=0
+allow_enabled=0
+systemctl_bin=systemctl
+while (( $# )); do
+  case "$1" in
+    --inspect) inspect_only=1; shift ;;
+    --allow-enabled) allow_enabled=1; shift ;;
+    --systemctl) systemctl_bin="${2:?--systemctl needs a path}"; shift 2 ;;
+    *) echo "usage: $0 [--inspect] [--allow-enabled] [--systemctl PATH]" >&2; exit 64 ;;
+  esac
+done
+
+unit=ai-link-telegram-owner.service
+
+set +e
+active=$("$systemctl_bin" is-active "$unit" 2>/dev/null)
+active_rc=$?
+enabled=$("$systemctl_bin" is-enabled "$unit" 2>/dev/null)
+enabled_rc=$?
+set -e
+
+case "$active_rc:$active" in
+  0:active|0:activating|0:reloading) active_class=live ;;
+  3:deactivating) active_class=live ;;
+  3:inactive|3:failed) active_class=stopped ;;
+  4:unknown) active_class=absent-candidate ;;
+  *)
+    echo "cannot prove Telegram owner poller activity state" >&2
+    exit 70
+    ;;
+esac
+
+case "$enabled_rc:$enabled" in
+  0:enabled|0:enabled-runtime|0:linked|0:linked-runtime|0:alias)
+    enabled_class=enabled ;;
+  1:disabled) enabled_class=disabled ;;
+  1:not-found|1:) enabled_class=absent-candidate ;;
+  *)
+    echo "cannot prove Telegram owner poller enablement state" >&2
+    exit 70
+    ;;
+esac
+
+if [[ $active_class == absent-candidate || $enabled_class == absent-candidate ]]; then
+  # First install on systemd: is-active prints inactive/3, is-enabled prints
+  # nothing (message on stderr) with rc 1. That is absence, not a live poller.
+  if [[ $enabled_class == absent-candidate && (
+    $active_class == absent-candidate || $active_class == stopped
+  ) ]]; then
+    echo absent
+    exit 0
+  fi
+  if [[ $active_class == absent-candidate && $enabled_class == absent-candidate ]]; then
+    echo absent
+    exit 0
+  fi
+  echo "Telegram owner poller state is internally inconsistent" >&2
+  exit 70
+fi
+
+if (( inspect_only )); then
+  echo present
+  exit 0
+fi
+if [[ $active_class == live ]]; then
+  echo "refusing to install over an active Telegram owner poller" >&2
+  exit 70
+fi
+if [[ $enabled_class == enabled ]] && (( ! allow_enabled )); then
+  echo "refusing to install over an enabled Telegram owner poller" >&2
+  exit 70
+fi
+if [[ $enabled_class == enabled ]]; then echo stopped-enabled; else echo stopped-disabled; fi

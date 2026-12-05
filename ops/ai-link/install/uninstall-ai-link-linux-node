@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Exact inverse of the Linux node endpoint transaction; task data purge is separate.
+set -Eeuo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; helper="$here/linux-endpoint-transaction.py"
+root_prefix=/ test_mode=0 purge_state=0
+profile=/etc/ai-link/linux-node-install.json
+rollback_system=0
+restore_installed_system() {
+  local rc=$?
+  local marker_now
+  # Once the file inverse has committed, leave the system inverse in place.
+  if (( rollback_system )) && marker_now="$(python3 -B "$helper" marker "${args[@]}")" \
+      && [[ "$(SYSTEM_JSON="$marker_now" python3 -c 'import json,os; print(json.loads(os.environ["SYSTEM_JSON"])["uninstall_phase"])')" == None ]]; then
+    usermod --shell "$login_shell" "$executor" >/dev/null 2>&1 || true
+    loginctl enable-linger "$executor" >/dev/null 2>&1 || true
+    systemctl start "user@$executor_uid.service" >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}
+trap restore_installed_system EXIT
+
+check_executor_processes() {
+  local manager_pid="$1" pids pid option result process
+  # Check both effective and real UID. The user manager's own processes
+  # are handled by the systemctl phase.
+  for option in -u -U; do
+    if pids="$(pgrep "$option" "$executor_uid")"; then
+      for pid in $pids; do
+        [[ "$pid" == "$manager_pid" ]] && continue
+        if [[ "$manager_pid" != 0 ]] && process="$(ps -p "$pid" -o ppid=,comm=)" \
+            && [[ "$process" =~ ^[[:space:]]*${manager_pid}[[:space:]]+\(sd-pam\)$ ]]; then
+          continue
+        fi
+        echo "Linux node provider active; drain first" >&2
+        return 75
+      done
+    else
+      result=$?
+      (( result == 1 )) || return "$result"
+    fi
+  done
+}
+
+while (( $# )); do
+  case "$1" in
+    --purge-state) purge_state=1; shift;;
+    --profile) profile="${2:?}"; shift 2;;
+    --test-root) root_prefix="${2:?}"; test_mode=1; shift 2;;
+    *) echo "usage: uninstall-ai-link-linux-node [--profile FILE] [--purge-state]" >&2; exit 64;;
+  esac
+done
+profile_args=(--profile "$profile")
+if (( test_mode )); then
+  profile_args+=(--test-root "$root_prefix")
+else
+  (( EUID == 0 )) || { echo "Fleet Marshal Linux uninstaller must run as root" >&2; exit 77; }
+  [[ -z "${AI_LINK_LINUX_TEST_UNINSTALL_FAIL_POINT:-}" ]] || { echo "fault injection is test-only" >&2; exit 64; }
+fi
+settings="$(python3 -B "$here/linux_install_profile.py" "${profile_args[@]}")"
+{
+  IFS= read -r executor
+  IFS= read -r executor_home
+  IFS= read -r projects_dir
+  IFS= read -r state_dir
+  IFS= read -r _ # No verification command is needed for uninstall.
+  IFS= read -r test_state_name
+  IFS= read -r _ # install_marker is consumed by the transaction helper.
+  IFS= read -r login_shell
+} <<<"$settings"
+if (( test_mode )); then
+  test_state="$root_prefix/$test_state_name"
+  [[ -f "$test_state" && ! -L "$test_state" ]] || { echo "missing Linux node test state" >&2; exit 64; }
+fi
+args=(--root "$root_prefix" --profile "$profile")
+(( test_mode == 0 )) || args+=(--test-mode)
+system_json="$(python3 -B "$helper" marker "${args[@]}")"
+account_present=0
+if (( ! test_mode )); then
+  created="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(int(json.loads(os.environ["SYSTEM_JSON"])["account"]["created"]))')"
+  executor_uid="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(json.loads(os.environ["SYSTEM_JSON"])["account"]["uid"])')"
+  phase="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(json.loads(os.environ["SYSTEM_JSON"])["uninstall_phase"])')"
+  if passwd_line="$(getent passwd "$executor")"; then
+    account_present=1
+    IFS=: read -r _ _ account_uid _ _ account_home _ <<<"$passwd_line"
+    [[ "$account_uid" == "$executor_uid" && "$account_home" == "$executor_home" ]] \
+      || { echo "existing executor uid/home differs" >&2; exit 70; }
+  else
+    lookup_rc=$?
+    if (( lookup_rc != 2 || ! created )) || [[ "$phase" != files-removed ]]; then
+      echo "Linux node executor account unavailable" >&2
+      exit 70
+    fi
+    # userdel can remove the account and still fail while removing its home.
+    [[ ! -e "$executor_home" && ! -L "$executor_home" ]] \
+      || { echo "executor account absent but home remains after userdel" >&2; exit 75; }
+  fi
+  if (( account_present && created )); then
+    [[ ! -e "$executor_home/.codex/auth.json" \
+      && -z "$(find "$projects_dir" "$state_dir" -mindepth 1 -print -quit 2>/dev/null)" ]] \
+      || { echo "created executor acquired auth/projects/results; refusing destructive inverse" >&2; exit 75; }
+  fi
+  if (( account_present )); then
+    manager_pid="$(systemctl show "user@$executor_uid.service" -p MainPID --value)"
+    check_executor_processes "${manager_pid:-0}"
+    original_shell="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(json.loads(os.environ["SYSTEM_JSON"])["account"]["original_shell"])')"
+    linger_before="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(int(json.loads(os.environ["SYSTEM_JSON"])["linger"]["before"]))')"
+    manager_before="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(json.loads(os.environ["SYSTEM_JSON"])["user_manager"]["before"])')"
+    rollback_system=1
+    (( linger_before )) || loginctl disable-linger "$executor"
+    (( created )) || usermod --shell "$original_shell" "$executor"
+    if [[ "$manager_before" != active ]]; then
+      systemctl stop "user@$executor_uid.service"
+      check_executor_processes 0
+    fi
+  fi
+fi
+file_args=(--defer-finalize)
+(( purge_state == 0 )) || file_args+=(--purge-state)
+python3 -B "$helper" uninstall "${args[@]}" "${file_args[@]}"
+if (( test_mode )); then
+  SYSTEM_JSON="$system_json" STATE="$test_state" python3 - <<'PY'
+import json, os, sys, tempfile
+from pathlib import Path
+
+system = json.loads(os.environ["SYSTEM_JSON"])
+path = Path(os.environ["STATE"])
+state = json.loads(path.read_bytes())
+account = system["account"]
+if account["created"]:
+    if os.environ.get("AI_LINK_LINUX_TEST_UNINSTALL_FAIL_POINT") == "userdel":
+        print("injected Linux node uninstaller failure: userdel", file=sys.stderr)
+        raise SystemExit(70)
+    state["account"] = None
+else:
+    state["account"] = {key: account[key] for key in ("name", "uid", "gid", "home", "groups")}
+    state["account"]["shell"] = account["original_shell"]
+state["linger"] = system["linger"]["before"]
+state["manager"] = system["user_manager"]["before"]
+with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+    staged = Path(stream.name)
+    try:
+        json.dump(state, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+PY
+elif (( created && account_present )); then
+  check_executor_processes 0
+  userdel --remove "$executor"
+fi
+python3 -B "$helper" finalize-uninstall "${args[@]}"
+trap - EXIT
+echo "Fleet Marshal Linux node endpoint removed and account/linger pre-state restored."

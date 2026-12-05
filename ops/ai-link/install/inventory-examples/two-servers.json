@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "generation": 1,
+  "nodes": {
+    "hub": {
+      "platform": "linux",
+      "agents": {
+        "claude": {
+          "node_id": "nd-00000000000000000000000000000067",
+          "capacity": 2,
+          "state": "active",
+          "authority_epoch": 1,
+          "instance_id": "in-00000000000000000000000000000067",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "local",
+              "endpoint": "hub-claude",
+              "preference": 1
+            }
+          },
+          "default_route": "primary",
+          "description": "coordinator: Claude Code next to the control plane"
+        }
+      }
+    },
+    "builder": {
+      "platform": "linux",
+      "agents": {
+        "codex": {
+          "node_id": "nd-00000000000000000000000000000068",
+          "capacity": 2,
+          "state": "active",
+          "authority_epoch": 1,
+          "instance_id": "in-00000000000000000000000000000068",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "ssh",
+              "endpoint": "builder-codex",
+              "preference": 1
+            }
+          },
+          "default_route": "primary",
+          "description": "second server: Codex CLI over a pinned SSH route"
+        }
+      }
+    }
+  }
+}

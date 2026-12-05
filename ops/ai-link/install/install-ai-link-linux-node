@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Transactionally install the dedicated, unprivileged Fleet Marshal Linux endpoint.
+set -Eeuo pipefail
+umask 077
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+helper="$here/linux-endpoint-transaction.py"
+bundle=""
+bundle_sha=""
+allowed=""
+allowed_sha=""
+transport=""
+transport_sha=""
+root_prefix=/ test_mode=0 fail_point="${AI_LINK_LINUX_TEST_FAIL_POINT:-}"
+profile=/etc/ai-link/linux-node-install.json
+usage() {
+  echo "usage: install-ai-link-linux-node --bundle FILE --bundle-sha256 HEX --allowed-signers FILE --allowed-signers-sha256 HEX --transport-public-key FILE --transport-public-key-sha256 HEX [--profile FILE]" >&2
+  exit 64
+}
+while (( $# )); do
+  case "$1" in
+    --bundle) bundle="${2:?}"; shift 2;; --bundle-sha256) bundle_sha="${2:?}"; shift 2;;
+    --allowed-signers) allowed="${2:?}"; shift 2;; --allowed-signers-sha256) allowed_sha="${2:?}"; shift 2;;
+    --transport-public-key) transport="${2:?}"; shift 2;; --transport-public-key-sha256) transport_sha="${2:?}"; shift 2;;
+    --profile) profile="${2:?}"; shift 2;;
+    --test-root) root_prefix="${2:?}"; test_mode=1; shift 2;; *) usage;;
+  esac
+done
+[[ -n "$bundle" && -n "$bundle_sha" && -n "$allowed" && -n "$allowed_sha" && -n "$transport" && -n "$transport_sha" ]] || usage
+[[ "$bundle_sha$allowed_sha$transport_sha" =~ ^[0-9a-f]{192}$ ]] || usage
+
+profile_args=(--profile "$profile")
+if (( test_mode )); then
+  profile_args+=(--test-root "$root_prefix")
+else
+  (( EUID == 0 )) || { echo "Fleet Marshal Linux installer must run as root" >&2; exit 77; }
+  [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || { echo "endpoint requires Linux x86_64" >&2; exit 78; }
+  [[ -z "$fail_point" ]] || { echo "fault injection is test-only" >&2; exit 64; }
+fi
+settings="$(python3 -B "$here/linux_install_profile.py" "${profile_args[@]}")"
+# Either coordinator artifact is enough to protect the shared Python package,
+# including when the broker is stopped or a coordinator install is incomplete.
+for coordinator_path in /usr/local/lib/ai-link/controld.py /etc/systemd/system/ai-link-control.service; do
+  if [[ -e "${root_prefix%/}$coordinator_path" || -L "${root_prefix%/}$coordinator_path" ]]; then
+    echo "AI-Link coordinator installation detected. Install the Fleet Marshal Linux node on a separate host." >&2
+    exit 78
+  fi
+done
+{
+  IFS= read -r executor
+  IFS= read -r executor_home
+  IFS= read -r _ # projects_dir is consumed by the transaction helper.
+  IFS= read -r _ # state_dir is consumed by the transaction helper.
+  IFS= read -r verify_command
+  IFS= read -r test_state_name
+  IFS= read -r install_marker
+  IFS= read -r login_shell
+  IFS= read -r slice
+} <<<"$settings"
+upgrade=0
+if [[ -e "${root_prefix%/}$install_marker" || -L "${root_prefix%/}$install_marker" ]]; then
+  upgrade=1
+  # Bind the prior account/layout before the wrapper changes system state.
+  prior_args=(marker --root "$root_prefix" --profile "$profile")
+  (( test_mode == 0 )) || prior_args+=(--test-mode)
+  python3 -B "$helper" "${prior_args[@]}" >/dev/null
+fi
+
+bundle_args=(--root "$root_prefix" --profile "$profile" --bundle "$bundle" --bundle-sha256 "$bundle_sha"
+  --allowed-signers "$allowed" --allowed-signers-sha256 "$allowed_sha"
+  --transport-public-key "$transport" --transport-public-key-sha256 "$transport_sha")
+(( test_mode == 0 )) || bundle_args+=(--test-mode)
+python3 -B "$helper" preflight "${bundle_args[@]}"
+
+system_metadata="$(mktemp "${TMPDIR:-/tmp}/ai-link-linux-system.XXXXXX")"
+chmod 600 "$system_metadata"
+created_account=0 enabled_linger=0 started_manager=0 bytes_installed=0 committed=0
+original_shell=""
+original_linger=no
+original_manager=inactive
+executor_uid=""
+executor_gid=""
+test_state=""
+test_preimage=""
+
+fault() {
+  [[ "$fail_point" != "$1" ]] || { echo "injected Linux node installer failure: $1" >&2; return 70; }
+}
+
+user_systemctl() {
+  XDG_RUNTIME_DIR="/run/user/$executor_uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$executor_uid/bus" \
+    runuser -u "$executor" -- /usr/bin/systemctl --user "$@"
+}
+
+rollback() {
+  local rc=$?
+  local -a rollback_args=(uninstall --root "$root_prefix" --profile "$profile")
+  (( committed )) && { rm -f "$system_metadata"; return "$rc"; }
+  (( test_mode == 0 )) || rollback_args+=(--test-mode)
+  (( bytes_installed == 0 || upgrade )) \
+    || python3 -B "$helper" "${rollback_args[@]}" >/dev/null 2>&1 \
+    || true
+  if (( test_mode )); then
+    [[ -z "$test_state" || -z "$test_preimage" ]] || TEST_STATE="$test_state" TEST_PREIMAGE="$test_preimage" python3 - <<'PY'
+import base64, os
+path=os.environ["TEST_STATE"]
+data=base64.b64decode(os.environ["TEST_PREIMAGE"])
+with open(path+".tmp","wb") as stream: stream.write(data); stream.flush(); os.fsync(stream.fileno())
+os.replace(path+".tmp",path)
+PY
+  else
+    (( enabled_linger == 0 )) || loginctl disable-linger "$executor" >/dev/null 2>&1 || true
+    (( started_manager == 0 )) || systemctl stop "user@$executor_uid.service" >/dev/null 2>&1 || true
+    if (( created_account )); then userdel --remove "$executor" >/dev/null 2>&1 || true
+    elif [[ -n "$original_shell" ]]; then usermod --shell "$original_shell" "$executor" >/dev/null 2>&1 || true; fi
+  fi
+  rm -f "$system_metadata"
+  exit "$rc"
+}
+trap rollback EXIT
+
+if (( test_mode )); then
+  test_state="$root_prefix/$test_state_name"
+  [[ -f "$test_state" && ! -L "$test_state" ]] || { echo "missing Linux node test system state" >&2; exit 64; }
+  test_preimage="$(base64 <"$test_state" | tr -d '\n')"
+  TEST_STATE="$test_state" META="$system_metadata" ACCOUNT_NAME="$executor" \
+    ACCOUNT_HOME="$executor_home" LOGIN_SHELL="$login_shell" python3 -B - <<'PY2'
+import json, os
+p=os.environ["TEST_STATE"]; value=json.load(open(p)); account=value.get("account"); created=account is None
+name, home, shell = [os.environ[key] for key in ("ACCOUNT_NAME", "ACCOUNT_HOME", "LOGIN_SHELL")]
+if created: account={"name":name,"uid":2001,"gid":2001,"home":home,"shell":"/usr/sbin/nologin","groups":[name]}
+if account.get("name")!=name or account.get("home")!=home or account.get("uid")==0: raise SystemExit("unsafe test account")
+before=dict(account); account["shell"]=shell; value["account"]=account
+meta={"account":{**account,"created":created,"original_shell":before["shell"],"installed_shell":account["shell"],"groups":before["groups"]},
+      "linger":{"before":bool(value.get("linger",False)),"enabled_by_transaction":not bool(value.get("linger",False))},
+      "user_manager":{"before":value.get("manager","inactive"),"started_by_transaction":value.get("manager","inactive")!="active"}}
+json.dump(meta,open(os.environ["META"],"w"),sort_keys=True); json.dump(value,open(p,"w"),sort_keys=True)
+PY2
+  fault account
+else
+  if passwd_line="$(getent passwd "$executor")"; then
+    IFS=: read -r _ _ executor_uid executor_gid _ account_home original_shell <<<"$passwd_line"
+    [[ "$executor_uid" =~ ^[0-9]+$ && "$executor_uid" != 0 && "$account_home" == "$executor_home" ]] || { echo "existing executor uid/home differs" >&2; exit 70; }
+  else
+    [[ ! -e "$executor_home" && ! -L "$executor_home" ]] || { echo "account absent but executor home already exists" >&2; exit 70; }
+    getent group "$executor" >/dev/null && { echo "account absent but primary group already exists" >&2; exit 70; }
+    useradd --system --create-home --home-dir "$executor_home" --shell /usr/sbin/nologin --user-group "$executor"
+    created_account=1; executor_uid="$(id -u "$executor")"; executor_gid="$(id -g "$executor")"; original_shell=/usr/sbin/nologin
+  fi
+  groups="$(id -Gn "$executor" | tr ' ' '\n' | LC_ALL=C sort | paste -sd, -)"
+  original_linger="$(loginctl show-user "$executor" -p Linger --value 2>/dev/null || echo no)"; [[ "$original_linger" == yes ]] || original_linger=no
+  original_manager="$(systemctl is-active "user@$executor_uid.service" 2>/dev/null || true)"; [[ "$original_manager" == active ]] || original_manager=inactive
+  ACCOUNT_NAME="$executor" ACCOUNT_HOME="$executor_home" LOGIN_SHELL="$login_shell" ACCOUNT_UID="$executor_uid" ACCOUNT_GID="$executor_gid" GROUPS_CSV="$groups" CREATED="$created_account" SHELL_BEFORE="$original_shell" LINGER="$original_linger" MANAGER="$original_manager" META="$system_metadata" python3 - <<'PY'
+import json,os
+json.dump({"account":{"name":os.environ["ACCOUNT_NAME"],"uid":int(os.environ["ACCOUNT_UID"]),"gid":int(os.environ["ACCOUNT_GID"]),"home":os.environ["ACCOUNT_HOME"],"original_shell":os.environ["SHELL_BEFORE"],"installed_shell":os.environ["LOGIN_SHELL"],"groups":os.environ["GROUPS_CSV"].split(","),"created":os.environ["CREATED"]=="1"},"linger":{"before":os.environ["LINGER"]=="yes","enabled_by_transaction":os.environ["LINGER"]!="yes"},"user_manager":{"before":os.environ["MANAGER"],"started_by_transaction":os.environ["MANAGER"]!="active"}},open(os.environ["META"],"w"),sort_keys=True)
+PY
+fi
+
+args=(install "${bundle_args[@]}" --system-metadata "$system_metadata")
+if (( upgrade )); then
+  # An installed endpoint already has its account, shell and slice provisioned.
+  # Verify the new bytes inside the transaction so failure restores the old generation.
+  if (( ! test_mode )); then
+    [[ "$original_shell" == "$login_shell" && "$original_linger" == yes && "$original_manager" == active ]] \
+      || { echo "installed account or user manager differs from the upgrade boundary" >&2; exit 70; }
+    user_systemctl daemon-reload
+  fi
+  args+=(--verify-upgrade)
+fi
+python3 -B "$helper" "${args[@]}"
+bytes_installed=1
+if (( upgrade )); then
+  committed=1; rm -f "$system_metadata"; trap - EXIT
+  echo "Fleet Marshal Linux node endpoint upgraded with its installed identity."
+  exit 0
+fi
+fault bytes
+
+if (( test_mode )); then
+  TEST_STATE="$test_state" python3 - <<'PY'
+import json,os
+p=os.environ["TEST_STATE"]; v=json.load(open(p)); v["linger"]=True; v["manager"]="active"; json.dump(v,open(p,"w"),sort_keys=True)
+PY
+  fault shell; fault linger; fault manager; fault daemon_reload; fault slice
+else
+  usermod --shell "$login_shell" "$executor"; fault shell
+  if [[ "$original_linger" != yes ]]; then loginctl enable-linger "$executor"; enabled_linger=1; fi
+  fault linger
+  if [[ "$original_manager" != active ]]; then systemctl start "user@$executor_uid.service"; started_manager=1; fi
+  for _ in {1..20}; do [[ -S "/run/user/$executor_uid/bus" ]] && user_systemctl is-system-running --quiet && break; sleep 0.25; done
+  if [[ ! -S "/run/user/$executor_uid/bus" ]] \
+    || ! user_systemctl is-system-running --quiet; then
+    echo "bounded user manager readiness failed" >&2
+    exit 70
+  fi
+  fault manager; user_systemctl daemon-reload; fault daemon_reload
+  [[ "$(user_systemctl show "$slice" -p LoadState --value)" == loaded ]] || { echo "Codex slice did not load" >&2; exit 70; }
+  slice_state="$(user_systemctl show "$slice" -p LoadState -p MemoryMax -p MemorySwapMax -p TasksMax -p CPUQuotaPerSecUSec)"
+  [[ "$slice_state" == *$'LoadState=loaded'* && "$slice_state" == *$'MemoryMax=1610612736'* \
+    && "$slice_state" == *$'MemorySwapMax=268435456'* && "$slice_state" == *$'TasksMax=64'* \
+    && "$slice_state" == *$'CPUQuotaPerSecUSec=1s'* ]] || { echo "Codex slice properties differ" >&2; exit 70; }
+  fault slice
+fi
+if (( test_mode )); then
+  python3 -B "$root_prefix$verify_command" --root "$root_prefix" --test-mode --profile "$profile"
+else
+  "$verify_command" --profile "$profile"
+fi
+fault verify
+committed=1; rm -f "$system_metadata"; trap - EXIT
+echo "Fleet Marshal Linux node endpoint installed cold."

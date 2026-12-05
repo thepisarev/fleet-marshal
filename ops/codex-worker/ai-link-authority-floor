@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Pin this endpoint to a control-plane authority — identity, then epoch.
+
+Run by root on the executor as a step of the coordinator restore runbook. It is the
+other half of the fence: the restored authority rotates its control *signing
+identity* and raises its epoch, and this tells each endpoint which identity it
+now admits.  Until this has been run, an endpoint keeps accepting the previous
+authority — which is correct, because nobody has told it that authority is gone.
+
+Why an identity and not only a number: after a restore the original control
+plane and the restored one are the same authority holding the same signing key.
+Whatever epoch the restored copy writes, the original can write a larger one,
+sign it with the key both of them have, and be admitted by an endpoint that only
+compares integers.  So the value that moves is the key generation, and the old
+copy cannot produce it.
+
+    ai-link-authority-floor                       print the current pin
+    ai-link-authority-floor 3                     legacy: pin to epoch 3 only
+    ai-link-authority-floor --authority au-… \\
+                            --key ak-… --epoch 3  phase one: install the new
+                                                  verifier, keep the old accepted
+    ai-link-authority-floor --revoke-previous     phase two: retire the old one
+    ai-link-authority-floor --clear               unpin (rebuilt endpoint only)
+
+The order matters and is fail-closed: install the new identity at every endpoint
+first, prove every endpoint, and only then retire the old one.  Doing it the
+other way round leaves a window in which no identity is admitted anywhere, which
+is an outage and tempts an operator into rolling the fence back.
+
+Monotonic: lowering the epoch is refused, and a retired signing identity is never
+re-admitted.  Clearing is possible and deliberately separate, for the case where
+the endpoint itself is being rebuilt and there is no history to protect.
+"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+
+FLOOR = Path("/usr/local/libexec/ai-link/authority-epoch")
+MAX_EPOCH = 2**31 - 1
+MAX_FLOOR_BYTES = 4096
+MAX_RETIRED = 16
+AUTHORITY_ID_RE = re.compile(r"^au-[0-9a-f]{32}$")
+KEY_ID_RE = re.compile(r"^ak-[0-9a-f]{32}$")
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def read_floor(path: Path):
+    """The current pin, or None.  Exact ENOENT is the only tolerated absence."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise Refused("refusing symlink epoch floor") from error
+        raise Refused(f"cannot read the authority floor: {error}") from error
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != 0 or info.st_mode & 0o022
+            or info.st_size > MAX_FLOOR_BYTES
+        ):
+            raise Refused("the authority floor must be one bounded root-owned file")
+        text = os.read(descriptor, MAX_FLOOR_BYTES + 1).decode("utf-8").strip()
+    finally:
+        os.close(descriptor)
+    if re.fullmatch(r"[0-9]{1,10}", text):
+        return {
+            "epoch": int(text), "authority_id": None, "key_id": None,
+            "previous_key_id": None, "retired_key_ids": [],
+        }
+    try:
+        value = json.loads(text)
+    except ValueError as error:
+        raise Refused("the authority floor is not an integer or a floor document") from error
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        raise Refused("malformed authority floor document")
+    epoch = value.get("epoch")
+    authority_id = value.get("authority_id")
+    key_id = value.get("key_id")
+    previous = value.get("previous_key_id")
+    retired = value.get("retired_key_ids", [])
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or not 1 <= epoch <= MAX_EPOCH:
+        raise Refused("malformed authority floor epoch")
+    if not isinstance(authority_id, str) or not AUTHORITY_ID_RE.fullmatch(authority_id):
+        raise Refused("the authority floor must name one exact authority")
+    if not isinstance(key_id, str) or not KEY_ID_RE.fullmatch(key_id):
+        raise Refused("the authority floor must name one exact signing identity")
+    if previous is not None and (
+        not isinstance(previous, str) or not KEY_ID_RE.fullmatch(previous)
+    ):
+        raise Refused("malformed authority floor previous_key_id")
+    if not isinstance(retired, list) or len(retired) > MAX_RETIRED:
+        raise Refused("malformed authority floor retired key list")
+    for entry in retired:
+        if not isinstance(entry, str) or not KEY_ID_RE.fullmatch(entry):
+            raise Refused("malformed retired signing identity")
+    return {
+        "epoch": epoch, "authority_id": authority_id, "key_id": key_id,
+        "previous_key_id": previous, "retired_key_ids": retired,
+    }
+
+
+def write_floor(path: Path, data: bytes) -> None:
+    """Unique temporary file, fsync, rename, fsync the directory.
+
+    A fixed `.tmp` name would collide between two concurrent writers, and a
+    collision here means one of them observes a half-written fence.
+    """
+    handle, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".tmp.")
+    try:
+        os.fchmod(handle, 0o644)
+        written = 0
+        while written < len(data):
+            count = os.write(handle, data[written:])
+            if count <= 0:  # pragma: no cover - os.write raises instead
+                raise Refused("short write to the authority floor")
+            written += count
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+    try:
+        os.replace(temporary, str(path))
+    except OSError:
+        os.unlink(temporary)
+        raise
+    directory = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+class Locked:
+    """Serialise read-modify-write, so a concurrent pin cannot regress it."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.with_name(path.name + ".lock")
+        self.descriptor = None
+
+    def __enter__(self):
+        self.descriptor = os.open(
+            self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644
+        )
+        fcntl.flock(self.descriptor, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_exc):
+        try:
+            fcntl.flock(self.descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(self.descriptor)
+            self.descriptor = None
+
+
+def render(document: dict) -> bytes:
+    return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def describe(current) -> str:
+    if current is None:
+        return "unpinned"
+    if current["authority_id"] is None:
+        return f"epoch {current['epoch']} (legacy pin, no signing identity)"
+    parts = [
+        f"authority {current['authority_id']}",
+        f"key {current['key_id']}",
+        f"epoch {current['epoch']}",
+    ]
+    if current["previous_key_id"]:
+        parts.append(f"cutover accepts {current['previous_key_id']}")
+    if current["retired_key_ids"]:
+        parts.append("retired " + ",".join(current["retired_key_ids"]))
+    return "; ".join(parts)
+
+
+def pin(path: Path, authority_id: str, key_id: str, epoch: int) -> str:
+    with Locked(path):
+        current = read_floor(path)
+        previous = None
+        retired = []
+        if current is not None:
+            if current["authority_id"] not in (None, authority_id):
+                raise Refused(
+                    f"this endpoint is pinned to authority {current['authority_id']}; "
+                    "pinning it to another one is a rebuild, not a cutover"
+                )
+            if epoch < current["epoch"]:
+                raise Refused(
+                    f"refusing to lower the epoch floor {current['epoch']} -> {epoch}"
+                )
+            retired = list(current["retired_key_ids"])
+            if key_id in retired:
+                raise Refused(
+                    f"signing identity {key_id} was retired here; a retired identity "
+                    "is never re-admitted"
+                )
+            if current["key_id"] not in (None, key_id):
+                previous = current["key_id"]
+        write_floor(
+            path,
+            render(
+                {
+                    "schema_version": 1,
+                    "authority_id": authority_id,
+                    "key_id": key_id,
+                    "epoch": epoch,
+                    "previous_key_id": previous,
+                    "retired_key_ids": retired,
+                }
+            ),
+        )
+    return describe(read_floor(path))
+
+
+def revoke_previous(path: Path) -> str:
+    with Locked(path):
+        current = read_floor(path)
+        if current is None or current["authority_id"] is None:
+            raise Refused("this endpoint is not pinned to a signing identity")
+        if current["previous_key_id"] is None:
+            return describe(current)
+        retired = [*current["retired_key_ids"], current["previous_key_id"]][-MAX_RETIRED:]
+        write_floor(
+            path,
+            render(
+                {
+                    "schema_version": 1,
+                    "authority_id": current["authority_id"],
+                    "key_id": current["key_id"],
+                    "epoch": current["epoch"],
+                    "previous_key_id": None,
+                    "retired_key_ids": retired,
+                }
+            ),
+        )
+    return describe(read_floor(path))
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="ai-link-authority-floor")
+    parser.add_argument("epoch", nargs="?", type=int, help="legacy epoch-only pin")
+    parser.add_argument("--path", default=str(FLOOR))
+    parser.add_argument("--authority", help="the exact control authority id")
+    parser.add_argument("--key", help="the exact control signing identity")
+    parser.add_argument("--epoch", dest="epoch_option", type=int)
+    parser.add_argument(
+        "--revoke-previous",
+        action="store_true",
+        help="phase two: retire the outgoing signing identity",
+    )
+    parser.add_argument(
+        "--clear",
+        action="store_true",
+        help="remove the pin; only for an endpoint being rebuilt",
+    )
+    arguments = parser.parse_args(argv)
+    path = Path(arguments.path)
+    try:
+        if arguments.clear:
+            if os.geteuid() != 0:
+                raise Refused("clearing the authority floor requires root")
+            current = read_floor(path)
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            print(f"cleared (was {describe(current)})")
+            return 0
+        if arguments.revoke_previous:
+            if os.geteuid() != 0:
+                raise Refused("retiring a signing identity requires root")
+            print(revoke_previous(path))
+            return 0
+        if arguments.authority or arguments.key:
+            if os.geteuid() != 0:
+                raise Refused("pinning the authority floor requires root")
+            epoch = arguments.epoch_option if arguments.epoch_option is not None else arguments.epoch
+            if not arguments.authority or not AUTHORITY_ID_RE.fullmatch(arguments.authority):
+                raise Refused("--authority must be an exact au-<32 hex> identity")
+            if not arguments.key or not KEY_ID_RE.fullmatch(arguments.key):
+                raise Refused("--key must be an exact ak-<32 hex> signing identity")
+            if epoch is None or not 1 <= epoch <= MAX_EPOCH:
+                raise Refused("--epoch is required and must be in range")
+            print(pin(path, arguments.authority, arguments.key, epoch))
+            return 0
+
+        current = read_floor(path)
+        if arguments.epoch is None:
+            print(describe(current))
+            return 0
+        if os.geteuid() != 0:
+            raise Refused("pinning the authority floor requires root")
+        if not 1 <= arguments.epoch <= MAX_EPOCH:
+            raise Refused("the authority epoch is out of range")
+        if current is not None and current["authority_id"] is not None:
+            raise Refused(
+                "this endpoint is pinned to an exact control authority; raising a "
+                "bare epoch would drop that binding — use --authority/--key/--epoch"
+            )
+        with Locked(path):
+            current = read_floor(path)
+            if current is not None and arguments.epoch < current["epoch"]:
+                raise Refused(
+                    f"refusing to lower the epoch floor {current['epoch']} -> "
+                    f"{arguments.epoch}; that would re-admit a fenced authority"
+                )
+            if current is None or current["epoch"] != arguments.epoch:
+                write_floor(path, f"{arguments.epoch}\n".encode("ascii"))
+        print(str(arguments.epoch))
+        return 0
+    except (Refused, OSError, ValueError) as error:
+        print(f"ai-link-authority-floor: {error}", file=sys.stderr)
+        return 65
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

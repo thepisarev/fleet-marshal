@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "roles": {
+    "owner": ["ai-link-owner"],
+    "runner": ["ai-link-runner"],
+    "boundary": ["root"]
+  }
+}

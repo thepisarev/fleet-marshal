@@ -1,0 +1,45 @@
+{
+  "schema_version": 2,
+  "generation": 1,
+  "nodes": {
+    "local": {
+      "platform": "linux",
+      "agents": {
+        "claude": {
+          "node_id": "nd-00000000000000000000000000000065",
+          "capacity": 2,
+          "state": "active",
+          "authority_epoch": 1,
+          "instance_id": "in-00000000000000000000000000000065",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "local",
+              "endpoint": "local-claude",
+              "preference": 1
+            }
+          },
+          "default_route": "primary",
+          "description": "Claude Code on this machine, own account"
+        },
+        "codex": {
+          "node_id": "nd-00000000000000000000000000000066",
+          "capacity": 1,
+          "state": "active",
+          "authority_epoch": 1,
+          "instance_id": "in-00000000000000000000000000000066",
+          "exclusive_write": true,
+          "routes": {
+            "primary": {
+              "transport": "local",
+              "endpoint": "local-codex",
+              "preference": 1
+            }
+          },
+          "default_route": "primary",
+          "description": "Codex CLI on this machine, own account"
+        }
+      }
+    }
+  }
+}

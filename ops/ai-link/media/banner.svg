@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="480" viewBox="0 0 1600 480" role="img" aria-labelledby="title description">
+  <title id="title">Fleet Marshal</title>
+  <desc id="description">Give the task once. Let your agents take it from here. A task sheet travels from an open box to three connected machines.</desc>
+  <style>
+    text { font-family: Inter, system-ui, sans-serif }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, monospace }
+    .machine { font-size: 21px; font-weight: 500; fill: #F1F5F4 }
+  </style>
+  <defs>
+    <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+      <path d="M30 0H0V30" fill="none" stroke="#B4C2CA" stroke-opacity=".1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1600" height="480" rx="24" fill="#10151C"/>
+  <rect x="796" y="30" width="774" height="420" rx="16" fill="url(#grid)"/>
+  <rect x="796" y="30" width="774" height="420" rx="16" fill="none" stroke="#B4C2CA" stroke-opacity=".18"/>
+
+  <text x="80" y="220" fill="#F1F5F4" font-size="94" font-weight="750" letter-spacing="-4">Fleet Marshal</text>
+  <text x="84" y="294" fill="#B4C2CA" font-size="37" font-weight="500">Give the task once.</text>
+  <text x="84" y="343" fill="#F1F5F4" font-size="37" font-weight="500">Let your agents take it from here.</text>
+
+  <!-- Routes extend from the folds of the open box to the three sockets. -->
+  <g fill="none" stroke="#66DEC3" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M1072 198H1168L1260 112H1353" stroke-opacity=".55"/>
+    <path d="M1138 235H1353"/>
+    <path d="M1072 272H1168L1260 357H1353" stroke-opacity=".55"/>
+  </g>
+
+  <!-- Three planes of the open box. -->
+  <g stroke="#66DEC3" stroke-width="2.5" stroke-linejoin="round">
+    <path d="M1000 156L1138 235L1000 311L862 235Z" fill="#10151C"/>
+    <path d="M862 235L1000 311V402L862 326Z" fill="#1B2530"/>
+    <path d="M1000 311L1138 235V326L1000 402Z" fill="#1B2530"/>
+    <path d="M1000 311L1138 235V326L1000 402Z" fill="#66DEC3" fill-opacity=".14" stroke="none"/>
+    <path d="M862 235L1000 311L1138 235M1000 311V402" fill="none"/>
+    <path d="M1000 156V249L953 285M1000 249L1047 285" fill="none" stroke-opacity=".26"/>
+  </g>
+
+  <!-- One folded CSV task sheet in transit. -->
+  <g transform="translate(1213 203) rotate(8 25 32)">
+    <path d="M0 0H35L51 16V63H0Z" fill="#66DEC3" stroke="#10151C" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M35 0V16H51" fill="none" stroke="#10151C" stroke-width="2"/>
+    <text class="mono" x="6" y="43" fill="#10151C" font-size="18" font-weight="700">,,,</text>
+  </g>
+
+  <g fill="#1B2530" stroke="#B4C2CA" stroke-width="2" stroke-linejoin="round">
+    <rect x="1353" y="70" width="166" height="84" rx="15"/>
+    <rect x="1353" y="193" width="166" height="84" rx="15"/>
+    <rect x="1353" y="315" width="166" height="84" rx="15"/>
+    <path d="M1376 91H1417V115H1376Z M1376 115L1370 122H1423L1417 115" fill="none"/>
+    <rect x="1372" y="215" width="51" height="16" rx="3"/>
+    <path d="M1389 222H1414M1389 226H1414" stroke-opacity=".65"/>
+    <rect x="1381" y="335" width="34" height="21" rx="3"/>
+    <path d="M1378 335H1373V356H1378M1418 335H1423V356H1418M1389 343H1407M1389 349H1407" fill="none"/>
+  </g>
+  <g fill="#66DEC3">
+    <circle cx="1353" cy="112" r="4.5"/>
+    <circle cx="1353" cy="235" r="4.5"/>
+    <circle cx="1353" cy="357" r="4.5"/>
+    <circle cx="1381" cy="223" r="2.5"/>
+  </g>
+  <g class="machine">
+    <text class="mono" x="1433" y="119">Laptop</text>
+    <text class="mono" x="1372" y="258" font-size="20">Home server</text>
+    <text class="mono" x="1433" y="356">VPS</text>
+  </g>
+</svg>

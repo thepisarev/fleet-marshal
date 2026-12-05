@@ -1,0 +1,15 @@
+[Unit]
+Description=AI-Link private content-addressed blob socket
+Before=ai-link-blob.service
+After=systemd-tmpfiles-setup.service
+
+[Socket]
+ListenStream=/run/ai-link/blob.sock
+SocketUser=ai-link-control
+SocketGroup=ai-link
+SocketMode=0660
+RemoveOnStop=true
+Service=ai-link-blob.service
+
+[Install]
+WantedBy=sockets.target

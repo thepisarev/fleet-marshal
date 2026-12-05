@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "role": "linux-node",
+  "host_id": "linux-node",
+  "endpoint_id": "linux-node-ssh",
+  "executor_user": "ai-link-codex",
+  "home": "/var/lib/ai-link-codex",
+  "state_dir": "/var/lib/ai-link-codex/.local/share/ai-link-codex",
+  "projects_dir": "/var/lib/ai-link-codex/projects",
+  "allowed_signers": "/usr/local/libexec/ai-link/linux-node.allowed_signers",
+  "signer_principal": "ai-link-control:linux-node",
+  "install_marker": "/etc/ai-link/linux-node-endpoint.json",
+  "verify_command": "/usr/local/libexec/ai-link/verify-ai-link-linux-node",
+  "authorized_key_tag": "ai-link-linux-node-codex"
+}
