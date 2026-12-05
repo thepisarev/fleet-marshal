@@ -4,6 +4,8 @@
 
 **Give the task once. Let your agents take it from here.**
 
+![Fleet Marshal: every job goes where it runs best, the fleet keeps working overnight, one remote for every agent](docs/assets/demo.gif)
+
 Fleet Marshal is a self-hosted coordinator for coding agents running on several
 machines. An agent (or you) submits a task once; Fleet Marshal queues it within
 each node's capacity, pins it to an exact Git commit and writable paths, asks the
