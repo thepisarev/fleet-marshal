@@ -8,6 +8,10 @@
 
 https://github.com/user-attachments/assets/e92d62e5-2bd4-4200-aeb6-127d4cbbdb06
 
+> **The video shows where Fleet Marshal is heading.** In v0.1.0 the executor is
+> Codex on Linux nodes; the coordinator and each node run on separate Linux hosts.
+> See the [roadmap](#roadmap) for the rest.
+
 Fleet Marshal is a self-hosted coordinator for coding agents running on several
 machines. An agent (or you) submits a task once; Fleet Marshal queues it within
 each node's capacity, pins it to an exact Git commit and writable paths, asks the
@@ -38,6 +42,15 @@ full prerequisites and the meaning of each value are in the
 
 In this release internal paths and services still use the `ai-link` name
 (`/etc/ai-link`, `ai-link-control.service`).
+
+## Roadmap
+
+What the video shows and v0.1.0 does not do yet:
+
+1. **`marshal node add`** — join a machine to the fleet with one command.
+2. **Mac and any VPS as nodes**, not only Linux.
+3. **More agents** beside Codex: Claude Code, Gemini, Grok, Kimi, DeepSeek.
+4. **A node on your laptop** for quick tasks next to you.
 
 ## License
 
