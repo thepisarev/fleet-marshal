@@ -4,8 +4,6 @@
 
 **Give the task once. Let your agents take it from here.**
 
-![Fleet Marshal: every job goes where it runs best, the fleet keeps working overnight, one remote for every agent](docs/assets/demo.gif)
-
 https://github.com/user-attachments/assets/e92d62e5-2bd4-4200-aeb6-127d4cbbdb06
 
 > **The video shows where Fleet Marshal is heading.** In v0.1.0 the executor is
