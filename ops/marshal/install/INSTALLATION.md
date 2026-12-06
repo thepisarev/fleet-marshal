@@ -135,6 +135,80 @@ sudo "$P/bin/marshal" install coordinator --node-receipt "$RECEIPT_FILE" \
 
 This route serves `linux-node-codex` for target host `linux-node`.
 
+## Upgrade and rollback
+
+This procedure covers the first public release installed with
+`marshal install coordinator` and its manual Linux enrollment exchange.
+Keep the original release checkout on the coordinator and the original
+`node-enrollment.tar` on the node. If the node's copy is gone, copy the
+archive back from the coordinator's protected installation state. The
+upgrade checks its digest against the node's install journal. Take and
+verify a backup of both hosts before the maintenance window.
+
+Use the **new** reviewed release checkout for all commands below. Set
+`P=ops/marshal` in that checkout on each host. Pause submissions and
+enrollment for the duration. Wait for existing tasks to finish. The
+coordinator checks its task journal and reports task IDs if it finds
+unfinished work. Let those tasks finish before retrying.
+
+1. On the coordinator, run:
+
+   ```sh
+   sudo "$P/bin/marshal" upgrade coordinator --yes
+   sudo systemctl stop ai-link-runner.service
+   ```
+
+2. On the Linux node, set `ENROLLMENT_FILE` to the original archive and run:
+
+   ```sh
+   sudo "$P/bin/marshal" upgrade node --enrollment "$ENROLLMENT_FILE" --yes
+   ```
+
+3. On the coordinator, start the runner with
+   `sudo systemctl start ai-link-runner.service`. Run `marshal lanes`,
+   retrieve a saved result with `marshal get`, and run a small task on
+   `linux-node-codex`. The coordinator can now enroll additional nodes
+   with `marshal node add`.
+
+The upgrade carries the existing Linux route into the node catalog. The same
+lane, endpoint, node and instance IDs, keys, host pins, project checkouts,
+Codex login and task data remain available. The owner's workstation can
+continue using its installed client. Each host saves a protected rollback
+generation under `/var/lib/marshal-install/upgrade`.
+
+### Return to the first release
+
+Pause submissions and enrollment again. Wait for tasks on **all** lanes to
+finish. Stop the coordinator runner, then run on the Linux node:
+
+```sh
+sudo "$P/bin/marshal" rollback node --yes
+```
+
+On the coordinator, set `ORIGINAL_CHECKOUT` to the root of the original,
+clean release checkout. The command replays the current task journal with
+that release before restoring the saved configuration and executables.
+
+```sh
+sudo "$P/bin/marshal" rollback coordinator --from "$ORIGINAL_CHECKOUT" --yes
+sudo systemctl start ai-link-runner.service
+```
+
+Check the legacy lane, retrieve results from before and after the upgrade,
+and submit a new task to `linux-node-codex`. The first release serves the
+original Linux node. Additional nodes keep their installation and task data.
+Their newer catalog, inventory and registry are saved in the protected
+`current` snapshot for recovery. The live task journal, result store and
+node identity history retain their latest contents.
+
+Use `--dry-run` with the same arguments to check the command before applying
+it. If a command fails, inspect its diagnostic and check the active services
+before continuing on the other host. A restored generation can be retried
+after fixing the reported issue. If a process is interrupted after saving
+the legacy generation, use the rollback command to restore it. This
+procedure supports one round trip. Keep the saved generations after rollback
+for recovery.
+
 ## Enroll a named Mac
 
 Fleet Marshal supports one public Mac per installation, on Apple Silicon or

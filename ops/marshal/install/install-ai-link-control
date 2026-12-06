@@ -196,6 +196,85 @@ except (OSError, ValueError, TypeError):
   return 65
 }
 
+retired_backup=
+retirement_journal=
+retirement_journal_created=0
+retirement_restore_pending=0
+previous_activation_us=0
+service_activation_us=0
+
+discard_retirement_journal() {
+  (( retirement_journal_created )) || return 0
+  local discard="$lib_dir/.ai_link.discard.$$"
+  if [[ -e "$discard" || -L "$discard" ]]; then
+    echo "retirement disposal path already exists: $discard" >&2
+    return 70
+  fi
+  mv -- "$retirement_journal" "$discard" || return $?
+  retirement_journal_created=0
+  retirement_journal="$discard"
+  python3 "$here/atomic-install.py" discard "$discard"
+}
+
+check_package_use() {
+  python3 -IB - "$here" "$1" "$previous_activation_us" <<'PYUSE'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from install_profile import package_use_reason, retirement_tree_reason
+path = Path(sys.argv[2])
+print(retirement_tree_reason(path) or package_use_reason(path, int(sys.argv[3])) or "")
+PYUSE
+}
+
+move_retained_package() {
+  # Recheck the receipt after the service restart, just before moving the tree.
+  previous_package_receipt | python3 -IB -c '
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from install_profile import verify_retained_package
+if not verify_retained_package(Path(sys.argv[2]), json.load(sys.stdin), "/usr/local/lib/ai-link/ai_link"):
+    sys.exit("retained package disappeared")
+' "$here" "$retained_package" || return $?
+  mkdir -m 0700 -- "$retirement_journal" || return $?
+  retirement_journal_created=1
+  previous_package_receipt > "$retirement_journal/receipt" || return $?
+  mv -- "$retained_package" "$retirement_journal/tree" || return $?
+  retired_backup="$retirement_journal/tree"
+  test_failure_checkpoint after-retained-package-removal || return $?
+}
+
+retire_old_package() {
+  if (( dry_run || previous_activation_us == 0 )) || [[ -z "$retained_package" ]]; then return 0; fi
+  local reason
+  reason="$(python3 -IB "$here/control-package-use.py" "$service_activation_us" "$package_root" ${private_units[@]+"${private_units[@]}"})" \
+    || reason="cannot inspect coordinator services"
+  if [[ -z "$reason" ]]; then
+    reason="$(check_package_use "$retained_package")" || reason="cannot inspect processes"
+  fi
+  if [[ -n "$reason" ]]; then
+    echo "keeping $retained_package: $reason" >&2
+    return 0
+  fi
+  if move_retained_package; then
+    reason="$(check_package_use "$retired_backup")" || reason="cannot inspect processes after rename"
+    [[ -n "$reason" ]] || return 0
+  else
+    reason="optional package retirement failed (status $?)"
+  fi
+  echo "keeping $retained_package: $reason" >&2
+  if [[ -n "$retired_backup" ]]; then
+    if [[ -e "$retained_package" || -L "$retained_package" ]] || ! mv -- "$retired_backup" "$retained_package"; then
+      echo "could not restore $retained_package; preserving $retired_backup for manual recovery" >&2
+      retirement_journal_created=0
+      retirement_restore_pending=1
+    fi
+    retired_backup=
+  fi
+  discard_retirement_journal || echo "warning: retained retirement journal at $retirement_journal" >&2
+}
+
 activate_install_receipt() {
   local destination="$state_dir/install-receipt.json"
   if (( dry_run )); then
@@ -211,7 +290,11 @@ activate_install_receipt() {
       system_destinations+=("$name")
     fi
   done
-  [[ -z "$retained_package" ]] || system_destinations+=("$retained_package")
+  local retained_logical=
+  if [[ -n "$retained_package" && -z "$retired_backup" ]] &&
+     { [[ -d "$retained_package" ]] || (( retirement_restore_pending )); }; then
+    retained_logical="/usr/local/lib/ai-link/${retained_package##*/}"
+  fi
   for ((index=0; index<${#home_receipt_entries[@]}; index+=2)); do
     name="${home_receipt_entries[index]}"
     if [[ "$name" == "$executor_home/"* ]]; then
@@ -224,19 +307,29 @@ activate_install_receipt() {
   done
   prepare_state_file_rollback
   local staged="$state_file_rollback_dir/receipt"
+  RETAINED_LOGICAL="$retained_logical" ACTIVE_PACKAGE="$package_name" \
   python3 -IB - "$staged" "$repo_root" "$source_history_available" \
     "$source_commit" "$source_tree" "$source_branch" "$source_commit_time" \
     "$source_dirty" "$allow_divergent_source" "$deployment_root_prefix" \
-    "${#home_receipt_entries[@]}" "${home_receipt_entries[@]}" "${system_destinations[@]}" <<'PY'
-import datetime as dt, hashlib, json, pathlib, stat, sys
+    "$previous_activation_us" "${#home_receipt_entries[@]}" "${home_receipt_entries[@]}" "${system_destinations[@]}" 3<<<"$retained_receipt" <<'PY'
+import datetime as dt, hashlib, json, os, pathlib, stat, sys, time
 path, source, available, commit, tree, branch, commit_time, dirty, allowed, prefix = sys.argv[1:11]
 root = pathlib.Path(prefix or '/')
 files, trees = {}, []
-count = int(sys.argv[11])
-for index in range(12, 12 + count, 2):
+if retained := os.environ["RETAINED_LOGICAL"]:
+    # Keep the inventory verified at preflight. A cleanup-time mismatch must
+    # never turn changed or newly added files into owned installation data.
+    with os.fdopen(3) as stream:
+        previous = json.load(stream)
+    trees.append(retained)
+    files.update({name: digest for name, digest in previous["files"].items()
+                  if name.startswith(retained + "/")})
+prior_activation = int(sys.argv[11])
+count = int(sys.argv[12])
+for index in range(13, 13 + count, 2):
     destination = pathlib.Path(sys.argv[index])
     files['/' + str(destination.relative_to(root))] = sys.argv[index + 1]
-for name in sys.argv[12 + count:]:
+for name in sys.argv[13 + count:]:
     destination = pathlib.Path(name)
     entries = [destination]
     if destination.is_dir() and not destination.is_symlink():
@@ -267,6 +360,8 @@ value = {
     "files": files,
     "trees": trees,
 }
+if os.environ["ACTIVE_PACKAGE"] == "fleet_marshal":
+    value["package_activation_us"] = prior_activation or time.time_ns() // 1000
 with open(path, "x", encoding="utf-8") as stream:
     json.dump(value, stream, sort_keys=True, separators=(",", ":"))
     stream.write("\n")
@@ -999,6 +1094,12 @@ rollback_deployment() {
       restore_unit_state || true
       exit 70
     fi
+    if [[ -n "$retired_backup" && -d "$retired_backup" ]]; then
+      mv -- "$retired_backup" "$retained_package" || { echo "ROLLBACK FAILED: $retained_package" >&2; status=70; }
+    fi
+    if [[ -z "$retired_backup" || ! -e "$retired_backup" ]]; then
+      discard_retirement_journal || status=70
+    fi
     for (( index=${#activated_destinations[@]}-1; index>=0; index-- )); do
       if [[ -n "$state_file_rollback_dir" &&
             "${activated_backups[$index]}" == "$state_file_rollback_dir/"* ]]; then
@@ -1097,6 +1198,7 @@ commit_deployment() {
     for (( index=0; index<${#activated_destinations[@]}; index++ )); do
       archive_args+=(--pair "${activated_destinations[$index]}" "${activated_backups[$index]}")
     done
+    [[ -z "$retired_backup" ]] || archive_args+=(--pair "$retained_package" "$retired_backup")
     python3 "$here/retain-install-rollback.py" --root "${deployment_root_prefix:-/}" \
       --store /var/backups/ai-link-installs "${archive_args[@]}"
   fi
@@ -1105,6 +1207,7 @@ commit_deployment() {
   # already-discarded rollback files.
   deployment_committed=1
   if (( dry_run == 0 )); then
+    discard_retirement_journal || echo "warning: retained retirement backup at $retirement_journal" >&2
     for backup in "${activated_backups[@]}"; do
       [[ "$backup" == "$home_rollback_dir/"* ]] && continue
       [[ -n "$state_file_rollback_dir" && "$backup" == "$state_file_rollback_dir/"* ]] && continue
@@ -1209,6 +1312,14 @@ mac_agent_key_fields="$(awk '
   || { echo "Mac node agent public key must be exactly one Ed25519 public key" >&2; exit 64; }
 ssh-keygen -l -f "$mac_agent_public_key" >/dev/null 2>&1 \
   || { echo "Mac node agent public key is malformed" >&2; exit 64; }
+# Standalone upgrades and recovery must agree on one lock even when invoked
+# outside center_upgrade. The shell keeps the locked open description alive.
+if [[ -d "$lib_dir" ]]; then
+  exec 8<"$lib_dir"
+  python3 -IB -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' \
+    || { echo "another coordinator install holds $lib_dir" >&2; exit 75; }
+fi
+retirement_journal="$lib_dir/.ai_link.retirement"
 check_source_lineage
 package_name="$(python3 -IB - "$here" "$package_root" <<'PYCODE'
 import sys
@@ -1221,6 +1332,7 @@ print(package.name)
 PYCODE
 )"
 retained_package=
+retained_receipt='{}'
 if [[ -d "$lib_dir" || -e "$state_dir/install-receipt.json" || -L "$state_dir/install-receipt.json" ]]; then
   previous_package_receipt() {
     if [[ -e "$state_dir/install-receipt.json" || -L "$state_dir/install-receipt.json" ]]; then
@@ -1229,13 +1341,19 @@ if [[ -d "$lib_dir" || -e "$state_dir/install-receipt.json" || -L "$state_dir/in
       echo '{}'
     fi
   }
-  retained_package="$(previous_package_receipt | python3 -IB -c '
+  recovery_tree=
+  if [[ -e "$retirement_journal" || -L "$retirement_journal" ]]; then
+    recovery_tree="$(previous_package_receipt | python3 -IB "$here/control-package-use.py" \
+      recover "$retirement_journal" "$dry_run" "${deployment_root_prefix:-/}")"
+  fi
+  retained_receipt="$(previous_package_receipt)"
+  retained_package="$(python3 -IB -c '
 import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from install_profile import PACKAGE_NAMES, verify_retained_package
 other = next(name for name in PACKAGE_NAMES if name != sys.argv[3])
-path = Path(sys.argv[2]) / other
+path = Path(sys.argv[4]) if other == "ai_link" and sys.argv[4] else Path(sys.argv[2]) / other
 try:
     receipt = json.load(sys.stdin)
 except ValueError as error:
@@ -1243,7 +1361,24 @@ except ValueError as error:
     sys.exit(70)
 if verify_retained_package(path, receipt, "/usr/local/lib/ai-link/" + other):
     print(path)
-' "$here" "$lib_dir" "$package_name")"
+' "$here" "$lib_dir" "$package_name" "$recovery_tree" <<<"$retained_receipt")"
+fi
+if [[ "$package_name" == fleet_marshal && "$retained_receipt" != '{}' ]]; then
+  previous_activation_us="$(python3 -IB -c '
+import hashlib, json, sys, time
+from pathlib import Path
+receipt = json.load(sys.stdin)
+cli = Path(sys.argv[1])
+data = cli.read_bytes() if cli.is_file() and not cli.is_symlink() else b""
+cutoff = receipt.get("package_activation_us")
+print(cutoff if type(cutoff) is int and 0 < cutoff <= time.time_ns() // 1000
+          and "/usr/local/lib/ai-link/fleet_marshal" in receipt.get("trees", [])
+          and receipt.get("files", {}).get("/usr/local/bin/ai-link") == hashlib.sha256(data).hexdigest()
+          and b"PACKAGE_NAME = \"fleet_marshal\"" in data.splitlines() else 0)
+' "$ai_link_bin" <<<"$retained_receipt")"
+  if [[ -n "$retained_package" ]] && (( previous_activation_us == 0 )); then
+    echo "keeping $retained_package: previous fleet_marshal activation unconfirmed" >&2
+  fi
 fi
 for marshal_path in "$marshal_bin" "$executor_home/.local/bin/marshal"; do
   if [[ -e "$marshal_path" || -L "$marshal_path" ]]; then
@@ -1747,12 +1882,17 @@ done
 # owner's decision, never an install-time side effect.
 activate_profile_file "$here/ai-link-runner.service" "$unit_dir/ai-link-runner.service" root root 0644
 activate_profile_file "$here/ai-link.tmpfiles.conf" "$tmpfiles_dir/ai-link.conf" root root 0644
+if [[ -n "$retained_package" ]] && (( previous_activation_us > 0 && ! dry_run )); then
+  # systemd's ExecMainStartTimestampMonotonic uses CLOCK_MONOTONIC.
+  service_activation_us="$(python3 -IB -c 'import time; print(time.monotonic_ns() // 1000)')"
+fi
 if (( test_mode && ! dry_run )); then
   # This checkpoint is deliberately after package, family MCP, coordinator binaries,
   # agent CLI/skill/config and every relevant unit have entered the same
   # rollback journal. No real account or service command is reachable because
   # the marked harness PATH contains the complete fake command set.
   test_failure_checkpoint after-surface-staging
+  retire_old_package
   activate_install_receipt
   test_failure_checkpoint after-receipt-activation
   commit_deployment
@@ -1826,5 +1966,6 @@ if (( dry_run == 0 )); then
   echo "Installed. The executor user must re-login for its new group to apply."
   echo "Then: ai-link doctor   (it should no longer warn about same-UID authority)"
 fi
+retire_old_package
 activate_install_receipt
 commit_deployment

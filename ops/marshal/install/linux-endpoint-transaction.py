@@ -2,12 +2,12 @@
 """Atomic byte transaction for the dedicated Linux node Codex endpoint."""
 from __future__ import annotations
 
-import argparse, base64, hashlib, io, json, os, re, stat, subprocess, sys, tarfile, uuid
+import argparse, base64, fcntl, hashlib, io, json, os, re, stat, subprocess, sys, tarfile, time, uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from install_profile import package_files, source_package, stamp_worker_package
+from install_profile import package_files, package_use_reason, retirement_tree_reason, source_package, stamp_worker_package
 from linux_install_profile import (
     CAPABILITY, CAPACITY, CATALOG, COMMAND_PROFILE, DEFAULT_PROFILE, DIRECTORY_FLAGS, ENDPOINT,
     LIBEXEC, LOGIN_SHELL, MAX_AUTHORIZED_KEYS, PACKAGE_ROOTS, PROFILE_READER_MARKER, RESTORE, SLICE,
@@ -194,6 +194,16 @@ def remove_state_directory(parent: int, name: str, fd: int, mount: tuple[str, in
     sync_directory(parent)
 
 
+def dispose_retired_package(parent, name, expected):
+    fd = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
+    try:
+        if identity(os.fstat(fd)) != expected:
+            raise Refusal(f"retired package identity changed: {name}")
+        remove_state_directory(parent, name, fd, mount_identity(parent))
+    finally:
+        os.close(fd)
+
+
 def purge_state(args, doc: dict, *, check_only=False):
     path = logical(args.root, args.config["state_dir"])
     recorded = doc.get("state_directory_identity", {})
@@ -298,6 +308,7 @@ class Transaction:
         self.directory_ids: dict[Path, tuple[int, int]] = {}
         self.file_parents: dict[Path, tuple[int, int]] = {}
         self.seen: set[Path] = set()
+        self.retired_package = None
         self.count = 0
 
     def checkpoint(self):
@@ -483,6 +494,30 @@ class Transaction:
         sync_directory(parent)
         self.checkpoint()
 
+    def retire_package(self, package: Path, backup: Path, activation_us: int):
+        parent, _ = self.file_parent(package)
+        with directory_fd(self.root, package, "cannot retire package",
+                          mount_boundary=package.parent) as fd:
+            package_id = identity(os.fstat(fd))
+        if stat_at(backup.name, dir_fd=parent) is not None:
+            raise Refusal(f"stale package backup: {backup}")
+        os.rename(package.name, backup.name, src_dir_fd=parent, dst_dir_fd=parent)
+        self.retired_package = (parent, package.name, backup.name, package_id)
+        sync_directory(parent)
+        self.checkpoint()
+        # A file could have been opened just before rename. Open descriptors,
+        # cwd and mappings now point inside the backup.
+        reason = package_use_reason(backup, activation_us)
+        if reason:
+            self.restore_package()
+        return reason
+
+    def restore_package(self):
+        parent, name, backup, _ = self.retired_package
+        os.rename(backup, name, src_dir_fd=parent, dst_dir_fd=parent)
+        sync_directory(parent)
+        self.retired_package = None
+
     def rollback(self):
         with self.directory_handles, ExitStack() as undo:
             for path, before in self.directories:
@@ -491,6 +526,8 @@ class Transaction:
                 else:
                     undo.callback(remove_created_directory, self.root, path, self.directory_ids.get(path))
             with self.handles:
+                if self.retired_package:
+                    self.restore_package()
                 for change in reversed(self.backups):
                     current = stat_at(change.target.name, dir_fd=change.parent)
                     if current is not None and identity(current) == change.published:
@@ -508,6 +545,9 @@ class Transaction:
                 if change.backup is not None:
                     os.unlink(change.backup, dir_fd=change.backup_dir)
                     sync_directory(change.backup_dir)
+            if self.retired_package:
+                parent, _, backup, package_id = self.retired_package
+                dispose_retired_package(parent, backup, package_id)
 
 
 def remove_created_directory(root: Path, path: Path, expected: tuple | None = None):
@@ -611,6 +651,82 @@ def staged_inputs(args, owner):
     return rows, payloads, manifest_sha, signer, validate_key(key), owner
 
 
+LEGACY_PREFIX = "/usr/local/lib/ai-link/ai_link/"
+
+
+def recover_retirement(root, previous, owner):
+    legacy = logical(root, LEGACY_PREFIX)
+    prior_sha = sha(marker_bytes(previous))
+    backup = legacy.with_name(".ai_link.rollback." + prior_sha)
+    retained = any(name.startswith(LEGACY_PREFIX) for name in previous["source_hashes"])
+    disposal = previous.get("retired_package_backup")
+    if not retained and disposal is None:
+        return legacy, backup
+    with trusted_directory(root, str(Path(LEGACY_PREFIX).parent), owner) as parent:
+        if disposal is not None:
+            # The new marker was published: finish disposal even if a previous
+            # cleanup already removed some files. Never restore a partial backup.
+            if (retained or not isinstance(disposal, dict)
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(disposal.get("previous_marker_sha256")))
+                    or any(type(disposal.get(field)) is not int for field in ("device", "inode"))):
+                raise Refusal("invalid retired package identity in the Linux installation marker")
+            name = ".ai_link.rollback." + disposal["previous_marker_sha256"]
+            if stat_at(name, dir_fd=parent) is not None:
+                dispose_retired_package(parent, name, (disposal["device"], disposal["inode"]))
+        elif stat_at(backup.name, dir_fd=parent) is not None and stat_at(legacy.name, dir_fd=parent) is None:
+            # The old marker still attests this generation. Return the preimage
+            # to its original path for the ordinary full receipt verification.
+            os.rename(backup.name, legacy.name, src_dir_fd=parent, dst_dir_fd=parent)
+            sync_directory(parent)
+    return legacy, backup
+
+
+def finished_attempt(fd: int) -> bool:
+    result = stat_at("meta.json", dir_fd=fd)
+    if result is not None:
+        return stat.S_ISREG(result.st_mode)
+    if stat_at("acceptance.json", dir_fd=fd) is not None:
+        return False
+    try:
+        failed = os.open("start.failed", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(failed, "rb") as stream:
+        info = os.fstat(failed)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+            return False
+        try:
+            failure = json.loads(stream.read(16385))
+        except (ValueError, RecursionError):
+            return False
+        return (isinstance(failure, dict) and failure.get("state") == "start-failed"
+                and failure.get("retryable") is False)
+
+
+def pending_attempt_reason(root: Path, state: str):
+    tasks = logical(root, state) / "tasks"
+    try:
+        with ExitStack() as stack:
+            try:
+                tasks_fd = stack.enter_context(directory_fd(
+                    root, tasks, "cannot inspect Linux attempts", allow_missing=True))
+            except FileNotFoundError:
+                return None  # A node that has never accepted work has no tasks directory yet.
+            for task in os.listdir(tasks_fd):
+                if not task.startswith("task-"):
+                    continue
+                with directory_fd(root, tasks / task, "cannot inspect Linux task") as task_fd:
+                    for name in os.listdir(task_fd):
+                        if not name.startswith("attempt-"):
+                            continue
+                        with directory_fd(root, tasks / task / name, "cannot inspect Linux attempt") as fd:
+                            if not finished_attempt(fd):
+                                return f"unfinished attempt {task}/{name}"
+    except (OSError, Refusal) as error:
+        return str(error)
+    return None
+
+
 def install(args):
     config = args.config
     rows, payloads, manifest_sha, signer, key, owner = staged_inputs(args, args.owner)
@@ -649,6 +765,7 @@ def install(args):
         previous = marker(args.root, config, owner)
         if previous.get("uninstall_phase") is not None or previous.get("uninstall_purge_state"):
             raise Refusal("Linux node uninstall is in progress")
+        legacy, backup = recover_retirement(args.root, previous, owner)
         prior_sources = check_installed_sources(args.root, previous, owner, candidate_root=active_root)
         retained = {name: value for name, value in prior_sources.items()
                     if name.startswith(PACKAGE_ROOTS) and not name.startswith(active_root)}
@@ -675,7 +792,22 @@ def install(args):
         if len(merged) > MAX_AUTHORIZED_KEYS:
             raise Refusal("managed block would exceed authorized_keys size limit")
     auth_meta = metadata(logical(args.root, f"{home}/.codex/auth.json"))
+    activation_us = None
+    if previous and previous.get("active_package") == Path(active_root).name:
+        prior = previous.get("package_activation_us")
+        if type(prior) is int and 0 < prior <= time.time_ns() // 1000:
+            activation_us = prior
     try:
+        if previous and retained and previous.get("active_package") == Path(active_root).name == "fleet_marshal":
+            reason = (retirement_tree_reason(legacy) or pending_attempt_reason(args.root, state)
+                      or ("previous receipt lacks package activation time" if activation_us is None
+                          else package_use_reason(legacy, activation_us)))
+            if not reason:
+                reason = tx.retire_package(legacy, backup, activation_us)
+            if reason:
+                print(f"Retaining {legacy}: {reason}", file=sys.stderr)
+            else:
+                retained.clear()
         for name in sorted(dirs, key=lambda value: (value.count("/"), value)):
             tx.directory(name, dirs[name], owner=True)
         hashes = dict(retained)
@@ -706,11 +838,15 @@ def install(args):
                 raise Refusal("upgrade state directory identity differs")
             preimages.update(previous["transaction_directory_preimages"])
             preimage = previous["authorized_preimage"]
+            if tx.retired_package:
+                preimages = {name: value for name, value in preimages.items()
+                             if not Path(name).is_relative_to(LEGACY_PREFIX)}
         document = {
             "schema_version": 2, "endpoint": config["endpoint_id"], "profile": "codex-linux",
             "installation": installation_identity(config), "catalog": "codex-linux-v1",
             "capacity": 1, "cgroup_slice": SLICE, "bundle_sha256": args.bundle_sha256,
             "active_package": Path(active_root).name,
+            "package_activation_us": activation_us or time.time_ns() // 1000,
             "bundle_manifest_sha256": manifest_sha, "source_hashes": hashes, "source_modes": modes,
             "signer_sha256": sha(signer), "package_tree_sha256": package_tree_hash(hashes),
             "transport_key_fingerprint": fingerprint, "authorized_block_sha256": sha(managed),
@@ -719,6 +855,10 @@ def install(args):
             "state_directory_identity": state_identity,
             "system": system, "install_checkpoint_count": tx.count + 1,
         }
+        if tx.retired_package:
+            device, inode = tx.retired_package[-1]
+            document["retired_package_backup"] = {"previous_marker_sha256": sha(marker_bytes(previous)),
+                                                  "device": device, "inode": inode}
         tx.replace(config["install_marker"], marker_bytes(document), 0o600)
         if args.verify_upgrade and upgrading:
             check = [sys.executable, "-B", str(logical(args.root, config["verify_command"])),
@@ -850,6 +990,8 @@ def uninstall(args):
     if phase not in (None, "files-removed"):
         raise Refusal("unknown Linux node uninstall phase")
     pending_purge = doc.get("uninstall_purge_state")
+    if phase is None:
+        recover_retirement(args.root, doc, args.owner)
     if args.purge_state or pending_purge:
         if phase is None or not pending_purge:
             purge_state(args, doc, check_only=True)
@@ -884,22 +1026,29 @@ def main(argv: list[str]) -> int:
         args.owner = os.geteuid() if args.test_mode else 0
         if args.test_mode:
             require_test_root(args.root, args.config)
-        if args.operation in {"preflight", "install"}:
-            if None in (args.bundle, args.allowed_signers, args.transport_public_key):
-                raise Refusal("install inputs incomplete")
-            if args.operation == "preflight":
-                staged_inputs(args, args.owner)
+        with ExitStack() as installation:
+            # A retry may recover a renamed tree only after its previous installer
+            # has released the lock (including process death).
+            marker_parent = Path(args.config["install_marker"]).parent
+            if logical(args.root, str(marker_parent)).exists():
+                parent = installation.enter_context(trusted_directory(args.root, str(marker_parent), args.owner))
+                fcntl.flock(parent, fcntl.LOCK_EX)
+            if args.operation in {"preflight", "install"}:
+                if None in (args.bundle, args.allowed_signers, args.transport_public_key):
+                    raise Refusal("install inputs incomplete")
+                if args.operation == "preflight":
+                    staged_inputs(args, args.owner)
+                else:
+                    if args.system_metadata is None:
+                        raise Refusal("system metadata missing")
+                    install(args)
+            elif args.operation == "uninstall": uninstall(args)
             else:
-                if args.system_metadata is None:
-                    raise Refusal("system metadata missing")
-                install(args)
-        elif args.operation == "uninstall": uninstall(args)
-        else:
-            doc = marker(args.root, args.config, args.owner)
-            if args.operation == "finalize-uninstall":
-                finalize_uninstall(args, doc)
-            else:
-                print(json.dumps({**doc["system"], "uninstall_phase": doc.get("uninstall_phase")}, sort_keys=True))
+                doc = marker(args.root, args.config, args.owner)
+                if args.operation == "finalize-uninstall":
+                    finalize_uninstall(args, doc)
+                else:
+                    print(json.dumps({**doc["system"], "uninstall_phase": doc.get("uninstall_phase")}, sort_keys=True))
     except (OSError, KeyError, ValueError, Refusal, tarfile.TarError, subprocess.CalledProcessError) as error:
         print(f"linux-endpoint-transaction: {error}", file=sys.stderr); return 70
     return 0

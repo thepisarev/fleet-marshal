@@ -6,6 +6,8 @@
 
 [Quick start](#quick-start)
 
+For an existing installation, follow [the upgrade and rollback procedure](install/INSTALLATION.md#upgrade-and-rollback).
+
 ## How it works
 
 ![Claude on VPS takes the owner's task and sends the implementation to Codex on the home server and the review to Grok on VPS. Both results return to Claude, who can ask the owner a question and delivers the combined result.](media/how-it-works.svg)

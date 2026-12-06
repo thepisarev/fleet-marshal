@@ -1,4 +1,5 @@
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -96,6 +97,83 @@ class MacNodeInstallTests(unittest.TestCase):
             marker["active_package"] = "../other"
             with self.assertRaisesRegex(TRANSACTION["Refusal"], "unsupported package"):
                 read()
+
+    def test_named_mac_retries_optional_retirement_and_rolls_back_marker(self):
+        install = TRANSACTION["install"]
+        Transaction = TRANSACTION["Transaction"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            os.chown(root, -1, os.getgid())
+            old, new = root / "ai_link", root / "fleet_marshal"
+            package = {"__init__.py": b"init", "cli.py": b"cli"}
+            for target in (old, new):
+                target.mkdir(mode=0o755)
+                target.chmod(0o755)
+                os.chown(target, -1, os.getgid())
+                for name, data in package.items():
+                    (target / name).write_bytes(data)
+                    (target / name).chmod(0o644)
+                    os.chown(target / name, -1, os.getgid())
+            marker = root / "install.json"
+            binding = {"authorized": "key"}
+            hashes = {name: TRANSACTION["digest"](data) for name, data in package.items()}
+            original = {"binding": binding, "active_package": new.name,
+                        "retained_packages": {old.name: hashes}, "package": hashes}
+            original_bytes = json.dumps(original).encode()
+            marker.write_bytes(original_bytes)
+            args = SimpleNamespace(repo=None, enrollment=None, enrollment_sha256=None,
+                                   host_key=next(new.iterdir()))
+            def current():
+                packages = {new.name: package}
+                if old.exists():
+                    packages[old.name] = package
+                return json.loads(marker.read_bytes()), {}, packages
+
+            class LocalTransaction(Transaction):
+                def stage(self, path, data, uid, gid, mode, **options):
+                    return super().stage(path, data, os.getuid(), os.getgid(), mode, **options)
+            context = {
+                "RUNTIME": root, "PACKAGE": new, "PACKAGES": {new, old}, "MARKER": marker,
+                "JOURNAL": root / ".journal", "DESTINATIONS": {marker, new, old},
+                "read_current": current, "read_file": lambda path, *_: path.read_bytes(),
+                "parse_repo": lambda *_: None, "checked_transfer": lambda *_: b"release",
+                "parse_enrollment": lambda *_: SimpleNamespace(node_name="node", platform="macos",
+                                                               host="host", port=22, release_sha="a"*40),
+                "executor": lambda: None, "prepare_inputs": lambda *_: None,
+                "receipt_bytes": lambda *args, **kwargs: b"receipt",
+                "install_files": lambda *_: (binding, {}, package, json.dumps({"binding": binding}).encode()),
+                "key_update": lambda *_: b"1", "launch": lambda *args, **kwargs: True,
+                "Transaction": LocalTransaction, "check_idle": lambda: None,
+            }
+            with patch.dict(install.__globals__, context):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    install(args)
+                self.assertIn("activation time", err.getvalue())
+                activation_us = current()[0]["package_activation_us"]
+                self.assertGreater(activation_us, 0)
+                def held(path, cutoff):
+                    self.assertEqual(path, old)
+                    self.assertEqual(cutoff, activation_us)
+                    return "PID 54 holds cli.py"
+                with patch.dict(install.__globals__, {"package_use_reason": held}):
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        install(args)
+                    self.assertIn("PID 54", err.getvalue())
+                    self.assertTrue(old.is_dir())
+                    self.assertEqual(current()[0]["retained_packages"], {old.name: hashes})
+                before = marker.read_bytes()
+                with (patch.dict(install.__globals__, {"package_use_reason": lambda path, cutoff: None}),
+                      patch.dict(Transaction.retire_package.__globals__, {"package_use_reason": lambda path, cutoff: None})):
+                    with patch.object(LocalTransaction, "commit", side_effect=RuntimeError("commit failed")):
+                        with self.assertRaisesRegex(RuntimeError, "commit failed"):
+                            install(args)
+                    self.assertEqual((old / "cli.py").read_bytes(), b"cli")
+                    self.assertEqual(marker.read_bytes(), before)
+                    install(args)
+                    self.assertFalse(old.exists())
+                    self.assertEqual(current()[0]["retained_packages"], {})
+                    install(args)
+                    self.assertFalse(old.exists())
 
     def test_mac_idle_gate_refuses_pending_attempt_before_result(self):
         check = TRANSACTION["check_idle"]

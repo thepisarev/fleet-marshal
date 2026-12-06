@@ -286,6 +286,8 @@ else:
         self.assertEqual(VERIFY_JOURNAL(database), (len(records), 1))
         with self.assertRaisesRegex(ValueError, 'Local coordinator tasks must finish before installation'):
             VERIFY_JOURNAL(database, idle_lanes=(COORDINATOR_CLAUDE,))
+        with self.assertRaisesRegex(ValueError, records[0]["task_id"]):
+            VERIFY_JOURNAL(database, require_idle=True)
         if private_profile_installed():
             # The legacy API reads the original installation's settings.
             with self.assertRaisesRegex(ValueError, f'{COORDINATOR.upper()} tasks must finish before installation'):

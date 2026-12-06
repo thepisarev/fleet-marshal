@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 
 
 PACKAGE_NAMES = ("ai_link", "fleet_marshal")
@@ -88,6 +91,222 @@ def verify_retained_package(path, receipt, logical):
     return True
 
 
+def retirement_tree_reason(path):
+    """After receipt verification, validate the filesystem boundaries and unreceipted caches."""
+    path = Path(path)
+
+    def raise_walk_error(error):
+        raise error
+
+    try:
+        device = path.parent.stat().st_dev
+        if sys.platform == "linux":
+            # st_dev alone cannot distinguish a bind mount on the same device.
+            for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+                mount = line.split()[4]
+                for escaped, raw in ((b"\\040", b" "), (b"\\011", b"\t"),
+                                     (b"\\012", b"\n"), (b"\\134", b"\\")):
+                    mount = mount.replace(escaped, raw)
+                if Path(os.fsdecode(mount)).is_relative_to(path):
+                    return f"package contains mount at {os.fsdecode(mount)}"
+        for base, directories, files in os.walk(path, onerror=raise_walk_error):
+            for member in [Path(base), *(Path(base) / name for name in files)]:
+                info = member.lstat()
+                if (info.st_dev != device or info.st_uid != os.geteuid() or info.st_mode & 0o022
+                        or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                        or stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+                    return f"unsafe package member {member}"
+                if "__pycache__" in member.relative_to(path).parts:
+                    if member.name == "__pycache__" and stat.S_ISDIR(info.st_mode):
+                        continue
+                    source = member.parent.parent / (member.name.split(".")[0] + ".py")
+                    if not (member.parent.name == "__pycache__" and member.suffix == ".pyc"
+                            and stat.S_ISREG(info.st_mode) and source.is_file()):
+                        return f"unrecognized bytecode cache member {member}"
+            for name in directories:
+                if (Path(base) / name).is_symlink():
+                    return f"unsafe package symlink {Path(base) / name}"
+    except (OSError, ValueError, IndexError) as exc:
+        return f"cannot inspect package members: {exc}"
+    return None
+
+
+def _package_command(arguments):
+    return any(arg.startswith(("/usr/local/lib/ai-link/", "/usr/local/bin/ai-link-"))
+               or arg.rsplit("/", 1)[-1] in PACKAGE_ENTRY_POINTS for arg in arguments)
+
+
+def _linux_stat(process):
+    # comm is parenthesized and can itself contain spaces and parentheses.
+    raw = (process / "stat").read_bytes()
+    fields = raw[raw.rindex(b")") + 1:].split()
+    return fields[0], int(fields[19])  # state and starttime (fields 3 and 22)
+
+
+def _linux_package_use_reason(path, proc, activation_us=None):
+    prefix = os.fsencode(path)
+    # A holder in another mount namespace can report a different pathname.
+    members = {}
+    for member in (path, *path.rglob("*")):
+        info = member.lstat()
+        members[info.st_dev, info.st_ino] = member
+
+    def inside(target):
+        target = target.removesuffix(b" (deleted)")
+        return target == prefix or target.startswith(prefix + b"/")
+
+    if activation_us is not None:
+        boot = [int(line.split()[1]) for line in (proc / "stat").read_bytes().splitlines()
+                if line.startswith(b"btime ")]
+        if len(boot) != 1:
+            return "cannot establish boot time from /proc/stat"
+        ticks = os.sysconf("SC_CLK_TCK")
+    incomplete = None
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            state, start = _linux_stat(process)
+            if state in (b"Z", b"X"):
+                continue
+            if (activation_us is not None and
+                    boot[0] * 1_000_000 + start * 1_000_000 // ticks <= activation_us):
+                argv = (process / "cmdline").read_bytes().split(b"\0")
+                if _package_command(map(os.fsdecode, argv)):
+                    return f"PID {process.name} uses a package entry point and predates activation"
+            with (process / "maps").open("rb") as stream:
+                for line in stream:
+                    fields = line.rstrip(b"\n").split(None, 5)
+                    if len(fields) < 5:
+                        return f"cannot read mapping for PID {process.name}"
+                    major, minor = (int(part, 16) for part in fields[3].split(b":"))
+                    mapped = members.get((os.makedev(major, minor), int(fields[4])))
+                    if mapped or (len(fields) == 6 and inside(fields[5])):
+                        return f"PID {process.name} maps {mapped or os.fsdecode(fields[5])}"
+            for link in [process / "cwd", *(process / "fd").iterdir()]:
+                try:
+                    target = os.readlink(os.fsencode(link))
+                    if target.startswith(b"/") and not inside(target):
+                        info = link.stat()
+                        if (info.st_dev, info.st_ino) in members:
+                            return f"PID {process.name} holds {members[info.st_dev, info.st_ino]}"
+                except FileNotFoundError:
+                    # Closed descriptor, exited process, zombie or kernel thread.
+                    continue
+                if inside(target):
+                    return f"PID {process.name} holds {link.parent.name}/{link.name} in {path}"
+        except (OSError, IndexError, ValueError) as exc:
+            # A PID can exit or become a zombie between any two observations.
+            try:
+                if _linux_stat(process)[0] in (b"Z", b"X"):
+                    continue
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except (OSError, IndexError, ValueError):
+                pass
+            incomplete = f"cannot inspect PID {process.name}: {exc}"
+    return incomplete
+
+
+def lsof_diagnostic(stderr):
+    # lsof warns about unstatable mounted filesystems even with a successful +D.
+    warning = b"lsof: WARNING: can't stat() "
+    lines = stderr.splitlines()
+    unexpected = []
+    for index, line in enumerate(lines):
+        if line.startswith(warning):
+            continue
+        if (line.strip() == b"Output information may be incomplete." and index
+                and lines[index - 1].startswith(warning)):
+            continue
+        unexpected.append(line)
+    return os.fsdecode(b"\n".join(unexpected)).strip()[:500]
+
+
+def _darwin_package_use_reason(path, activation_us=None):
+    if activation_us is not None:
+        result = subprocess.run(
+            ["/bin/ps", "-axww", "-o", "pid=,state=,lstart=,command="],
+            capture_output=True, timeout=30, check=False,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
+        )
+        if result.returncode or result.stderr or not result.stdout.strip():
+            return f"incomplete ps scan (exit {result.returncode}): {os.fsdecode(result.stderr)[:500]}"
+        for line in os.fsdecode(result.stdout).splitlines():
+            fields = line.split(None, 7)
+            if len(fields) != 8 or not fields[0].isdecimal():
+                return "incomplete ps process record"
+            if fields[1].startswith("Z") or not _package_command(fields[7].split()):
+                continue
+            # lstart has one-second resolution. Include the activation second.
+            months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+            hour, minute, second = map(int, fields[5].split(":"))
+            started = datetime.datetime(int(fields[6]), months.index(fields[3]) + 1,
+                                        int(fields[4]), hour, minute, second,
+                                        tzinfo=datetime.timezone.utc)
+            if int(started.timestamp()) * 1_000_000 <= activation_us:
+                return f"PID {fields[0]} uses a package entry point and predates activation"
+
+    # Select this directory and its descendants. Hold one known directory fd
+    # so even an empty tree needs an affirmative, correctly parsed lsof result.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-F0pfn", "+D", str(path)],
+            capture_output=True, timeout=30, check=False,
+        )
+        pid = descriptor = None
+        witnessed = False
+        for field in result.stdout.split(b"\0"):
+            field = field.lstrip(b"\n")
+            if field.startswith(b"p"):
+                pid = field[1:].decode("ascii")
+                descriptor = None
+            elif field.startswith(b"f"):
+                descriptor = field[1:].decode("ascii")
+            elif field.startswith(b"n"):
+                if not pid or not descriptor:
+                    return "incomplete lsof process record"
+                if (pid, descriptor, field[1:]) == (str(os.getpid()), str(fd), os.fsencode(path)):
+                    witnessed = True
+                else:
+                    return f"PID {pid} holds {descriptor} at {os.fsdecode(field[1:])}"
+        diagnostic = lsof_diagnostic(result.stderr)
+        if diagnostic or result.returncode or not witnessed:
+            return f"incomplete lsof scan (exit {result.returncode}): {diagnostic}"
+    finally:
+        os.close(fd)
+    return None
+
+
+def package_use_reason(path, activation_us=None):
+    """Return a holder or an inspection failure; None requires a complete scan."""
+    try:
+        path = Path(path).resolve(strict=True)
+        if sys.platform == "linux":
+            proc = Path("/proc")
+            mounts = (proc / "self/mountinfo").read_bytes().splitlines()
+            proc_mounts = [line.split() for line in mounts if line.split()[4:5] == [b"/proc"]]
+            if (not proc_mounts or proc_mounts[-1][-3] != b"proc"
+                    or any(opt.startswith(b"hidepid=") and opt not in (b"hidepid=0", b"hidepid=off")
+                           for opt in proc_mounts[-1][-1].split(b","))):
+                return "cannot confirm full /proc process visibility"
+            if not (proc / str(os.getpid()) / "maps").is_file():
+                return "cannot verify process visibility in /proc"
+            reason = _linux_package_use_reason(path, proc, activation_us)
+        elif sys.platform == "darwin":
+            reason = _darwin_package_use_reason(path, activation_us)
+        else:
+            return f"process inspection unavailable on {sys.platform}"
+        if reason:
+            return reason
+        if os.geteuid() != 0:
+            return "root privileges required to inspect all processes"
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return f"cannot inspect processes for {path}: {exc}"
+    return None
+
+
 PYTHON_WRAPPERS = (
     "ai-link", "bin/alink", "bin/marshal", "bin/ai-link-family-mcp", "bin/ai-link-remote",
     "bin/ai-link-node-transport", "bin/ai-link-linux-node-ssh", "bin/ai-link-pro-transport",
@@ -97,6 +316,8 @@ PYTHON_WRAPPERS = (
     "bin/ai-link-owner-gateway", "install/marshal_node_add.py",
     "bin/ai-link-session", "bin/marshal-local-session", "bin/ai-link-agent-relay", "install/pro-agent-relayd.py",
 )
+
+PACKAGE_ENTRY_POINTS = {Path(wrapper).name for wrapper in PYTHON_WRAPPERS} | {"ai-link-telegram-owner"}
 
 
 def stamp_python_package(data, name):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fleet Marshal Quick start in disposable Ubuntu systemd containers.
+# Fleet Marshal installation and upgrade in disposable Ubuntu systemd containers.
 set -euo pipefail
 set +x
 export LC_ALL=C
@@ -8,6 +8,7 @@ usage() {
   cat <<'HELP'
 Usage: clean-install-smoke.sh --coordinator CTR --node CTR [--node2 CTR]
        [--engine docker|podman] [--log-dir DIR] [--dry-run] PUBLIC_TREE
+       [--upgrade-from [REF]]
 
 Run on the host with fresh Ubuntu 24.04 systemd containers on a shared network.
 Pass each node container's resolvable name as --node or --node2. Each name
@@ -15,6 +16,9 @@ also names its Marshal node and must start with a lowercase letter and use
 at most 57 lowercase letters, digits or hyphens. Nodes must run x86_64.
 With --node2, the second node uses SSH port 2222 and a separate admin login.
 PUBLIC_TREE is the root of the public release Git checkout.
+With --upgrade-from, --node2 is required. REF is a tag in the public release
+repository or the path to a local legacy public Git checkout. Put a bare
+--upgrade-from after PUBLIC_TREE to use the default tag v0.1.0.
 The default engine is docker. Step logs go to a new private directory
 /var/tmp/marshal-smoke.XXXXXXXX unless --log-dir names a directory owned by
 this user. Use --dry-run to print the plan without contacting the engine
@@ -34,12 +38,21 @@ node=
 node2=
 engine=docker
 dry_run=0
+upgrade_from=
 node2_port=2222
 node2_admin=marshal-smoke-vps-admin
 while (( $# )); do
   case $1 in
     --help|-h) usage; exit 0 ;;
     --dry-run) dry_run=1; shift ;;
+    --upgrade-from)
+      [[ -z $upgrade_from ]] || die "Specify --upgrade-from once"
+      upgrade_from=v0.1.0
+      shift
+      if [[ $# -gt 0 && -n $1 && $1 != -* ]]; then
+        upgrade_from=$1
+        shift
+      fi ;;
     --coordinator|--node|--node2|--engine|--log-dir)
       [[ $# -ge 2 && -n $2 && $2 != -* ]] || die "$1 requires a value"
       case $1 in
@@ -67,6 +80,10 @@ if [[ -n $node2 ]]; then
   [[ $node2 != "$coordinator" && $node2 != "$node" ]] || die "Use separate containers for all roles"
 fi
 [[ $engine == docker || $engine == podman ]] || die "--engine must be docker or podman"
+if [[ -n $upgrade_from ]]; then
+  [[ -n $node2 ]] || die "--upgrade-from requires --node2"
+  [[ $node2 != linux-node ]] || die "--node2 cannot reuse the legacy name linux-node"
+fi
 
 # Each row names a step, its prerequisites, and its dry-run description.
 steps=(
@@ -90,7 +107,45 @@ steps=(
   'snapshot_nodes|get_result|Record inventory generation and node IDs from marshal node list --json'
   "repeat_add_node|snapshot_nodes|Repeat marshal node add $node and verify unchanged inventory generation and node IDs"
 )
-if [[ -n $node2 ]]; then
+if [[ -n $upgrade_from ]]; then
+  steps=(
+    'prepare_coordinator||Install dependencies and start ssh.service on the coordinator'
+    'prepare_node||Install dependencies and start ssh.service on the legacy node'
+    'prepare_node2||Install dependencies and start ssh.service on port 2222 on the second node'
+    'stage_release||Prepare the new public release checkout on the host'
+    "stage_legacy||Prepare the legacy public release checkout from $upgrade_from on the host"
+    'copy_coordinator|prepare_coordinator stage_release|Copy the new release to the coordinator'
+    'copy_node|prepare_node stage_release|Copy the new release to the legacy node'
+    'copy_legacy_coordinator|prepare_coordinator stage_legacy|Copy the old release to the coordinator'
+    'copy_legacy_node|prepare_node stage_legacy|Copy the old release to the legacy node'
+    'fixture_coordinator|prepare_coordinator|Create the coordinator demo checkout source'
+    'fixture_node|prepare_node fixture_coordinator|Create the legacy node demo checkout and fake Codex'
+    'fixture_node2|prepare_node2 fixture_coordinator|Create the second node demo checkout and fake Codex'
+    'prepare_admin|prepare_coordinator|Create the coordinator SSH administrator and its key'
+    "trust_node2|prepare_admin prepare_node2|Authorize $node2_admin and pin [$node2]:$node2_port"
+    'install_coordinator|copy_legacy_coordinator fixture_coordinator|Install the legacy coordinator and export enrollment'
+    'transfer_enrollment|install_coordinator copy_legacy_node fixture_node|Copy and verify the legacy node enrollment'
+    'install_legacy_node|transfer_enrollment|Install the legacy Linux node from its enrollment'
+    'transfer_receipt|install_legacy_node|Copy and verify the legacy node receipt'
+    'activate_legacy_node|transfer_receipt|Connect the legacy Linux node'
+    'install_owner|activate_legacy_node|Install the legacy owner CLI'
+    'check_lanes|install_owner|Check the linux-node-codex lane'
+    'exercise_legacy_before|check_lanes|Run a task on linux-node-codex before updating'
+    'record_legacy_state|exercise_legacy_before|Record route, identities, trust, inventory, registry, projects and Codex authorization'
+    'refuse_live_upgrade|record_legacy_state copy_coordinator|Reject the upgrade with the running task ID and let the task finish once'
+    'upgrade_coordinator|refuse_live_upgrade|Upgrade the coordinator'
+    'upgrade_node|upgrade_coordinator copy_node|Pause dispatch and upgrade the Linux node'
+    'check_upgraded_state|upgrade_node|Verify the v2 catalog and compare the installed legacy state and stored results'
+    'exercise_legacy_upgraded|check_upgraded_state|Run a new task on the existing linux-node-codex lane'
+    "add_node2|exercise_legacy_upgraded fixture_node2 trust_node2|marshal node add $node2 --host $node2 --port $node2_port --login $node2_admin --yes"
+    'check_upgrade_nodes|add_node2|Check both nodes and verify legacy identities'
+    'exercise_node2|check_upgrade_nodes|Run a task on the newly enrolled node'
+    'rollback_node|exercise_node2|Pause dispatch and roll back the Linux node'
+    'rollback_coordinator|rollback_node|Roll back the coordinator to the legacy route and resume dispatch'
+    'check_rolled_back_state|rollback_coordinator|Compare legacy state and all stored results after rollback'
+    'exercise_legacy_rolled_back|check_rolled_back_state|Run a new task with the original release'
+  )
+elif [[ -n $node2 ]]; then
   steps+=(
     "prepare_node2||Install dependencies and start ssh.service on port $node2_port on the second node"
     'fixture_node2|prepare_node2 fixture_coordinator|Create the identical demo checkout source and distinct fake Codex on the second node'
@@ -159,15 +214,21 @@ scratch="$(mktemp -d "$log_dir/work.XXXXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 
 release=/opt/fleet-marshal
+legacy_release=/opt/marshal-legacy-release
+enrollment=/var/tmp/marshal-smoke-enrollment.tar
+receipt=/var/tmp/marshal-smoke-receipt.json
 install_state=/var/lib/marshal-install
 fixture=/opt/marshal-smoke-demo
 fixture_remote=https://github.com/example/demo.git
 admin=marshal-smoke-admin
 operator_home=/home/marshal-operator
+live_gate=/var/lib/ai-link-codex/.codex/marshal-smoke-hold
 first_reply="Linux Codex on the first node is connected."
 second_reply="Linux Codex on the second node is connected."
 container_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 task_run=$scratch/first
+first_host=$node
+if [[ -n $upgrade_from ]]; then first_host=linux-node; fi
 
 in_container() {
   local container=$1
@@ -192,7 +253,7 @@ if [[ $role == node && $(uname -m) != x86_64 ]]; then
   echo "Use an x86_64 Linux node container" >&2
   exit 1
 fi
-for path in "${@:1:3}" /etc/ai-link/config.json /etc/marshal /usr/local/bin/codex; do
+for path in "${@:1:3}" /opt/marshal-legacy-release /etc/ai-link/config.json /etc/marshal /usr/local/bin/codex; do
   if [[ -e $path || -L $path ]]; then
     echo "Use a fresh $role container. Found $path" >&2
     exit 1
@@ -223,15 +284,16 @@ prepare_coordinator() { prepare_machine "$coordinator" coordinator; }
 prepare_node() { prepare_machine "$node" node; }
 prepare_node2() { prepare_machine "$node2" node "$node2_port"; }
 
-stage_release() (
+stage_checkout() (
   umask 022
+  local checkout=$1 package=$2 label=$3
   local worker worker_name='' unsafe
-  local staged=$scratch/release
-  local trees=(ops/marshal) patterns=('/ops/marshal/')
+  local staged=$scratch/$label
+  local trees=("$package") patterns=("/$package/")
   local git_cmd=(env -i "PATH=$PATH" "HOME=$scratch" LC_ALL=C
     GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1
     GIT_ALLOW_PROTOCOL=file git)
-  for worker in "$source_root"/ops/*; do
+  for worker in "$checkout"/ops/*; do
     [[ ${worker##*/} != private && -d $worker && ! -L $worker &&
        -f $worker/ai-link-codex-task && ! -L $worker/ai-link-codex-task ]] || continue
     [[ -z $worker_name ]] || die "Multiple Linux worker source directories"
@@ -242,22 +304,22 @@ stage_release() (
     patterns+=("/ops/$worker_name/")
   fi
   mkdir -- "$staged"
-  if [[ -e $source_root/.git ]]; then
-    local from=("${git_cmd[@]}" -c "safe.directory=$source_root" -C "$source_root")
+  if [[ -e $checkout/.git ]]; then
+    local from=("${git_cmd[@]}" -c "safe.directory=$checkout" -C "$checkout")
     local into=("${git_cmd[@]}" -C "$staged")
     local top objects commit
     top="$("${from[@]}" rev-parse --show-toplevel)"
-    [[ $top == "$source_root" ]] || die "PUBLIC_TREE must point to the checkout root"
+    [[ $top == "$checkout" ]] || die "Use the checkout root"
     objects="$("${from[@]}" rev-parse --path-format=absolute --git-path objects)"
     commit="$("${from[@]}" rev-parse HEAD)"
     "${into[@]}" init -q --template=
     printf '%s\n' "$objects" > "$staged/.git/objects/info/alternates"
     "${into[@]}" sparse-checkout set --no-cone \
       "${patterns[@]}" '!**/private/' \
-      '!/ops/marshal/registry.json' '!/ops/marshal/export-ailink*' '!/ops/marshal/export-marshal*' \
+      "!/$package/registry.json" "!/$package/export-ailink*" "!/$package/export-marshal*" \
       '!/ops/marshal/SPEC-MARSHAL-RENAME-STAGE2.md' '!/ops/marshal/SPEC-MARSHAL-SURFACES.md' \
-      '!/ops/marshal/runbooks/' '!/ops/marshal/reviews/' '!/ops/marshal/E2E-CHECKLIST.md' \
-      '!/ops/marshal/media/'
+      "!/$package/runbooks/" "!/$package/reviews/" "!/$package/E2E-CHECKLIST.md" \
+      "!/$package/media/"
     "${into[@]}" checkout --detach "$commit"
 
     # Make the sparse checkout portable without copying the parent history or
@@ -271,10 +333,10 @@ stage_release() (
     printf '%s\n' "$commit" > "$staged/.git/shallow"
     rm -- "$staged/.git/objects/info/alternates"
     [[ -z $("${into[@]}" status --porcelain) ]] || die "Staged release checkout is dirty"
-    printf '%s\n' "$commit" > "$scratch/release-commit"
+    printf '%s\n' "$commit" > "$scratch/$label-commit"
   else
     # An unpacked export has no Git lineage. Preserve that for the check below.
-    tar -C "$source_root" --exclude=private --exclude=.git --exclude=__pycache__ \
+    tar -C "$checkout" --exclude=private --exclude=.git --exclude=__pycache__ \
       --exclude=registry.json -cf - "${trees[@]}" |
       tar -C "$staged" --no-same-owner --no-same-permissions -xf -
   fi
@@ -282,11 +344,41 @@ stage_release() (
   [[ -z $unsafe ]] || die "Release inputs must contain single-link regular files and directories"
 )
 
-copy_coordinator() {
-  [[ -f $scratch/release-commit ]] ||
+stage_release() { stage_checkout "$source_root" ops/marshal release; }
+
+stage_legacy() (
+  local checkout commit
+  local git_cmd=(env -i "PATH=$PATH" "HOME=$scratch" LC_ALL=C GIT_ALLOW_PROTOCOL=https
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 git)
+  if [[ -d $upgrade_from ]]; then
+    checkout="$(cd -- "$upgrade_from" && pwd -P)"
+  else
+    checkout=$scratch/legacy-source
+    mkdir -- "$checkout"
+    "${git_cmd[@]}" check-ref-format "refs/tags/$upgrade_from" ||
+      die "Expected a release tag or a local public checkout"
+    local legacy_git=("${git_cmd[@]}" -C "$checkout")
+    "${legacy_git[@]}" init -q --template=
+    "${legacy_git[@]}" fetch --depth=1 --no-tags \
+      https://github.com/thepisarev/fleet-marshal.git "refs/tags/$upgrade_from"
+    commit="$("${legacy_git[@]}" rev-parse 'FETCH_HEAD^{commit}')"
+    if [[ $upgrade_from == v0.1.0 && $commit != 6eb7c353* ]]; then
+      die "Public v0.1.0 tag does not match the reviewed release"
+    fi
+    "${legacy_git[@]}" checkout --detach "$commit"
+  fi
+  [[ -e $checkout/.git && -f $checkout/ops/ai-link/bin/marshal &&
+     ! -e $checkout/ops/marshal && ! -L $checkout/ops && ! -L $checkout/ops/ai-link ]] ||
+    die "Use a legacy public Git checkout containing the original installer"
+  stage_checkout "$checkout" ops/ai-link legacy
+)
+
+copy_checkout() {
+  local container=$1 path=$2 label=$3
+  [[ -f $scratch/$label-commit ]] ||
     die "Unpacked public export has no Git commit. Use the public release Git checkout"
-  "$engine" cp "$scratch/release" "$coordinator:$release"
-  in_container "$coordinator" bash -seu -o pipefail -- "$release" "$(<"$scratch/release-commit")" <<'SH'
+  "$engine" cp "$scratch/$label" "$container:$path"
+  in_container "$container" bash -seu -o pipefail -- "$path" "$(<"$scratch/$label-commit")" <<'SH'
 commit="$(git -C "$1" rev-parse HEAD)"
 status="$(git -C "$1" status --porcelain)"
 [[ $commit == "$2" && -z $status ]] || {
@@ -295,6 +387,11 @@ status="$(git -C "$1" status --porcelain)"
 }
 SH
 }
+
+copy_coordinator() { copy_checkout "$coordinator" "$release" release; }
+copy_node() { copy_checkout "$node" "$release" release; }
+copy_legacy_coordinator() { copy_checkout "$coordinator" "$legacy_release" legacy; }
+copy_legacy_node() { copy_checkout "$node" "$legacy_release" legacy; }
 
 prepare_demo_repo() {
   in_container "$1" bash -seu -o pipefail -- "$fixture" "$fixture_remote" <<'SH'
@@ -337,10 +434,20 @@ if args == ["--version"]:
 elif args == ["login", "status"]:
     print("Logged in")
 elif args and args[0] == "exec" and "--output-last-message" in args:
-    if not sys.stdin.buffer.read():
+    prompt = sys.stdin.buffer.read()
+    if not prompt:
         sys.exit("fake codex: expected a prompt on stdin")
     # Allow the endpoint to prove the provider's process group before it exits.
     time.sleep(5)
+    if b"marshal-smoke-hold" in prompt:
+        gate = Path.home() / ".codex" / "marshal-smoke-hold"
+        with gate.open("a") as stream:
+            stream.write("entered\n")
+        deadline = time.monotonic() + 90
+        while not gate.with_suffix(".release").is_file():
+            if time.monotonic() >= deadline:
+                sys.exit("fake codex: timed out waiting for the upgrade refusal")
+            time.sleep(0.25)
     Path(args[args.index("--output-last-message") + 1]).write_text(REPLY + "\n")
 else:
     sys.exit("fake codex: expected --version, login status or exec with --output-last-message")
@@ -348,7 +455,16 @@ PY
   } | in_container "$container" install -m 0755 /dev/stdin /usr/local/bin/codex
 }
 
-fixture_node() { prepare_node_fixture "$node" "$first_reply"; }
+fixture_node() {
+  prepare_node_fixture "$node" "$first_reply"
+  if [[ -n $upgrade_from ]]; then
+    in_container "$node" runuser -u ai-link-codex -- bash -seu <<'SH'
+umask 077
+mkdir -- "$HOME/.codex"
+printf '{"fixture":"marshal-smoke"}\n' > "$HOME/.codex/auth.json"
+SH
+  fi
+}
 fixture_node2() { prepare_node_fixture "$node2" "$second_reply"; }
 
 prepare_admin() {
@@ -397,7 +513,51 @@ marshal_install() {
 }
 
 install_coordinator() {
-  marshal_install coordinator --repo "demo=$fixture_remote@$(<"$scratch/demo-base")"
+  if [[ -n $upgrade_from ]]; then
+    legacy_install "$coordinator" coordinator --node-host "$node" \
+      --repo "demo=$fixture_remote@$(<"$scratch/demo-base")"
+  else
+    marshal_install coordinator --repo "demo=$fixture_remote@$(<"$scratch/demo-base")"
+  fi
+}
+
+legacy_install() {
+  local container=$1
+  shift
+  in_container "$container" "$legacy_release/ops/ai-link/bin/marshal" install "$@" --yes
+}
+
+transfer_legacy_file() {
+  local sender=$1 source=$2 recipient=$3 destination=$4 local_file=$5 digest copied
+  digest="$(in_container "$sender" sha256sum -- "$source")"
+  digest=${digest%% *}
+  [[ $digest =~ ^[a-f0-9]{64}$ ]] || die "Invalid SHA-256 from $sender"
+  printf '%s\n' "$digest" > "$local_file.sha256"
+  "$engine" cp "$sender:$source" "$local_file"
+  "$engine" cp "$local_file" "$recipient:$destination"
+  copied="$(in_container "$recipient" sha256sum -- "$destination")"
+  [[ ${copied%% *} == "$digest" ]] || die "Legacy enrollment transfer SHA-256 mismatch"
+}
+
+transfer_enrollment() {
+  transfer_legacy_file "$coordinator" "$install_state/node-enrollment.tar" \
+    "$node" "$enrollment" "$scratch/enrollment"
+}
+
+install_legacy_node() {
+  legacy_install "$node" node --enrollment "$enrollment" \
+    --enrollment-sha256 "$(<"$scratch/enrollment.sha256")" \
+    --repo "demo=$fixture_remote@$(<"$scratch/demo-base")"
+}
+
+transfer_receipt() {
+  transfer_legacy_file "$node" "$install_state/node-receipt.json" \
+    "$coordinator" "$receipt" "$scratch/receipt"
+}
+
+activate_legacy_node() {
+  legacy_install "$coordinator" coordinator --node-receipt "$receipt" \
+    --node-receipt-sha256 "$(<"$scratch/receipt.sha256")"
 }
 
 enroll_node() {
@@ -409,7 +569,13 @@ enroll_node() {
 
 add_node() { enroll_node "$node"; }
 add_node2() { enroll_node "$node2" --port "$node2_port" --login "$node2_admin"; }
-install_owner() { marshal_install owner; }
+install_owner() {
+  if [[ -n $upgrade_from ]]; then
+    legacy_install "$coordinator" owner
+  else
+    marshal_install owner
+  fi
+}
 
 json_field() {
   python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
@@ -437,15 +603,16 @@ if missing:
 PY
 }
 
-check_lanes() { assert_lanes "$node"; }
-check_both_lanes() { assert_lanes "$node" "$node2"; }
+check_lanes() { assert_lanes "$first_host"; }
+check_both_lanes() { assert_lanes "$first_host" "$node2"; }
 
 submit_ask() {
-  local target=${1:-$node} reply=${2:-$first_reply}
+  local target=${1:-$first_host} reply=${2:-$first_reply}
+  local prompt=${3:-"Reply in one line: $reply"}
   marshal submit --mode ask --repo demo --source-host operator-src \
     --lane "$target-codex" --target-host "$target" --target-agent codex \
     --base-sha "$(<"$scratch/demo-base")" --scope README.md \
-    --prompt "Reply in one line: $reply" --json | tee "$task_run.submit.json"
+    --prompt "$prompt" --json | tee "$task_run.submit.json"
   local task sha
   task="$(json_field "$task_run.submit.json" task_id)"
   sha="$(json_field "$task_run.submit.json" packet_sha256)"
@@ -501,6 +668,222 @@ exercise_lane() {
 
 exercise_node() { exercise_lane "$node" "$first_reply" after-add; }
 exercise_node2() { exercise_lane "$node2" "$second_reply" second-node; }
+exercise_legacy_before() { exercise_lane "$first_host" "$first_reply" legacy-before; }
+exercise_legacy_upgraded() { exercise_lane "$first_host" "$first_reply" legacy-upgraded; }
+exercise_legacy_rolled_back() { exercise_lane "$first_host" "$first_reply" legacy-rolled-back; }
+
+maintain() {
+  local container=$1 operation=$2 role=$3
+  shift 3
+  in_container "$container" "$release/ops/marshal/bin/marshal" "$operation" "$role" --yes "$@"
+}
+
+upgrade_coordinator() { maintain "$coordinator" upgrade coordinator; }
+rollback_coordinator() {
+  maintain "$coordinator" rollback coordinator --from "$legacy_release"
+  in_container "$coordinator" systemctl start ai-link-runner.service
+}
+
+maintain_node() {
+  local operation=$1 rc=0
+  shift
+  in_container "$coordinator" systemctl stop ai-link-runner.service
+  maintain "$node" "$operation" node "$@" || rc=$?
+  if [[ $operation == upgrade || $rc != 0 ]]; then
+    in_container "$coordinator" systemctl start ai-link-runner.service
+  fi
+  return "$rc"
+}
+
+upgrade_node() { maintain_node upgrade --enrollment "$enrollment"; }
+rollback_node() { maintain_node rollback; }
+
+refuse_live_upgrade() (
+  local task_run=$scratch/legacy-held task deadline=$((SECONDS + 120))
+  local response=$scratch/upgrade-refusal
+  submit_ask "$first_host" "$first_reply" "marshal-smoke-hold: Reply in one line: $first_reply"
+  check_status
+  approve_ask
+  task="$(json_field "$task_run.submit.json" task_id)"
+  trap 'in_container "$node" touch -- "$live_gate.release"' EXIT
+  until in_container "$node" test -s "$live_gate"; do
+    (( SECONDS < deadline )) || die "Task $task did not start fake Codex"
+    sleep 1
+  done
+  if upgrade_coordinator > "$response" 2>&1; then
+    die "Coordinator upgrade succeeded while $task was running"
+  fi
+  cat "$response"
+  grep -Fq "$task" "$response" || die "The refusal did not name running task $task"
+  in_container "$node" touch -- "$live_gate.release"
+  follow_ask
+  get_result
+  assert_held_task_ran_once
+)
+
+assert_held_task_ran_once() {
+  [[ $(in_container "$node" cat "$live_gate") == entered ]] ||
+    die "The task held for the upgrade refusal ran more than once"
+}
+
+# The logs hold digests of these test files. Credentials never leave the
+# containers. Also compare the effective legacy route in both config formats.
+snapshot_legacy() {
+  local label=$1 format=$2
+  in_container "$coordinator" python3 -B - "$format" "$node" > "$scratch/$label.coordinator" <<'PY'
+from hashlib import sha256
+import json
+from pathlib import Path
+import sys
+
+format_name, node_host = sys.argv[1:]
+etc = Path("/etc/ai-link")
+catalog = etc / "linux-nodes.json"
+if format_name == "catalog":
+    document = json.loads(catalog.read_bytes())
+    assert document["schema_version"] == 2, "expected catalog schema 2"
+    node = document["nodes"]["linux-node"]
+    assert node["platform"] == "linux"
+    route = {"host": node["host"], **node["routes"]["codex"]}
+else:
+    assert not catalog.exists(), "expected the legacy transport pair"
+    policy = json.loads((etc / "transports/ai-link-linux-node-transport.json").read_bytes())
+    assert policy["default_endpoint"] == "linux-node-ssh"
+    assert policy["gates"]["linux-node-ssh"] == "ai-link-linux-node-ssh"
+    route = json.loads((etc / "transports/ai-link-linux-node-ssh.json").read_bytes())
+
+assert (route["host"], route["port"], route["user"]) == (node_host, 22, "ai-link-codex")
+# The legacy pair and the catalog spell a route differently; compare its meaning.
+route = {key: route[key] for key in ("host", "port", "user", "identity", "known_hosts")}
+inventory = json.loads((etc / "inventory.json").read_bytes())
+if inventory["schema_version"] == 1:
+    # Version 1 keys executors by node ID; the record has no node_id field.
+    (node_id, entry), = ((key, value) for key, value in inventory["nodes"].items()
+                         if value["lane"] == "linux-node-codex")
+    host = entry["host"]
+else:
+    entry = inventory["nodes"]["linux-node"]["agents"]["codex"]
+    node_id, host = entry["node_id"], "linux-node"
+primary = entry["routes"][entry["default_route"]]
+identity = {"node_id": node_id, "instance_id": entry["instance_id"], "host": host,
+            "default_route": entry["default_route"], "endpoint": primary["endpoint"]}
+assert identity["host"] == "linux-node" and node_id and entry["instance_id"]
+assert primary["endpoint"] == "linux-node-ssh"
+registry = json.loads((etc / "registry.json").read_bytes())
+locations = registry["repositories"]["demo"]["hosts"]
+operator = Path("/home/marshal-operator")
+gateway = Path("/var/lib/ai-link-owner")
+paths = [
+    Path(route["identity"]), Path(route["known_hosts"]),
+    etc / "remote-signing-keys/linux-node.ed25519",
+    etc / "remote-authority-public/linux-node.allowed_signers",
+    operator / ".ssh/ai-link-owner", operator / ".ssh/known_hosts_ai_link_owner",
+    operator / ".config/ai-link/owner-ingress.key", gateway / "ingress.key",
+    gateway / ".ssh/authorized_keys",
+]
+print(json.dumps({
+    "route": route,
+    "identity": identity,
+    "project_locations": {name: locations[name] for name in ("linux-node", "operator-src")},
+    "trust": {str(path): sha256(path.read_bytes()).hexdigest() for path in paths},
+}, sort_keys=True))
+PY
+  in_container "$node" bash -seu -o pipefail > "$scratch/$label.node" <<'SH'
+home=/var/lib/ai-link-codex
+sha256sum -- "$home/.codex/auth.json" "$home/.ssh/authorized_keys" \
+  /usr/local/libexec/ai-link/linux-node.allowed_signers
+stat -c '%u:%g:%a' "$home/.codex/auth.json"
+runuser -u ai-link-codex -- git -C "$home/projects/demo" rev-parse HEAD
+runuser -u ai-link-codex -- git -C "$home/projects/demo" config --get remote.origin.url
+runuser -u ai-link-codex -- /usr/local/bin/codex login status
+python3 -B -c 'import json; print(json.load(open("/etc/ai-link/linux-node-endpoint.json"))["endpoint"])'
+SH
+  in_container "$coordinator" runuser -u marshal-operator -- git \
+    -C "$operator_home/projects/demo" rev-parse HEAD >> "$scratch/$label.coordinator"
+}
+
+record_legacy_state() {
+  snapshot_legacy installed legacy
+  capture_installation_config legacy
+}
+
+capture_installation_config() {
+  in_container "$coordinator" python3 -B - > "$scratch/$1-inventory" <<'PY'
+import json
+from pathlib import Path
+
+etc = Path("/etc/ai-link")
+inventory = json.loads((etc / "inventory.json").read_bytes())
+registry = json.loads((etc / "registry.json").read_bytes())
+registry.setdefault("agents", {})
+print(json.dumps({"inventory": inventory, "registry": registry}, sort_keys=True))
+PY
+}
+
+compare_legacy() {
+  local label=$1 format=$2
+  snapshot_legacy "$label" "$format"
+  for role in coordinator node; do
+    cmp -s "$scratch/installed.$role" "$scratch/$label.$role" ||
+      die "Legacy $role route, identity, trust or project state changed ($label)"
+  done
+}
+
+verify_saved_result() {
+  local task_run=$scratch/$1 task
+  task="$(json_field "$task_run.submit.json" task_id)"
+  marshal get "$task" --json > "$task_run.readback.json"
+  python3 -B - "$task_run.result.json" "$task_run.readback.json" "$task" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    before = json.load(stream)
+with open(sys.argv[2]) as stream:
+    after = json.load(stream)
+for field in ("result_id", "exit_code", "stdout", "stderr", "final"):
+    if before[field] != after[field]:
+        sys.exit(f"Stored result {sys.argv[3]} changed its {field}")
+PY
+}
+
+check_upgraded_state() {
+  check_lanes
+  compare_legacy upgraded catalog
+  capture_installation_config upgraded
+  cmp -s "$scratch/legacy-inventory" "$scratch/upgraded-inventory" ||
+    die "Upgrading changed the installed inventory or registry"
+  verify_saved_result legacy-before
+  verify_saved_result legacy-held
+  assert_held_task_ran_once
+}
+
+check_upgrade_nodes() {
+  check_both_lanes
+  capture_nodes "$scratch/upgraded-nodes.json" "$first_host" "$node2"
+  compare_legacy with-node2 catalog
+}
+
+check_rolled_back_state() {
+  check_lanes
+  python3 -B - "$scratch/lanes.json" "$node2-codex" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as stream:
+    if any(row["lane"] == sys.argv[2] for row in json.load(stream)):
+        sys.exit("The rolled-back coordinator still serves the added node")
+PY
+  compare_legacy rolled-back legacy
+  capture_installation_config rolled-back
+  cmp -s "$scratch/legacy-inventory" "$scratch/rolled-back-inventory" ||
+    die "Rollback did not restore the original inventory and registry"
+  verify_saved_result legacy-before
+  verify_saved_result legacy-held
+  verify_saved_result legacy-upgraded
+  verify_saved_result second-node
+  assert_held_task_ran_once
+}
 
 capture_nodes() {
   local snapshot=$1
@@ -544,9 +927,9 @@ list_both_nodes() { capture_nodes "$scratch/both-nodes.json" "$node" "$node2"; }
 # Invoke each step in a fresh Bash so the conditional cannot suppress errexit
 # inside step functions. The engine inherits the host's connection settings.
 step_script="$(printf 'set -euo pipefail\numask 077\n'
-  declare -p coordinator node node2 engine source_root scratch release install_state \
-    fixture fixture_remote admin node2_admin node2_port operator_home first_reply second_reply \
-    container_path task_run
+  declare -p coordinator node node2 engine source_root scratch release legacy_release install_state \
+    fixture fixture_remote admin node2_admin node2_port operator_home live_gate first_reply second_reply \
+    container_path task_run upgrade_from first_host enrollment receipt
   declare -f
   # shellcheck disable=SC2016
   printf '\n%s\n' '"$1"')"

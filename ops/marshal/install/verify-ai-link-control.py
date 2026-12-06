@@ -395,7 +395,7 @@ def _name(lookup, identifier: int) -> str:
     return entry[0]
 
 
-def verify_journal(path: Path, *, idle_lanes=(), require_idle_kz: bool = False) -> tuple[int, int]:
+def verify_journal(path: Path, *, idle_lanes=(), require_idle_kz: bool = False, require_idle: bool = False) -> tuple[int, int]:
     """Replay one consistent read-only SQLite snapshot with this candidate.
 
     Do not construct ControlStore: its constructor migrates and chmods the DB.
@@ -437,9 +437,9 @@ def verify_journal(path: Path, *, idle_lanes=(), require_idle_kz: bool = False) 
         if require_idle_kz:
             legacy = settings(fixture_path(), test_mode=True)
             idle_lanes = legacy["local_lanes"].split(",")
-        if idle_lanes:
+        if idle_lanes or require_idle:
             busy = [f'{s.task_id} ({s.status})' for s in states.values()
-                    if s.lane in idle_lanes and not s.is_terminal]
+                    if (require_idle or s.lane in idle_lanes) and not s.is_terminal]
             if busy:
                 label = legacy["coordinator_host"].upper() if require_idle_kz else "Local coordinator"
                 raise ValueError(f'{label} tasks must finish before installation: ' + ', '.join(busy))
@@ -460,10 +460,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--root", default="/", help=argparse.SUPPRESS)
     parser.add_argument('--journal', type=Path, help='only replay a SQLite journal read-only with this source')
     parser.add_argument('--require-idle-lanes', default='', help='comma-separated exact local lanes that must be idle')
+    parser.add_argument('--require-idle', action='store_true', help='reject any unfinished task in the journal')
     args = parser.parse_args(argv)
     if args.journal is not None:
         try:
-            records, tasks = verify_journal(args.journal, idle_lanes=tuple(filter(None, args.require_idle_lanes.split(","))))
+            records, tasks = verify_journal(args.journal, idle_lanes=tuple(filter(None, args.require_idle_lanes.split(","))),
+                                            require_idle=args.require_idle)
         except Exception as error:
             print(f'journal incompatible: {type(error).__name__}: {error}', file=sys.stderr)
             return 1

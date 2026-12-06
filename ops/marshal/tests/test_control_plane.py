@@ -2620,6 +2620,87 @@ class BackendSelectionTests(TempCase):
         self.assertGreaterEqual(backend.head()["records"], 1)
 
 
+class CoordinatorPackageUseTests(unittest.TestCase):
+    def test_recover_interrupted_retirement_on_both_sides_of_receipt_publication(self):
+        logical = "/usr/local/lib/ai-link/ai_link"
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Path(tmp) / ".ai_link.retirement"
+            current_tree = journal.parent / "ai_link"
+            previous = {"trees": [logical], "files": {
+                logical + "/__init__.py": hashlib.sha256(b"legacy").hexdigest()}}
+            current = {"trees": ["/usr/local/lib/ai-link/fleet_marshal"], "files": {}}
+            retained = {**previous, "installed_at": "later"}
+            for receipt in (previous, retained, current):
+                journal.mkdir(mode=0o700)
+                tree = journal / "tree"
+                tree.mkdir()
+                (tree / "__init__.py").write_bytes(b"legacy")
+                (journal / "receipt").write_text(json.dumps(previous))
+                for dry_run in ("1", "0"):
+                    result = subprocess.run([sys.executable, "-IB", INSTALL / "control-package-use.py",
+                                             "recover", journal, dry_run, tmp], input=json.dumps(receipt),
+                                            text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if dry_run == "1":
+                        self.assertTrue(tree.exists())
+                        self.assertFalse(current_tree.exists())
+                self.assertFalse(journal.exists())
+                if receipt in (previous, retained):
+                    self.assertEqual((current_tree / "__init__.py").read_bytes(), b"legacy")
+                    shutil.rmtree(current_tree)
+                else:
+                    self.assertFalse(current_tree.exists())
+
+    def test_discard_collision_keeps_restored_tree_and_deployment(self):
+        source = INSTALLER.read_text()
+        functions = source[source.index("retired_backup=\n"):source.index("activate_install_receipt() {")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "ai_link"
+            old.mkdir()
+            (old / "legacy.py").write_bytes(b"old")
+            logical = "/usr/local/lib/ai-link/ai_link"
+            (root / "receipt").write_text(json.dumps({
+                "trees": [logical], "files": {logical + "/legacy.py": hashlib.sha256(b"old").hexdigest()},
+            }))
+            shutil.copy(INSTALL / "install_profile.py", root)
+            (root / "control-package-use.py").write_text('print("")')
+            harness = """
+lib_dir=$1
+here=$1
+package_root=$1
+retained_package="$1/ai_link"
+retirement_journal="$1/.ai_link.retirement"
+previous_activation_us=123
+dry_run=0
+private_units=()
+check_package_use() { [[ $1 != "$retired_backup" ]] || echo "busy after rename"; }
+previous_package_receipt() { cat "$lib_dir/receipt"; }
+test_failure_checkpoint() { mkdir "$lib_dir/.ai_link.discard.$$"; }
+retire_old_package
+"""
+            result = subprocess.run(["bash", "-Eeuo", "pipefail", "-c", functions + harness,
+                                     "test", tmp], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("busy after rename", result.stderr)
+            self.assertIn("retained retirement journal", result.stderr)
+            self.assertEqual((old / "legacy.py").read_bytes(), b"old")
+            self.assertFalse((root / ".ai_link.retirement/tree").exists())
+
+    def test_runner_must_have_started_from_published_entry_point(self):
+        spec = importlib.util.spec_from_file_location("control_package_use", INSTALL / "control-package-use.py")
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        status = subprocess.CompletedProcess([], 0, "LoadState=loaded\nActiveState=active\nMainPID=42\n"
+                                              "ExecMainStartTimestampMonotonic=500\nControlPID=0\n")
+        with patch.object(probe.subprocess, "run", return_value=status):
+            self.assertIn("PID 42 predates", probe.service_reason("ai-link-runner", 600, PACKAGE_ROOT))
+            with patch.object(Path, "read_bytes", return_value=b"python3\x00-B\x00/tmp/old\x00"):
+                self.assertIn("unrecognized", probe.service_reason("ai-link-runner", 400, PACKAGE_ROOT))
+            with patch.object(Path, "read_bytes", return_value=b"python3\x00-I\x00/usr/local/bin/ai-link\x00"):
+                self.assertIsNone(probe.service_reason("ai-link-runner", 400, PACKAGE_ROOT))
+
+
 class InstallerTests(unittest.TestCase):
     def test_the_installer_and_uninstaller_are_valid_shell(self):
         scripts = [INSTALLER, OWNER_WORKSTATION_INSTALLER, UNINSTALLER]
@@ -3734,6 +3815,66 @@ class InstallerBoundaryTransactionTests(unittest.TestCase):
         )
         self.assertNotIn("loginctl", command_log)
         self.assertNotIn("systemctl --user", command_log)
+
+    def test_retire_receipted_package_and_restore_at_removal_boundary(self):
+        _, installer = self.source_repository()
+        # Model privileged process inspection in this unprivileged fake root.
+        # The filesystem moves, archive, receipt, and EXIT trap are all real.
+        probe = installer.with_name("control-package-use.py")
+        probe.write_text('print("")\n')
+        logical = "/usr/local/lib/ai-link/ai_link"
+        old = self.root / logical.lstrip("/")
+        old.mkdir(parents=True)
+        member = old / "__init__.py"
+        member.write_bytes(b"legacy")
+        receipt = self.root / "var/lib/ai-link/install-receipt.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text(json.dumps({
+            "files": {logical + "/__init__.py": hashlib.sha256(member.read_bytes()).hexdigest()},
+            "trees": [logical],
+        }))
+        with installer.with_name("install_profile.py").open("a") as stream:
+            stream.write(f"""
+def package_use_reason(path, activation_us):
+    expected = json.loads(Path({str(receipt)!r}).read_bytes())["package_activation_us"]
+    assert activation_us == expected > 0
+    return None
+""")
+        first = self.run_installer(installer=installer)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(member.is_file(), "first package rename keeps the previous generation")
+        probe.write_text('print("ai-link-runner PID 123 predates activation")\n')
+        busy = self.run_installer(installer=installer)
+        self.assertEqual(busy.returncode, 0, busy.stderr)
+        self.assertIn("ai-link-runner PID 123", busy.stderr)
+        before = receipt.read_bytes()
+        member.write_bytes(b"drift")
+        refused = self.run_installer(installer=installer)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("retained package differs", refused.stderr)
+        self.assertEqual(before, receipt.read_bytes())
+        member.write_bytes(b"legacy")
+        probe.write_text('print("")\n')
+        optional = self.run_installer("after-retained-package-removal", installer=installer)
+        self.assertEqual(optional.returncode, 0, optional.stderr)
+        self.assertIn("optional package retirement failed", optional.stderr)
+        self.assertNotIn("restoring the previous ai-link generation", optional.stderr)
+        self.assertEqual(member.read_bytes(), b"legacy")
+        before = receipt.read_bytes()
+        self.assertIn(logical, json.loads(before)["trees"])
+
+        result = self.run_installer("after-receipt-activation", installer=installer)
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertIn("after-receipt-activation", result.stderr)
+        self.assertEqual(member.read_bytes(), b"legacy")
+        self.assertEqual(receipt.read_bytes(), before)
+        for _ in range(2):
+            result = self.run_installer(installer=installer)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(old.exists())
+            rendered = json.loads(receipt.read_bytes())
+            self.assertNotIn(logical, rendered["trees"])
+            self.assertFalse(any(path.startswith(logical + "/") for path in rendered["files"]))
 
     def test_failure_at_package_activation_restores_previous_cli_and_package(self):
         self.seed_upgrade_boundary()

@@ -36,7 +36,7 @@ from pathlib import Path
 
 # This helper also runs directly from a checkout and is loaded by tests.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from install_profile import (PACKAGE_NAMES, load_profile, mac_client_profile_dir, package_files,
+from install_profile import (PACKAGE_NAMES, load_profile, lsof_diagnostic, mac_client_profile_dir, package_files, package_use_reason,
                              source_package, source_release, stamp_python_package, stamp_worker_package)
 from linux_install_profile import PROFILE_READER_MARKER, canonical_path
 
@@ -791,6 +791,22 @@ class Transaction:
         record.phase = "old_moved"
         self._checkpoint()
         self._after_mutation()
+
+    def retire_package(self, destination: Path, activation_us: int) -> str | None:
+        self.remove(destination, kind="directory")
+        record = self.records[-1]
+        assert record.destination == destination and record.backup is not None
+        # Once renamed, no new opener of the published path can join. Recheck
+        # the very same inodes for holders that raced the pre-removal census.
+        reason = package_use_reason(record.backup, activation_us)
+        if reason:
+            # A crash either side of rename is recoverable in the planned phase:
+            # the journal admits both an existing backup and an untouched target.
+            record.phase = "planned"
+            self._checkpoint()
+            os.replace(record.backup, destination)
+            fsync_directory(destination.parent)
+        return reason
 
     @classmethod
     def _read_journal(
@@ -1706,6 +1722,70 @@ def stop_idle_relay(arguments, store: Path) -> None:
         raise Refusal("cannot prove relay idle for upgrade") from error
 
 
+def old_endpoint_process_reason(endpoint: Path) -> str | None:
+    # Bash can keep executing a retired script after its pathname is replaced.
+    # Check the actual open script inode, including inherited descriptors of
+    # subshells forked after activation. A PID's age alone cannot prove its stamp.
+    try:
+        output = subprocess.run(
+            ["/bin/ps", "-axww", "-o", "pid=,command="],
+            capture_output=True, timeout=15, check=True,
+        )
+        if not output.stdout.strip() or output.stderr.strip():
+            return "incomplete ai-link-codex-task process census"
+        for line in os.fsdecode(output.stdout).splitlines():
+            fields = line.split(None, 1)
+            if len(fields) != 2 or not fields[0].isdigit():
+                return "unreadable ai-link-codex-task process census"
+            pid, args = fields
+            command = args.split()
+            if Path(command[0]).name in {"sh", "bash", "zsh"}:
+                command = command[1:]
+                while command and command[0].startswith("-"):
+                    command = command[1:]
+            if not command or Path(command[0]).name != endpoint.name:
+                continue
+            # The installed wrapper uses Bash. fd 255 is its saved script
+            # descriptor. lsof's file selector compares device and inode.
+            script = subprocess.run(
+                ["/usr/sbin/lsof", "-nP", "-a", "-p", pid, "-d", "255", "-Fpf", str(endpoint)],
+                capture_output=True, timeout=10, check=False,
+            )
+            if (script.returncode or lsof_diagnostic(script.stderr)
+                    or script.stdout.splitlines() != [f"p{pid}".encode(), b"f255"]):
+                return f"ai-link-codex-task PID {pid} may still use the old package stamp"
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return f"cannot inspect ai-link-codex-task processes ({type(error).__name__})"
+    return None
+
+
+def retirement_evidence(directory, previous, existing_endpoint, endpoint, store, cutoff):
+    active = str(AI_LINK_PACKAGE.with_name("fleet_marshal"))
+    trees = previous.get("trees")
+    # The current wrappers are already installed. On migration or an old
+    # receipt, record this upper bound and defer retirement until a later run.
+    now_us = time.time_ns() // 1_000
+    if not isinstance(trees, list) or trees[:1] != [active]:
+        return now_us, "fleet_marshal was not the active package in the preceding receipt"
+    if str(AI_LINK_PACKAGE) not in trees:
+        return now_us, "legacy package tree was not listed in the preceding receipt"
+    if (b"ai_link_package_name=fleet_marshal" not in (existing_endpoint or b"").splitlines()
+            or previous["files"].get(str(ENDPOINT)) != digest(existing_endpoint)):
+        return now_us, "the preceding endpoint fleet_marshal stamp cannot be verified"
+    if cutoff is None:
+        return now_us, "preceding receipt lacks a valid fleet_marshal activation time"
+    try:
+        with contextlib.closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as conn:
+            for task_id, state, created_at in conn.execute(
+                "SELECT task_id, state, created_at FROM managed_bindings ORDER BY created_at"
+            ):
+                if type(created_at) is not int or created_at <= cutoff // 1_000_000:
+                    return cutoff, f"relay task_id={task_id} state={state} may predate fleet_marshal activation"
+    except sqlite3.Error as error:
+        return cutoff, f"cannot inspect relay managed_bindings ({error})"
+    return cutoff, old_endpoint_process_reason(endpoint) or package_use_reason(directory, cutoff)
+
+
 def recover_stopped_relay(arguments, journal, allowed, directories, *, authorized=None):
     transaction_tag = getattr(arguments, "install_profile", {}).get("transaction_tag", TRANSACTION_TAG)
     status, records = Transaction._read_journal(journal, allowed, directories, transaction_tag)
@@ -1713,7 +1793,16 @@ def recover_stopped_relay(arguments, journal, allowed, directories, *, authorize
     # just the key even if a busy old relay prevented us from entering bootout.
     admission_only = (len(records) == 1 and records[0].kind == "file"
                       and records[0].destination == authorized)
-    if status not in {"absent", "committed"} and not admission_only and relay_service_loaded(arguments):
+    # Cleanup of the previously inactive tree and its receipt can be undone
+    # while the fleet_marshal relay keeps serving its current generation.
+    retirement_only = (bool(records) and records[0].destination in directories
+                       and records[0].destination.name == "ai_link"
+                       and records[0].had_old and records[0].staged is None
+                       and records[0].phase in {"planned", "old_moved"}
+                       and (len(records) == 1 or
+                            (len(records) == 2 and records[1].destination == journal.parent / INSTALL_RECEIPT.name)))
+    if (status not in {"absent", "committed"} and not admission_only and not retirement_only
+            and relay_service_loaded(arguments)):
         # A previous failed bootout may have left the new relay alive. Never
         # replace its files on retry, or stop somebody's live task implicitly.
         raise Refusal("unfinished macOS install requires a stopped relay before recovery")
@@ -2427,6 +2516,24 @@ def install(arguments: argparse.Namespace) -> None:
                 ):
                     raise Refusal("macOS family relay is not ready before admission")
 
+                retained = sorted(previous_packages.keys() - {ai_link_package})
+                activation_bound = previous.get("package_activation_us")
+                trees = previous.get("trees")
+                if (not isinstance(trees, list) or trees[:1] != [str(AI_LINK_PACKAGE.with_name("fleet_marshal"))]
+                        or type(activation_bound) is not int or not 0 < activation_bound <= time.time_ns() // 1_000):
+                    activation_bound = None
+                if ai_link_package.name == "fleet_marshal" and retained:
+                    legacy = ai_link_package.with_name("ai_link")
+                    activation_bound, reason = retirement_evidence(
+                        legacy, previous, existing_endpoint, endpoint, agent_relay_store, activation_bound,
+                    )
+                    if not reason:
+                        reason = transaction.retire_package(legacy, activation_bound)
+                    if reason:
+                        print(f"retaining {legacy}: {reason}", file=sys.stderr)
+                    else:
+                        retained.remove(legacy)
+
                 # Whether first install or upgrade, externally usable admission
                 # is installed only after every artifact is complete.
                 current_authorized = safe_existing_file(
@@ -2460,12 +2567,13 @@ def install(arguments: argparse.Namespace) -> None:
                          for path, data, *_ in expected if path != authorized}
                 files.update({'/' + str(package_destinations[name].relative_to(root)):
                               hashlib.sha256(data).hexdigest() for name, data in package_data.items()})
-                retained = sorted(previous_packages.keys() - {ai_link_package})
                 for directory in retained:
                     files.update({"/" + (directory / name).relative_to(root).as_posix(): digest(data)
                                   for name, data in previous_packages[directory].items()})
                 record = {**source_identity, 'files': files,
                           'trees': ['/' + str(path.relative_to(root)) for path in [ai_link_package, *retained]]}
+                if ai_link_package.name == "fleet_marshal":
+                    record["package_activation_us"] = activation_bound or time.time_ns() // 1_000
                 if isinstance(previous, dict) and all(previous.get(k) == v for k, v in record.items()
                                                       if k != 'installed_at'):
                     receipt_data = existing_receipt

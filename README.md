@@ -58,13 +58,15 @@ Done in v0.2:
 
 - **`marshal node add`** — join a machine with one command.
 - **Any Linux VPS and Macs as nodes**, not only Linux hosts at home.
+- **Upgrade from v0.1.0 in place**, with rollback (v0.2.1) — see
+  [upgrade and rollback](ops/marshal/install/INSTALLATION.md#upgrade-and-rollback).
 
 Next:
 
 1. **More agents** beside Codex: Claude Code, Gemini, Grok, Kimi, DeepSeek.
 2. **A node on your laptop** for quick tasks next to you.
 3. **Implementation tasks on Mac nodes.**
-4. **Upgrade from v0.1.0 in place**, with rollback.
+4. **Upgrades between any later releases** (today upgrades start from v0.1.0).
 
 ## License
 

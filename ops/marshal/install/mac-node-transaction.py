@@ -15,13 +15,14 @@ import runpy
 import stat
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 REPOSITORY = HERE.parents[2]
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 
-from install_profile import PACKAGE_NAMES, PUBLIC_PACKAGE_FILES, source_package, stamp_worker_package
+from install_profile import PACKAGE_NAMES, PUBLIC_PACKAGE_FILES, package_use_reason, source_package, stamp_worker_package
 __package__ = source_package(HERE.parent).name
 __spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
 from .linux_node_catalog import MACOS_EXECUTOR as EXECUTOR, MACOS_EXECUTOR_HOME as HOME
@@ -361,14 +362,15 @@ for attempt in tasks.glob("*/attempt-*"):
     if ((attempt / "acceptance.json").is_file() and not (attempt / "meta.json").is_file()
             or (attempt / "start.ready").is_file() and not (attempt / "meta.json").is_file()
             and not (attempt / "start.failed").is_file()):
-        sys.exit(1)
+        sys.exit(f"pending attempt {attempt.parent.name}/{attempt.name}")
 """
-    if health.get("busy") is not False:
-        raise Refusal("wait for the active Mac task to finish before changing the installation")
     try:
         as_executor(sys.executable, "-IB", "-c", pending_attempts, str(STATE / "tasks"))
-    except subprocess.CalledProcessError:
-        raise Refusal("wait for the pending Mac task to finish before changing the installation") from None
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or b"").decode(errors="replace").strip()
+        raise Refusal(f"wait for the pending Mac task to finish before changing the installation: {detail}") from None
+    if health.get("busy") is not False:
+        raise Refusal("Mac worker health reports occupied capacity")
 
 
 def install(arguments):
@@ -383,10 +385,10 @@ def install(arguments):
     account = executor()
     binding, assets, package, marker = install_files(enrollment, receipt, repo, account)
     installed, old_files, old_packages = read_current()
-    marker = json_bytes({**json.loads(marker), "active_package": PACKAGE.name, "retained_packages": {
-        name: {file: digest(data) for file, data in tree.items()}
-        for name, tree in old_packages.items() if name != PACKAGE.name
-    }})
+    retained = {name: {file: digest(data) for file, data in tree.items()}
+                for name, tree in old_packages.items() if name != PACKAGE.name}
+    cleanup = (installed is not None and installed.get("active_package") == PACKAGE.name == "fleet_marshal"
+               and "ai_link" in retained)
     if installed is not None and installed["binding"] != binding:
         raise Refusal("existing installation binds a different Mac node, executor, project or key")
     prepare_inputs(repo)
@@ -395,7 +397,8 @@ def install(arguments):
     loaded = launch("print", check=False)
     exact = (installed is not None and old_files == assets and old_packages.get(PACKAGE.name) == package
              and installed.get("active_package", "ai_link") == PACKAGE.name)
-    if exact and loaded and already_authorized:
+    ready = exact and loaded and already_authorized
+    if ready and not cleanup:
         print("Named Mac is already installed.")
         return
     if loaded and installed is None:
@@ -406,19 +409,51 @@ def install(arguments):
         if already_authorized:
             key_update("remove", line)
             key_changed = True
-        if installed is not None:
+        if ready:
+            # Admission is closed. A busy worker postpones an optional cleanup.
+            try:
+                check_idle()
+            except (OSError, ValueError, Refusal, subprocess.SubprocessError) as error:
+                print(f"Retaining ai_link: {error}", file=sys.stderr)
+                key_update("add", line)
+                return
+        elif installed is not None:
             check_idle()
-        if loaded:
+        if loaded and not ready:
             launch("bootout")
             stopped = True
+        activation_us = (installed.get("package_activation_us") if installed and
+                         installed.get("active_package") == PACKAGE.name else None)
+        if type(activation_us) is not int or not 0 < activation_us <= time.time_ns() // 1_000:
+            activation_us = None
+        if cleanup:
+            old = RUNTIME / "ai_link"
+            if activation_us is not None:
+                reason = package_use_reason(old, activation_us)
+            else:
+                reason = "preceding receipt lacks a valid fleet_marshal activation time"
+            if not reason:
+                reason = transaction.retire_package(old, activation_us)
+                if not reason:
+                    del retained["ai_link"]
+            if reason:
+                print(f"Retaining {old}: {reason}", file=sys.stderr)
         if old_packages.get(PACKAGE.name) != package:
             transaction.activate(transaction.stage_package(PACKAGE, package, 0, 0), PACKAGE, kind="directory")
-        for path, data in {**assets, MARKER: marker}.items():
+        for path, data in assets.items():
             if read_file(path, 0, 0, mode(path)) != data:
                 transaction.activate(transaction.stage(path, data, 0, 0, mode(path)), path)
-        check_idle()
-        launch("bootstrap")
-        started = True
+        fields = {**json.loads(marker), "active_package": PACKAGE.name, "retained_packages": retained}
+        if PACKAGE.name == "fleet_marshal":
+            fields["package_activation_us"] = activation_us or time.time_ns() // 1_000
+        marker = json_bytes(fields)
+        if read_file(MARKER, 0, 0, mode(MARKER)) != marker:
+            transaction.activate(transaction.stage(MARKER, marker, 0, 0, mode(MARKER)), MARKER)
+        if not ready:
+            check_idle()
+        if not loaded or stopped:
+            launch("bootstrap")
+            started = True
         if not launch("print", check=False):
             raise Refusal("launchd did not load the Mac recovery job")
         key_update("add", line)

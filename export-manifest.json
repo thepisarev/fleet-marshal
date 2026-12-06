@@ -134,7 +134,7 @@
     {
       "path": "ops/marshal/README.md",
       "mode": "0644",
-      "sha256": "919f11cfd8de7308ae13780eb104447c06956008d03fd04084fe89f5841b9233"
+      "sha256": "392102c1cb61db4ef77149ed0f8e4812990d75c036146f702daf3d715a8121e4"
     },
     {
       "path": "ops/marshal/SECURITY.md",
@@ -229,7 +229,7 @@
     {
       "path": "ops/marshal/bin/marshal",
       "mode": "0755",
-      "sha256": "c2b7541c9a431d841d00984c146ff1ce87ebe1d9f1b72d46830073f7515cc619"
+      "sha256": "cfef7ee5ffb4bd1696a9088ec774c04bf9965a95ef974a33ea6fc545b2b063e2"
     },
     {
       "path": "ops/marshal/bin/marshal-local-agent",
@@ -674,7 +674,7 @@
     {
       "path": "ops/marshal/install/INSTALLATION.md",
       "mode": "0644",
-      "sha256": "d7ee2fe875e6dab147509cdf308e2df9e51e99da4eb4d348379d5f1ab70a7096"
+      "sha256": "d5173d876732aa8bc4012223714c19530ce9dbebc0e8ba80fb860444ca7cf2ed"
     },
     {
       "path": "ops/marshal/install/ai-link-blob.service",
@@ -799,7 +799,7 @@
     {
       "path": "ops/marshal/install/clean-install-smoke.sh",
       "mode": "0755",
-      "sha256": "d7a5aae6390ddd30473c0a0382a1603c8b21297654010c8b077c28b8f051ecb6"
+      "sha256": "4acf13391b9e2653a2d607852eee83c9b2b88510be79bda9f5328a62a50418ae"
     },
     {
       "path": "ops/marshal/install/com.ai-link.agent-relay.plist",
@@ -810,6 +810,11 @@
       "path": "ops/marshal/install/control-backup.py",
       "mode": "0644",
       "sha256": "583c370c83fa0bb79df8d924a1bdb82f628e696cee9133709c962d11005b29cc"
+    },
+    {
+      "path": "ops/marshal/install/control-package-use.py",
+      "mode": "0644",
+      "sha256": "4c729ba2f5f0b4fe368cb8491a15dd1721085300dd2e669bbc8cfb3b212190ad"
     },
     {
       "path": "ops/marshal/install/controld.py",
@@ -849,7 +854,7 @@
     {
       "path": "ops/marshal/install/install-ai-link-control",
       "mode": "0755",
-      "sha256": "23a32662bd320c6ca325fe61d13bfc16c9e56758e347de6fd7101c5a76a8dc55"
+      "sha256": "679d0d0556c31c405d8455a8ca0367064a31d5c743628a555017f8ff7547041a"
     },
     {
       "path": "ops/marshal/install/install-ai-link-coordinator",
@@ -879,7 +884,7 @@
     {
       "path": "ops/marshal/install/install_profile.py",
       "mode": "0644",
-      "sha256": "618a34692eb744d9fdafdc983162706bf88554342deb7a5509c5bc4d1712d70d"
+      "sha256": "09205dbcffc1bb48b166d0b854f95f662414e5ec08a0a69ff85206b337603f92"
     },
     {
       "path": "ops/marshal/install/inventory-examples/builtin-lanes.json",
@@ -909,7 +914,7 @@
     {
       "path": "ops/marshal/install/linux-endpoint-transaction.py",
       "mode": "0755",
-      "sha256": "5e12f96bc34e85e609d5288b36f81a1d4a94dba27b64a93963de3f54c1101cb0"
+      "sha256": "3925364bc3f8ee246ed9119deb2882c9657a52d0d815a8916bae82284402f445"
     },
     {
       "path": "ops/marshal/install/linux-node-install.example.json",
@@ -954,7 +959,7 @@
     {
       "path": "ops/marshal/install/mac-node-transaction.py",
       "mode": "0644",
-      "sha256": "96aa8a85fb62dab00877030685542e2d0b1eeb6f984c8192b9c1fb5c99e28bbc"
+      "sha256": "208e08903cdee28405f0e33b8cbc1ce1b3f63b359c6162c22f0cdaa977333ec3"
     },
     {
       "path": "ops/marshal/install/mac-node.example.json",
@@ -970,6 +975,11 @@
       "path": "ops/marshal/install/marshal_node_add.py",
       "mode": "0755",
       "sha256": "023558601d62df5504125237cfe79f1ae2a0510f819447c043afa8ff981052af"
+    },
+    {
+      "path": "ops/marshal/install/marshal_upgrade.py",
+      "mode": "0644",
+      "sha256": "d4fbc13783ffbe3382a70423fa695cb1ed9bad008d3a822904a90c9e90d170f8"
     },
     {
       "path": "ops/marshal/install/node-conformance.py",
@@ -1004,7 +1014,7 @@
     {
       "path": "ops/marshal/install/pro-endpoint-transaction.py",
       "mode": "0755",
-      "sha256": "44773a051ef3e60701d0be01c08050d53f1851671586ed7e6465e42fb55089c9"
+      "sha256": "8c83292b3e60d2bc2abc3cacc238717ecc86664adab2b878190a874bcebb76a3"
     },
     {
       "path": "ops/marshal/install/retain-install-rollback.py",
@@ -1054,7 +1064,7 @@
     {
       "path": "ops/marshal/install/verify-ai-link-control.py",
       "mode": "0755",
-      "sha256": "75c96e9545447266e23034000c8f2a04570c2c117d52995ac1860da8ab69992d"
+      "sha256": "f5765bf7f2b86b98ca0465d7741ee350514bd763be8677c7853c28163691b521"
     },
     {
       "path": "ops/marshal/install/verify-ai-link-linux-node.py",
@@ -1644,7 +1654,7 @@
     {
       "path": "ops/marshal/tests/test_control_plane.py",
       "mode": "0644",
-      "sha256": "f079ec28d796656a9c9be872e52ed6fc630af2d5d7e52adcc2134c2c9df37fc8"
+      "sha256": "2e329159aaf83838625bf7601277c25aab23f1523d835d18f1283baba03862fe"
     },
     {
       "path": "ops/marshal/tests/test_control_projection_cache.py",
@@ -1764,7 +1774,7 @@
     {
       "path": "ops/marshal/tests/test_install_verification.py",
       "mode": "0644",
-      "sha256": "60d61527da980cb8737e92e3a8cee5755d234861eada73bce58e4bd465da2850"
+      "sha256": "8900cd5440100eca0cb748d9fe1221a69afb7a8d0a4d1629b44de357aad8a818"
     },
     {
       "path": "ops/marshal/tests/test_inventory_agents.py",
@@ -1849,7 +1859,7 @@
     {
       "path": "ops/marshal/tests/test_mac_node_install.py",
       "mode": "0644",
-      "sha256": "7680d7314123be7b92072d206a7de2640757a8c9839c57cf8ee38c28acbaff8f"
+      "sha256": "0cb7269756208dedd4684c41cc0831cf6256d73b32c712ea04e6bc60906add32"
     },
     {
       "path": "ops/marshal/tests/test_managed_pg_smoke.py",
@@ -1885,6 +1895,11 @@
       "path": "ops/marshal/tests/test_marshal_node_add_transaction.py",
       "mode": "0644",
       "sha256": "fef3ae2ea14e90fc98f58f74562ece51a2a946e8a7669d32224a6156b080c38a"
+    },
+    {
+      "path": "ops/marshal/tests/test_marshal_upgrade.py",
+      "mode": "0644",
+      "sha256": "5e763837c6b6315eb83714498adc37e4bdaaa96e912510457958497b7a5c7750"
     },
     {
       "path": "ops/marshal/tests/test_memory.py",
@@ -1955,6 +1970,11 @@
       "path": "ops/marshal/tests/test_ownerd.py",
       "mode": "0644",
       "sha256": "8e936853d01b1e6c5151a3e1d155211a29e994d8806e4c350dca3562b323828e"
+    },
+    {
+      "path": "ops/marshal/tests/test_package_use.py",
+      "mode": "0644",
+      "sha256": "dac64ec461cc4c3106f90d50fcab946d4df1282979d1ef0c5070eb1c388d3712"
     },
     {
       "path": "ops/marshal/tests/test_pg_test.py",

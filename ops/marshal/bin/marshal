@@ -50,6 +50,12 @@ def main(args):
             print("Fleet Marshal: run ops/marshal/bin/marshal install from the release checkout.", file=sys.stderr)
             return 78
         os.execv(sys.executable, [sys.executable, "-B", str(installer), *args[1:]])
+    if args and args[0] in {"upgrade", "rollback"}:
+        maintenance = package_dir / "install" / "marshal_upgrade.py"
+        if not maintenance.is_file():
+            print("Fleet Marshal: run this command from the new release checkout.", file=sys.stderr)
+            return 78
+        os.execv(sys.executable, [sys.executable, "-B", str(maintenance), *args])
     cli = bin_dir / "ai-link"
     alink = bin_dir / "alink"
     if (package_dir / PACKAGE_NAME).is_dir():
