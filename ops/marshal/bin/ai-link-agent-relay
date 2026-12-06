@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Purpose-limited endpoint client for the root-owned family relay.
+
+This helper cannot reach the coordinator and owns no key.  It can only reserve one exact
+managed launch, bind that reservation to a stopped provider process, or release
+it.  The endpoint's already-verified signed start capability is rechecked by
+the root relay for every operation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import errno
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# The installer binds this standalone program to its package generation.
+PACKAGE_NAME = "fleet_marshal"
+if PACKAGE_NAME not in ("ai_link", "fleet_marshal"):
+    raise ImportError(f"unsupported relay package name: {PACKAGE_NAME}")
+_source_root = Path(__file__).resolve().parent.parent
+if _source_root.name == "libexec":
+    _source_root = _source_root.parent / "lib/ai-link"
+elif not (_source_root / PACKAGE_NAME).is_dir():
+    _source_root = Path("/usr/local/lib/ai-link")
+_package_dir = _source_root / PACKAGE_NAME
+if _package_dir.is_symlink() or not (_package_dir / "__init__.py").is_file():
+    raise ImportError(f"missing physical relay package: {_package_dir}")
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(_source_root))
+
+if PACKAGE_NAME == "ai_link":
+    from ai_link.agent_protocol import MAX_RESPONSE_BYTES
+    from ai_link.errors import AiLinkError, UnavailableError
+    from ai_link.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES
+    from ai_link.util import TASK_ID_RE, canonical_json, sha256
+else:
+    from fleet_marshal.agent_protocol import MAX_RESPONSE_BYTES
+    from fleet_marshal.errors import AiLinkError, UnavailableError
+    from fleet_marshal.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES
+    from fleet_marshal.util import TASK_ID_RE, canonical_json, sha256
+
+
+DEFAULT_SOCKET = Path("/usr/local/var/run/ai-link-agent/register.sock")
+MAX_LAUNCH_BYTES = 1024 * 1024
+
+
+def registration(
+    operation: str,
+    *,
+    endpoint_capability: str,
+    project: str,
+    task_id: str,
+    attempt: int,
+    payload_sha256: str,
+    write: bool,
+    read_only_base: str | None = None,
+    execution_profile: str = "packet-review",
+    launch: bytes | None = None,
+    provider_pid: int | None = None,
+    provider_start: str | None = None,
+) -> bytes:
+    if operation not in {"admit", "bind", "release"}:
+        raise AiLinkError("unknown relay registration operation")
+    if (
+        not endpoint_capability
+        or len(endpoint_capability) > 8192
+        or not project
+        or len(project) > 64
+        or not TASK_ID_RE.fullmatch(task_id)
+        or isinstance(attempt, bool)
+        or not 1 <= attempt <= 5
+        or len(payload_sha256) != 64
+        or (
+            read_only_base is not None
+            and (
+                len(read_only_base) != 40
+                or any(character not in "0123456789abcdef" for character in read_only_base)
+            )
+        )
+        or (write and read_only_base is not None)
+        or execution_profile not in PROFILES
+        or (execution_profile in WRITE_PROFILES and not write)
+        or (execution_profile in READ_PROFILES and (write or read_only_base is None))
+    ):
+        raise AiLinkError("relay registration arguments are malformed")
+    value: dict[str, Any] = {
+        "schema_version": 1,
+        "op": operation,
+        "endpoint_capability": endpoint_capability,
+        "project": project,
+        "task_id": task_id,
+        "attempt": attempt,
+        "payload_sha256": payload_sha256,
+        "write": bool(write),
+        "read_only_base": read_only_base,
+    }
+    # Packet-review is the historical wire default.  Carry only non-default
+    # profiles so a rolling endpoint/relay upgrade remains compatible while
+    # the root relay still reconstructs the exact signed start operands.
+    if execution_profile != "packet-review":
+        value["execution_profile"] = execution_profile
+    if operation == "admit":
+        if not launch or len(launch) > MAX_LAUNCH_BYTES or sha256(launch) != payload_sha256:
+            raise AiLinkError("managed launch bytes differ from the endpoint payload")
+        value["launch"] = base64.b64encode(launch).decode("ascii")
+    elif operation == "bind":
+        if (
+            isinstance(provider_pid, bool)
+            or not isinstance(provider_pid, int)
+            or provider_pid < 1
+            or not isinstance(provider_start, str)
+            or len(provider_start) != 64
+        ):
+            raise AiLinkError("provider process binding is malformed")
+        value["provider_pid"] = provider_pid
+        value["provider_start"] = provider_start
+    return canonical_json(value) + b"\n"
+
+
+def call(socket_path: Path, frame: bytes) -> dict[str, Any]:
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    deadline = time.monotonic() + 30
+    def remaining_timeout() -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("registration deadline expired")
+        connection.settimeout(remaining)
+    try:
+        remaining_timeout()
+        connection.connect(str(socket_path))
+        remaining_timeout()
+        connection.sendall(frame)
+        remaining_timeout()
+        try:
+            connection.shutdown(socket.SHUT_WR)
+        except OSError as error:
+            if error.errno not in {getattr(errno, "ENOTCONN", 57), errno.EPIPE}:
+                raise
+        result = bytearray()
+        while len(result) <= MAX_RESPONSE_BYTES:
+            remaining_timeout()
+            chunk = connection.recv(min(65536, MAX_RESPONSE_BYTES + 1 - len(result)))
+            if not chunk:
+                break
+            result.extend(chunk)
+            if b"\n" in chunk:
+                line, trailing = bytes(result).split(b"\n", 1)
+                if trailing:
+                    raise AiLinkError("root relay response has trailing bytes")
+                result = bytearray(line)
+                break
+    except (OSError, socket.timeout) as error:
+        if isinstance(error, socket.timeout) or error.errno in {
+            errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT, errno.ENOENT, errno.EPIPE,
+        }:
+            raise UnavailableError("root family relay is temporarily unavailable") from error
+        raise AiLinkError("root family relay is unavailable") from error
+    finally:
+        connection.close()
+    if not result or len(result) > MAX_RESPONSE_BYTES:
+        raise AiLinkError("root family relay response is absent or oversized")
+    try:
+        value = json.loads(bytes(result).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise AiLinkError("root family relay response is not JSON") from error
+    if not isinstance(value, dict) or not isinstance(value.get("ok"), bool):
+        raise AiLinkError("root family relay response has no status")
+    if not value["ok"]:
+        if value.get("error") == "root relay temporarily unavailable":
+            raise UnavailableError(value["error"])
+        raise AiLinkError(str(value.get("error") or "root family relay refused request"))
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
+    subparsers = parser.add_subparsers(dest="operation", required=True)
+    for name in ("admit", "filter", "bind", "release"):
+        child = subparsers.add_parser(name)
+        child.add_argument("--endpoint-capability", required=True)
+        child.add_argument("--project", required=True)
+        child.add_argument("--task-id", required=True)
+        child.add_argument("--attempt", required=True, type=int)
+        child.add_argument("--payload-sha256", required=True)
+        child.add_argument("--write", action="store_true")
+        child.add_argument("--read-only-base")
+        child.add_argument(
+            "--execution-profile",
+            choices=PROFILES,
+            default="packet-review",
+        )
+        if name == "filter":
+            child.add_argument("--kind-fd", required=True, type=int)
+        if name == "bind":
+            child.add_argument("--provider-pid", required=True, type=int)
+            child.add_argument("--provider-start", required=True)
+    args = parser.parse_args(argv)
+    try:
+        launch = None
+        if args.operation in {"admit", "filter"}:
+            launch = sys.stdin.buffer.read(MAX_LAUNCH_BYTES + 1)
+        if args.operation == "filter":
+            if not launch or len(launch) > MAX_LAUNCH_BYTES or sha256(launch) != args.payload_sha256:
+                raise AiLinkError("start bytes differ from the endpoint payload")
+            try:
+                classified = json.loads(launch.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                classified = None
+            managed = isinstance(classified, dict) and classified.get("kind") == "ai-link-managed-launch"
+            if not managed:
+                if args.kind_fd != 3:
+                    raise AiLinkError("endpoint kind descriptor is not fixed")
+                os.write(args.kind_fd, b"legacy\n")
+                sys.stdout.buffer.write(launch)
+                return 0
+            operation = "admit"
+        else:
+            operation = args.operation
+        response = call(
+            args.socket,
+            registration(
+                operation,
+                endpoint_capability=args.endpoint_capability,
+                project=args.project,
+                task_id=args.task_id,
+                attempt=args.attempt,
+                payload_sha256=args.payload_sha256,
+                write=args.write,
+                read_only_base=args.read_only_base,
+                execution_profile=args.execution_profile,
+                launch=launch,
+                provider_pid=getattr(args, "provider_pid", None),
+                provider_start=getattr(args, "provider_start", None),
+            ),
+        )
+        if args.operation in {"admit", "filter"}:
+            try:
+                prompt = base64.b64decode(response["prompt"].encode("ascii"), validate=True)
+            except (KeyError, AttributeError, UnicodeEncodeError, ValueError) as error:
+                raise AiLinkError("root relay returned malformed managed prompt") from error
+            if sha256(prompt) != response.get("prompt_sha256"):
+                raise AiLinkError("root relay managed prompt hash differs")
+            if args.operation == "filter":
+                if args.kind_fd != 3:
+                    raise AiLinkError("endpoint kind descriptor is not fixed")
+                os.write(args.kind_fd, b"managed\n")
+            sys.stdout.buffer.write(prompt)
+        elif args.operation == "bind":
+            print(response["socket"])
+        return 0
+    except AiLinkError as error:
+        print(f"ai-link-agent-relay: {error}", file=sys.stderr)
+        return error.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

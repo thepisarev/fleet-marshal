@@ -107,6 +107,12 @@ agent_relay_register_socket=/usr/local/var/run/ai-link-agent/register.sock
 agent_relay_managed_root=/usr/local/var/run/ai-link-agent/tasks
 agent_relay_socket=""
 ai_link_package_root=/usr/local/lib/ai-link
+ai_link_package_name=fleet_marshal
+case "$ai_link_package_name" in
+  ai_link|fleet_marshal) ;;
+  *) echo "unsupported AI-Link package name: $ai_link_package_name" >&2; exit 78 ;;
+esac
+export AI_LINK_PACKAGE_NAME="$ai_link_package_name"
 ai_link_package_owner_uid=0
 # Enabled only after the control/relay live protocol has been deployed. Existing
 # processes remain exec; the bounded finalizer deliberately remains one-shot.
@@ -367,7 +373,8 @@ def store(data):
 def probe():
     import subprocess
     sys.path.insert(0, package)
-    from ai_link.app_server import CodexAppServer
+    from importlib import import_module
+    CodexAppServer = import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".app_server").CodexAppServer
 
     # 1 = complete catalog lacks the model; 2 = check failed, caller can retry.
     for attempt in range(3):
@@ -567,8 +574,10 @@ values = [line[len(prefix):] for line in header.split(b"\n") if line.startswith(
 if not delimiter or len(values) != 1:
     sys.exit(0)
 sys.path.insert(0, os.environ["AI_LINK_PACKAGE_ROOT"])
-from ai_link import AiLinkError
-from ai_link.util import MAX_SCOPE_ENTRIES, relative_path_entry
+from importlib import import_module
+AiLinkError = import_module(os.environ["AI_LINK_PACKAGE_NAME"]).AiLinkError
+util = import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".util")
+MAX_SCOPE_ENTRIES, relative_path_entry = util.MAX_SCOPE_ENTRIES, util.relative_path_entry
 
 value = values[0]
 paths = value.split(b", ")
@@ -845,7 +854,7 @@ PY
 }
 
 record_managed_launch() {
-  /usr/bin/python3 -I "$ai_link_package_root/ai_link/codex_records.py" managed-launch "$@"
+  /usr/bin/python3 -I "$ai_link_package_root/$ai_link_package_name/codex_records.py" managed-launch "$@"
 }
 
 remove_managed_launch_files() {
@@ -1490,7 +1499,7 @@ start_worker_cleanup() {
   elif [[ "$endpoint_platform" == darwin && -n "${AI_LINK_PRO_CAPACITY_RECORD:-}" ]]; then
     # The same bounded cleanup also applies during coordinator/initial waiting,
     # when this attempt deliberately holds no pool slot.
-    /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from ai_link.pro_codex_capacity import ProCapacity; ProCapacity().cleanup_unleased()' \
+    /usr/bin/python3 -I -c 'import importlib, os, sys; sys.path.insert(0, sys.argv[1]); importlib.import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".pro_codex_capacity").ProCapacity().cleanup_unleased()' \
       "$ai_link_package_root" || echo "unleased provider cleanup unproven; preserving recorded identities" >&2
   elif [[ -n "${capacity_lease:-}" ]]; then
     "$capacity_helper" release "$capacity_lease" "$capacity_owner" "$$" \
@@ -1698,9 +1707,9 @@ if live_input == "true" and relay_socket:
     # The supervisor keeps this PID and process group. The managed relay binds
     # it before SIGCONT, and Codex remains its child in the same cancellation
     # group. No new listener or service is introduced.
-    bootstrap = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module(\"ai_link.live_supervisor\", run_name=\"__main__\", alter_sys=True)"
+    bootstrap = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module(sys.argv.pop(1) + \".live_supervisor\", run_name=\"__main__\", alter_sys=True)"
     os.execve("/usr/bin/python3", ["/usr/bin/python3", "-I", "-c", bootstrap,
-        package_root, codex, workdir, sandbox, model, final, task_id, relay_socket, agents_enabled], env)
+        package_root, os.environ["AI_LINK_PACKAGE_NAME"], codex, workdir, sandbox, model, final, task_id, relay_socket, agents_enabled], env)
 argv = [
     "/usr/bin/nice", "-n", "5", codex, "exec",
     "--ignore-user-config", "--skip-git-repo-check", "--color", "never",
@@ -2067,7 +2076,8 @@ package_root = os.environ.get("AI_LINK_PACKAGE_ROOT")
 if not package_root:
     raise RuntimeError("AI-Link package binding is absent")
 sys.path.insert(0, package_root)
-from ai_link.resultfile import MAX_CHANGED_PATHS
+from importlib import import_module
+MAX_CHANGED_PATHS = import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".resultfile").MAX_CHANGED_PATHS
 
 tree, base, expected_branch, packet_path, directory, target, task = sys.argv[1:8]
 
@@ -3060,7 +3070,8 @@ package_root = os.environ.get("AI_LINK_PACKAGE_ROOT")
 if not package_root:
     raise RuntimeError("AI-Link package binding is absent")
 sys.path.insert(0, package_root)
-from ai_link.resultfile import MAX_CHANGED_PATHS
+from importlib import import_module
+MAX_CHANGED_PATHS = import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".resultfile").MAX_CHANGED_PATHS
 (state_path, acceptance_path, target, task, project, attempt, payload, result_rc,
  started, finished, disposition, directory, host) = sys.argv[1:]
 with open(state_path, encoding="utf-8") as handle: state = json.load(handle)
@@ -3339,11 +3350,11 @@ def check_package():
     if not root_text or not Path(root_text).is_absolute() or not owner_text.isdigit():
         raise SystemExit("AI-Link package binding is malformed")
     root = Path(root_text)
-    package = root / "ai_link"
+    package = root / os.environ["AI_LINK_PACKAGE_NAME"]
     module = package / "resultfile.py"
     expected_uid = int(owner_text)
     for path, kind in ((root, "directory"), (package, "directory"), (module, "file"),
-                       (package / "codex_records.py", "file"),
+                       (package / "__init__.py", "file"), (package / "codex_records.py", "file"),
                        (package / "provider_watchdog.py", "file")):
         try:
             info = path.lstat()
@@ -3356,7 +3367,8 @@ def check_package():
         if kind == "file" and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
             raise SystemExit(f"AI-Link package {path.name} is not one regular file")
     sys.path.insert(0, str(root))
-    from ai_link.resultfile import MAX_CHANGED_PATHS
+    from importlib import import_module
+    MAX_CHANGED_PATHS = import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".resultfile").MAX_CHANGED_PATHS
     if MAX_CHANGED_PATHS != 4096:
         raise SystemExit("AI-Link changed-path contract is incompatible")
 
@@ -3736,7 +3748,7 @@ stop_bound_provider() {
 }
 
 live_progress_delay() {
-  /usr/bin/python3 -I "$ai_link_package_root/ai_link/provider_watchdog.py" delay "$1" "$2"
+  /usr/bin/python3 -I "$ai_link_package_root/$ai_link_package_name/provider_watchdog.py" delay "$1" "$2"
 }
 
 watch_provider_timer() {
@@ -3744,7 +3756,7 @@ watch_provider_timer() {
   # uses a cancellable sleep child. Neither holds Python at rest. A Darwin
   # host without /bin/ksh must not fall back to rotating sleep children:
   # it keeps one persistent Python timer instead.
-  local helper="$ai_link_package_root/ai_link/provider_watchdog.py" timer_shell=/bin/bash
+  local helper="$ai_link_package_root/$ai_link_package_name/provider_watchdog.py" timer_shell=/bin/bash
   if [[ "$endpoint_platform" == darwin ]]; then
     [[ -x /bin/ksh ]] || exec /usr/bin/python3 -I "$helper" watch "$@"
     timer_shell=/bin/ksh
@@ -3944,7 +3956,8 @@ package_root = os.environ.get("AI_LINK_PACKAGE_ROOT")
 if not package_root:
     raise RuntimeError("AI-Link package binding is absent")
 sys.path.insert(0, package_root)
-from ai_link.resultfile import MAX_CHANGED_PATHS
+from importlib import import_module
+MAX_CHANGED_PATHS = import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".resultfile").MAX_CHANGED_PATHS
 (target, directory, task, project, attempt, payload, token, mode, now, base,
  preserved, recovery_sha, host, state_path) = sys.argv[1:]
 def load(path, default):
@@ -5999,7 +6012,7 @@ PY
         fi
       fi
       tmp="$directory/.meta.json.tmp"
-      /usr/bin/python3 -I "$ai_link_package_root/ai_link/codex_records.py" readonly-meta \
+      /usr/bin/python3 -I "$ai_link_package_root/$ai_link_package_name/codex_records.py" readonly-meta \
         "$directory" "$tmp" "$task" "$project_name" "$attempt" "$payload_sha" \
         "$acceptance_token" "$mode" "$rc" "$started" "$finished" "${reported_host:-$(hostname -s)}" "$execution_profile" "$model"
       if claim_terminal "$directory" result; then
@@ -6199,10 +6212,11 @@ PY
     fi
     if [[ "$expire_attempts" == true ]]; then
       /usr/bin/python3 -I - "$ai_link_package_root" "$tasks/$task" "$attempt" "$cleanup_claims" <<'PY_GENERATIONS' || die "retaining attempt with an unconfirmed result transfer" 69
-import json, sys
+import json, os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from ai_link.pro_retention import check_transfers
+from importlib import import_module
+check_transfers = import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".pro_retention").check_transfers
 check_transfers(Path(sys.argv[2]), int(sys.argv[3]), json.loads(sys.argv[4])["expire_attempts"])
 PY_GENERATIONS
     fi
@@ -6677,10 +6691,11 @@ PY_CLEANED_MARKER
     identity_retained=true
     if [[ "$expire_attempts" == true ]]; then
       /usr/bin/python3 -I - "$ai_link_package_root" "$tasks" "$task" "$attempt" <<'PY_EXPIRE' || die "attempt retention incomplete; exact retry is safe" 70
-import sys
+import os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from ai_link.pro_retention import expire_attempts
+from importlib import import_module
+expire_attempts = import_module(os.environ["AI_LINK_PACKAGE_NAME"] + ".pro_retention").expire_attempts
 expire_attempts(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
 PY_EXPIRE
       identity_retained=false

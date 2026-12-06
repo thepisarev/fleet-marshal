@@ -42,6 +42,8 @@ class LaunchLimitsTests(unittest.TestCase):
             # Real tasks cross this whitelist before launch_codex_session.
             # Testing only the latter would miss lost explicit host settings.
             detached_env = self.detached_environment()
+        # The detached wrapper exports its installed package before launch.
+        detached_env["AI_LINK_PACKAGE_NAME"] = "fleet_marshal"
         with patch.dict(os.environ, detached_env, clear=True), \
                 patch("os.path.isdir", return_value=False), \
                 patch("os.execve", side_effect=Launched) as launch:
@@ -72,7 +74,13 @@ class LaunchLimitsTests(unittest.TestCase):
                     _, argv, env = self.cli_launch(live=live, overrides=overrides)
                     self.assertEqual({key: env[key] for key in overrides}, overrides)
                     if live:
-                        self.assertIn("ai_link.live_supervisor", " ".join(argv))
+                        self.assertEqual(argv[:3], ["/usr/bin/python3", "-I", "-c"])
+                        with patch.object(sys, "argv", ["-c", *argv[4:]]), \
+                                patch.object(sys, "path", []), patch("runpy.run_module") as run:
+                            exec(argv[3], {})
+                            self.assertEqual(sys.path[0], "/usr/local/lib/ai-link")
+                            self.assertEqual(sys.argv[1], "/fixture/codex")
+                            run.assert_called_once_with("fleet_marshal.live_supervisor", run_name="__main__", alter_sys=True)
                     else:
                         self.assertIn("agents.max_concurrent_threads_per_session=5", argv)
 

@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Fleet Marshal CLI. `marshal run "TASK" [OPTIONS]` delegates to Codex."""
+
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from itertools import takewhile
+from importlib.machinery import ModuleSpec
+from pathlib import Path
+
+
+# Bound to the same release as this executable, even while both trees exist.
+PACKAGE_NAME = "fleet_marshal"
+if PACKAGE_NAME not in ("ai_link", "fleet_marshal"):
+    raise ImportError(f"unsupported package name: {PACKAGE_NAME}")
+__package__ = PACKAGE_NAME
+__spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
+
+MODEL_SELECTORS = {
+    "--astra", "--sol", "--sol61", "--astra6", "--terra",
+    "--luna", "--sol6", "--terra56",
+}
+TASK_ID = re.compile(r"task-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def relay_output(source, destination, public_text):
+    # Decode once per line so split pipe writes cannot expose part of a name.
+    # Preserve bytes outside UTF-8 and the original line endings.
+    with source:
+        try:
+            with os.fdopen(os.dup(destination.fileno()), "wb") as output:
+                for line in source:
+                    text = line.decode("utf-8", "surrogateescape")
+                    output.write(public_text(text).encode("utf-8", "surrogateescape"))
+                    output.flush()
+        except BrokenPipeError:
+            pass
+
+
+def main(args):
+    bin_dir = Path(__file__).resolve().parent
+    package_dir = bin_dir.parent
+    if args and args[0] == "install":
+        installer = package_dir / "install" / "marshal_install.py"
+        if not installer.is_file():
+            print("Fleet Marshal: run ops/marshal/bin/marshal install from the release checkout.", file=sys.stderr)
+            return 78
+        os.execv(sys.executable, [sys.executable, "-B", str(installer), *args[1:]])
+    cli = bin_dir / "ai-link"
+    alink = bin_dir / "alink"
+    if (package_dir / PACKAGE_NAME).is_dir():
+        # Checkout, owner workstation, or the standalone release.
+        sys.path.insert(0, str(package_dir))
+        if not cli.is_file():
+            cli = package_dir / "ai-link"
+    else:
+        sys.path.insert(0, "/usr/local/lib/ai-link")
+    if bin_dir == Path("/usr/local/bin"):
+        alink = Path("/usr/local/lib/ai-link/alink")
+
+    if (Path(sys.path[0]) / PACKAGE_NAME).is_symlink():
+        raise ImportError(f"symlinked package: {PACKAGE_NAME}")
+    sys.dont_write_bytecode = True
+    from .marshal_output import public_text
+
+    if len(args) >= 2 and args[0] == "node":
+        options = {
+            token.partition("=")[0]
+            for token in takewhile(lambda token: token != "--", args[2:])
+        }
+        if args[1] == "add" and (
+            "--host" in options or (len(args) == 4 and args[-1] in ("--help", "-h"))
+        ):
+            from .node_add import main as node_add
+
+            return node_add(args[1:])
+        if args[1] == "list" and args[2:] in ([], ["--json"]):
+            from .config import OWNER_WORKSTATION_MARKER
+            from .linux_node_catalog import catalog_installed
+            from .node_add import CONFIG, main as node_add
+
+            if not OWNER_WORKSTATION_MARKER.is_file() and (CONFIG.is_file() or catalog_installed()):
+                return node_add(args[1:])
+
+    output_is_pipe = stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
+    environment = {
+        **os.environ,
+        "AI_LINK_CLI_NAME": "marshal",
+        "AI_LINK_MARSHAL_OUTPUT": "pipe" if output_is_pipe else "stream",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+    }
+    command = [str(cli), *args]
+    if len(args) >= 2 and args[0] == "run":
+        task = args[1]
+        # Keep the scheduler's run-by-ID spelling and its option-first form.
+        options = takewhile(lambda token: token != "--", args[2:])
+        if task in MODEL_SELECTORS or (
+            not task.startswith("-")
+            and (not TASK_ID.fullmatch(task) or any(token in MODEL_SELECTORS for token in options))
+        ):
+            command = [str(alink), "delegate", "codex", *args[1:]]
+
+    try:
+        with subprocess.Popen(
+            command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as child, ThreadPoolExecutor(max_workers=2) as outputs:
+            def forward_signal(signum, frame):
+                child.send_signal(signum)
+
+            previous = {
+                signum: signal.signal(signum, forward_signal)
+                for signum in (signal.SIGHUP, signal.SIGTERM)
+            }
+            try:
+                stdout = outputs.submit(relay_output, child.stdout, sys.stdout, public_text)
+                stderr = outputs.submit(relay_output, child.stderr, sys.stderr, public_text)
+                status = child.wait()
+                stdout.result()
+                stderr.result()
+            finally:
+                for signum, handler in previous.items():
+                    signal.signal(signum, handler)
+    except OSError as error:
+        print(public_text(f"Fleet Marshal: {error}"), file=sys.stderr)
+        return 74
+    if status < 0:
+        signum = -status
+        if signal.getsignal(signum) != signal.SIG_DFL:
+            signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+        return 128 + signum
+    return status
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None

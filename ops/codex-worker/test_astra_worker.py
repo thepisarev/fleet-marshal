@@ -19,7 +19,7 @@ PRIVATE_SKILLS_INSTALLER = os.environ.get("AI_LINK_PRIVATE_SKILLS_INSTALLER")
 PRIVATE_WORKER_ADAPTER = os.environ.get("AI_LINK_PRIVATE_WORKER_ADAPTER")
 PRIVATE_WORKER_NODE = os.environ.get("AI_LINK_PRIVATE_WORKER_NODE", "mac-node")
 REVIEW_EXEC = ROOT / "codex-review-exec"
-INSTALL = REPO / "ops/ai-link/install"
+INSTALL = REPO / "ops/marshal/install"
 
 
 def read(name: str) -> str:
@@ -320,7 +320,7 @@ class WorkerTextContractTests(unittest.TestCase):
                                  "the rendered ai-link copy is verified by the installer, not by hash")
 
     def test_manifest_installs_one_root_owned_admission_helper(self) -> None:
-        manifest = REPO / "ops/ai-link/install/ai-link-endpoints.manifest.tsv"
+        manifest = REPO / "ops/marshal/install/ai-link-endpoints.manifest.tsv"
         if not manifest.is_file():
             self.skipTest("requires the endpoint install manifest")
         rows = [line.split("\t") for line in manifest.read_text(encoding="utf-8").splitlines()]
@@ -372,7 +372,7 @@ class PrivateClaudeSkillsInstallerTests(unittest.TestCase):
         self.assertIn("will be overwritten", result.stderr)
         installed = (self.home / ".claude/skills/ai-link/SKILL.md").read_text(encoding="utf-8")
         frontmatter = (self.skills / "ai-link/FRONTMATTER.md").read_text(encoding="utf-8")
-        source = (REPO / "ops/ai-link/skills/ai-link/SKILL.md").read_text(encoding="utf-8")
+        source = (REPO / "ops/marshal/skills/marshal/SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(installed.startswith(frontmatter))
         self.assertIn("проверить diff, план, расследование или код", installed)
         self.assertNotIn("Delegate durable work between Codex", installed)

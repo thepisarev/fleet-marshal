@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Purpose-limited stdio MCP bridge for a managed AI-Link task family.
+
+The provider gets no bearer and no general shell.  This process inherits only
+the task id and reaches the local, server-bound family socket; controld still
+authorizes its kernel process ancestry.  No owner/raw-ledger/network verb is
+represented here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from importlib.machinery import ModuleSpec
+from pathlib import Path
+
+# Bound to the same release as this executable, even while both trees exist.
+PACKAGE_NAME = "fleet_marshal"
+if PACKAGE_NAME not in ("ai_link", "fleet_marshal"):
+    raise ImportError(f"unsupported package name: {PACKAGE_NAME}")
+__package__ = PACKAGE_NAME
+__spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
+
+for package_root in (
+    Path("/usr/local/lib/ai-link"),
+    Path(__file__).resolve().parent.parent,
+):
+    if (package_root / PACKAGE_NAME).is_symlink():
+        raise ImportError(f"symlinked package: {package_root / PACKAGE_NAME}")
+    if (package_root / PACKAGE_NAME).is_dir():
+        sys.path.insert(0, str(package_root))
+        break
+
+from .agent_client import AgentClient  # noqa: E402
+from .agent_protocol import new_request_id  # noqa: E402
+from .errors import AiLinkError  # noqa: E402
+from .investigator import MODEL_PROFILES, READ_PROFILES, WRITE_PROFILES  # noqa: E402
+from .util import TASK_ID_RE, canonical_json, sha256  # noqa: E402
+
+
+MAX_LINE_BYTES = 1024 * 1024
+TOOLS = {
+    "evidence": {
+        "description": "Read one bounded, root-policy allowlisted live or database fact for an investigator task.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "required": ["operation", "target"],
+            "properties": {
+                "operation": {"type": "string", "enum": ["health", "service", "network", "database"]},
+                "target": {"type": "string", "minLength": 1, "maxLength": 64},
+                "query": {"type": "string", "minLength": 1, "maxLength": 16384},
+            },
+        },
+    },
+    "evidence_fetch": {
+        "description": "Fetch one bounded evidence body already recorded for this exact task attempt.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "required": ["receipt_id"],
+            "properties": {"receipt_id": {"type": "string", "minLength": 3, "maxLength": 64}},
+        },
+    },
+    "consult": {
+        "description": (
+            "Ask Claude, Codex, or Grok to review/answer within this exact task "
+            "family. Name the files in `scope` whenever the question is about "
+            "code: a Codex consultation with a scope reads exactly those paths "
+            "at the exact base commit, and without one the question travels "
+            "alone and can only be answered from its own text."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["target_agent", "question"],
+            "properties": {
+                "target_agent": {"type": "string", "enum": ["claude", "codex", "grok"]},
+                "question": {"type": "string", "minLength": 1, "maxLength": 524288},
+                "mode": {"type": "string", "enum": ["ask", "review"]},
+                "scope": {"type": "array", "maxItems": 64, "items": {"type": "string"}},
+                "execution_profile": {
+                    "type": "string", "enum": ["packet-review", *sorted(READ_PROFILES)],
+                },
+                "dedupe_key": {"type": "string", "minLength": 1, "maxLength": 256},
+                "parent_task_id": {"type": "string", "pattern": TASK_ID_RE.pattern},
+            },
+        },
+    },
+    "delegate_codex": {
+        "description": "Delegate scoped repository implementation to the isolated Codex lane.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["implementation"],
+            "properties": {
+                "implementation": {"type": "string", "minLength": 1, "maxLength": 524288},
+                "execution_profile": {"type": "string", "enum": ["packet-review", *sorted(WRITE_PROFILES - {"spark-apply-v1"})]},
+                "scope": {"type": "array", "maxItems": 64, "items": {"type": "string"}},
+                "dedupe_key": {"type": "string", "minLength": 1, "maxLength": 256},
+                "parent_task_id": {"type": "string", "pattern": TASK_ID_RE.pattern},
+            },
+        },
+    },
+    "children": {
+        "description": "List descendants visible within this exact task family.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "properties": {"recursive": {"type": "boolean"}},
+        },
+    },
+    "status": {
+        "description": "Read a task status within this exact task family.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "properties": {"task_id": {"type": "string"}},
+        },
+    },
+    "result": {
+        "description": "Read a persisted task result within this exact task family.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                "task_id": {"type": "string"}, "result_id": {"type": "string"},
+            },
+        },
+    },
+    "artifacts": {
+        "description": "List persisted artifacts for a task result within this family.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                "task_id": {"type": "string"}, "result_id": {"type": "string"},
+            },
+        },
+    },
+    "artifact": {
+        "description": "Read one bounded persisted artifact from this task family.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "required": ["path"],
+            "properties": {
+                "task_id": {"type": "string"}, "result_id": {"type": "string"},
+                "path": {"type": "string", "minLength": 1, "maxLength": 1024},
+            },
+        },
+    },
+    "accept_result": {
+        "description": "Acknowledge an exact descendant result only after its answer and needed artifacts have been saved; cleanup may then remove artifact bytes.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "required": ["task_id", "result_id"],
+            "properties": {
+                "task_id": {"type": "string", "pattern": TASK_ID_RE.pattern},
+                "result_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
+        },
+    },
+    "submit_result": {
+        "description": "Submit this managed read-only provider's structured final result through the trusted family boundary.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "required": ["status", "report"],
+            "properties": {
+                "status": {"type": "string", "enum": ["completed", "failed", "question"]},
+                "report": {"type": "string", "minLength": 1, "maxLength": 524288},
+                "exit_code": {"type": "integer"},
+                "questions": {"type": "array", "maxItems": 16, "items": {"type": "object"}},
+                "tests": {"type": "array", "maxItems": 128, "items": {"type": "object"}},
+            },
+        },
+    },
+}
+
+
+def _error(identifier, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": identifier, "error": {"code": code, "message": message}}
+
+
+def _result(identifier, value) -> dict:
+    return {"jsonrpc": "2.0", "id": identifier, "result": value}
+
+
+def _text(value: dict) -> dict:
+    return {"content": [{"type": "text", "text": canonical_json(value).decode("utf-8")}]}
+
+
+def _task_id(arguments: dict) -> str:
+    task_id = arguments.get("task_id") or os.environ.get("AI_LINK_TASK_ID")
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
+        raise AiLinkError("managed family tool has no valid task binding")
+    return task_id
+
+
+def _client() -> AgentClient:
+    socket_path = os.environ.get("AI_LINK_AGENT_SOCKET", "/run/ai-link/agent.sock")
+    path = Path(socket_path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise AiLinkError("managed family socket path is unsafe")
+    return AgentClient(socket_path=path, server_bound=True)
+
+
+def _call_tool(name: str, arguments: dict) -> dict:
+    if name not in TOOLS or not isinstance(arguments, dict):
+        raise AiLinkError("unknown or malformed managed family tool call")
+    client = _client()
+    if name == "evidence":
+        if set(arguments) - {"operation", "target", "query"}:
+            raise AiLinkError("evidence has unknown fields")
+        operation, target = arguments.get("operation"), arguments.get("target")
+        if operation not in {"health", "service", "network", "database"}:
+            raise AiLinkError("evidence operation is unsupported")
+        if not isinstance(target, str) or not target or len(target.encode()) > 64:
+            raise AiLinkError("evidence target is malformed")
+        query = arguments.get("query")
+        if query is not None and (not isinstance(query, str) or len(query.encode()) > 16 * 1024):
+            raise AiLinkError("evidence query is malformed")
+        return client.call("evidence", {"task_id": _task_id({}), "operation": operation,
+                                        "target": target, "query": query})
+    if name == "evidence_fetch":
+        if set(arguments) != {"receipt_id"} or not isinstance(arguments.get("receipt_id"), str):
+            raise AiLinkError("evidence fetch has malformed fields")
+        return client.call("evidence_fetch", {"receipt_id": arguments["receipt_id"]})
+    if name == "submit_result":
+        allowed = {"status", "report", "exit_code", "questions", "tests"}
+        if set(arguments) - allowed:
+            raise AiLinkError("submit_result has unknown fields")
+        request = dict(arguments)
+        environment_task = os.environ.get("AI_LINK_TASK_ID")
+        if environment_task is not None:
+            # Managed/new ordinary sessions retain an explicit anchor.  A
+            # pre-upgrade ordinary interactive session has none: omission is deliberate
+            # so the server must derive the one task from its PID-bound claim.
+            request["task_id"] = _task_id({})
+        request.setdefault("exit_code", 0 if arguments.get("status") == "completed" else 1)
+        request.setdefault("questions", [])
+        request.setdefault("tests", [])
+        return client.call("provider_result", request)
+    binding = _task_id(arguments)
+    if name in {"consult", "delegate_codex"}:
+        if "task_id" in arguments:
+            raise AiLinkError("submission task binding is server-managed")
+        parent = arguments.get("parent_task_id", binding)
+        if not isinstance(parent, str) or not TASK_ID_RE.fullmatch(parent):
+            raise AiLinkError("submission parent_task_id is malformed")
+        if name == "consult":
+            allowed = {
+                "target_agent", "question", "mode", "execution_profile", "scope", "dedupe_key",
+                "parent_task_id",
+            }
+            if set(arguments) - allowed:
+                raise AiLinkError("consult has unknown fields")
+            target = arguments.get("target_agent")
+            prompt = arguments.get("question")
+            mode = arguments.get("mode", "review")
+            execution_profile = arguments.get("execution_profile", "packet-review")
+            if target not in {"claude", "codex", "grok"} or mode not in {"ask", "review"}:
+                raise AiLinkError("consult target or mode is unsupported")
+        else:
+            allowed = {"implementation", "scope", "dedupe_key", "parent_task_id", "execution_profile"}
+            if set(arguments) - allowed:
+                raise AiLinkError("delegate_codex has unknown fields")
+            target, prompt, mode = "codex", arguments.get("implementation"), "implement"
+            execution_profile = arguments.get("execution_profile", "sol62-apply-v1" if arguments.get("scope") else "packet-review")
+        if not isinstance(prompt, str) or not prompt or len(prompt.encode("utf-8")) > 512 * 1024:
+            raise AiLinkError("managed family prompt is empty or oversized")
+        scope = arguments.get("scope")
+        if scope is not None and (
+            not isinstance(scope, list) or len(scope) > 64
+            or any(not isinstance(item, str) or not item for item in scope)
+        ):
+            raise AiLinkError("managed family scope is malformed")
+        normalized_scope = sorted(set(scope)) if scope is not None else None
+        if (
+            name == "consult"
+            and target == "codex"
+            and normalized_scope
+            and "execution_profile" not in arguments
+        ):
+            # A question about code that cannot read the code is answerable
+            # only from its own text. The read-only profile needs an exact
+            # scope, so it is chosen exactly when one was named.
+            execution_profile = "sol62-investigate-v1"
+        dedupe = arguments.get("dedupe_key")
+        if dedupe is None:
+            identity = {
+                "authority": binding, "parent": parent, "mode": mode,
+                "target": target, "prompt": prompt, "scope": normalized_scope,
+            }
+            if execution_profile in {"astra-investigate-v1", "astra-apply-v1", *MODEL_PROFILES}:
+                identity["execution_profile"] = execution_profile
+            dedupe = "mcp-" + sha256(canonical_json(identity))[:48]
+        intent = {
+            "mode": mode, "target_agent": target, "prompt": prompt,
+            "dedupe_key": dedupe, "parent_task_id": parent, "standing_root": False,
+        }
+        if execution_profile != "packet-review":
+            intent["execution_profile"] = execution_profile
+        if normalized_scope is not None:
+            intent["scope"] = normalized_scope
+        request_id = new_request_id()
+        return client.call(
+            "submit_prepared", {"intent": intent, "request_id": request_id},
+            request_id=request_id,
+        )
+    allowed = {"task_id", "result_id"}
+    operation = {
+        "children": "children", "status": "family_status", "result": "family_result",
+        "artifacts": "family_artifacts", "artifact": "family_artifact",
+        "accept_result": "family_accept_result",
+    }[name]
+    if name == "children":
+        allowed = {"recursive"}
+        if set(arguments) - allowed:
+            raise AiLinkError("children has unknown fields")
+        request = {"task_id": binding, "recursive": bool(arguments.get("recursive", True))}
+    else:
+        if name == "artifact":
+            allowed.add("path")
+        if name == "accept_result" and set(arguments) != {"task_id", "result_id"}:
+            raise AiLinkError("accept_result requires an exact task and result id")
+        if set(arguments) - allowed:
+            raise AiLinkError(f"{name} has unknown fields")
+        request = {"task_id": _task_id(arguments)}
+        for key in ("result_id", "path"):
+            if arguments.get(key) is not None:
+                request[key] = arguments[key]
+    return client.call(operation, request)
+
+
+def handle(message: dict) -> dict | None:
+    identifier = message.get("id")
+    method = message.get("method")
+    if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+        return _error(identifier, -32600, "invalid request")
+    if identifier is None:
+        return None
+    if method == "initialize":
+        return _result(identifier, {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "ai-link-family", "version": "1"},
+        })
+    if method == "ping":
+        return _result(identifier, {})
+    if method == "tools/list":
+        return _result(identifier, {"tools": [{"name": name, **spec} for name, spec in TOOLS.items()]})
+    if method == "tools/call":
+        params = message.get("params")
+        if not isinstance(params, dict):
+            return _error(identifier, -32602, "invalid tool parameters")
+        try:
+            return _result(identifier, _text(_call_tool(str(params.get("name")), params.get("arguments", {}))))
+        except (AiLinkError, OSError, ValueError) as error:
+            return _result(identifier, {
+                "isError": True,
+                "content": [{"type": "text", "text": str(error)}],
+            })
+    return _error(identifier, -32601, "method not found")
+
+
+def main() -> int:
+    while True:
+        raw = sys.stdin.buffer.readline(MAX_LINE_BYTES + 1)
+        if not raw:
+            return 0
+        if len(raw) > MAX_LINE_BYTES or not raw.endswith(b"\n"):
+            return 65
+        try:
+            message = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            response = _error(None, -32700, "parse error")
+        else:
+            if not isinstance(message, dict):
+                response = _error(None, -32600, "invalid request")
+            else:
+                response = handle(message)
+        if response is not None:
+            sys.stdout.buffer.write(canonical_json(response) + b"\n")
+            sys.stdout.buffer.flush()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

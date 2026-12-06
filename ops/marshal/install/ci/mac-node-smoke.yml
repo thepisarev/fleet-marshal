@@ -1,0 +1,28 @@
+name: Mac node smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac-node:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run isolated Mac node smoke
+        run: ops/marshal/install/mac-node-smoke.sh --log-dir "$RUNNER_TEMP/mac-node-smoke"
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-node-smoke-logs
+          path: ${{ runner.temp }}/mac-node-smoke
+          if-no-files-found: ignore

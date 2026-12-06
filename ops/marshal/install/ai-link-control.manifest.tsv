@@ -1,0 +1,112 @@
+# ai-link control plane deployment manifest.
+# Read-only map of what install-ai-link-control creates. Every row is checked by
+# verify-ai-link-control.py; a missing target, a wrong owner or a wrong mode is a
+# deployment failure, not a warning.
+# A default uninstall preserves every account and /var/lib root below. The
+# exact full inverse is uninstall-ai-link-control --purge-data --remove-account;
+# it fails non-zero if any split-role principal or group remains.
+#
+# kind	path	owner	group	mode	notes
+account	ai-link-control	-	-	-	system user, no login shell, no password, no home login
+account	ai-link-runner	-	-	-	the scheduler; role runner, never owner
+account	ai-link-owner	-	-	-	locked password plus restricted forced-command key; /bin/sh is required for sshd to invoke that command
+account	ai-link-agent	-	-	-	locked password, matching private primary group and forced command for family-scoped agent frames; never owner/raw broker
+account	marshal-grok	-	-	-	locked no-login coordinator Grok provider; persistent supplementary family group only, no raw control/blob/owner authority
+account	marshal-claude	-	-	-	locked no-login managed coordinator Claude provider; persistent supplementary family group only, no manual standing/raw control/blob/owner authority or user manager
+group	ai-link-control-client	-	-	-	fresh authority/scheduler-only group for raw control.sock; no provider UID and no stale legacy grant
+group	ai-link	-	-	-	CAS client group only; blobd also enforces exact peer UID roles
+dir	/var/lib/ai-link	ai-link-control	ai-link-control	0751	private authority state root; search-only others permits exact shared node-log access while DB/WAL/SHM modes remain private
+file	/var/lib/ai-link/control.sqlite3	ai-link-control	ai-link-control	0600	authority store; its DB/WAL/SHM generation inherits the private service group, never a client group
+dir	/var/lib/ai-link/backups	ai-link-control	ai-link-control	0700	backup copies stay in the private authority group
+dir	/var/lib/ai-link/reports	ai-link-control	ai-link-control	0700	model usage reports written locally by ai-link-model-report.timer
+dir	/var/lib/ai-link/blobstore	ai-link-control	ai-link-control	0700	immutable CAS root; only blobd may write it
+dir	/var/lib/ai-link-runner	ai-link-runner	ai-link-runner	0700	runner private home; default uninstall preserves it, full purge removes it
+dir	/var/lib/ai-link-memory-publications	root	root	0755	stable read-only memory publication parent; neither runner nor Claude can replace a persisted path
+dir	/var/lib/ai-link-base-spool	root	ai-link-runner	0750	transient exact Git packs; root writes, runner reads final 0640 inodes, explicit capability cleanup removes task payloads
+dir	/var/lib/ai-link-review-contexts	root	ai-link-control	0750	generation-scoped exact-base review contexts; broker-submit results are control-owned, with explicit legacy provider-file leaves accepted only for fail-closed rolling migration
+dir	/var/lib/ai-link-owner	ai-link-owner	ai-link-owner	0700	owner private home containing keys and receipts; default uninstall preserves it, full purge removes it
+dir	/var/lib/ai-link-agent	ai-link-agent	ai-link-agent	0700	purpose-limited forced-command home; contains no owner key or task ledger
+dir	/var/lib/ai-link-agent/.ssh	ai-link-agent	ai-link-agent	0700	dedicated Mac node outbound public principal; no provider key reuse
+dir	/home/marshal-grok	marshal-grok	marshal-grok	0700	dedicated provider home; model authentication is provisioned externally and never copied by AI-Link
+dir	/home/marshal-grok/worktrees	marshal-grok	marshal-grok	0700	parent for root-created exact-base read-only Grok contexts
+dir	/home/marshal-grok/worktrees/ai-link-review	marshal-grok	marshal-grok	0700	managed Grok review worktrees only; no inherited implementation lane
+dir	/home/marshal-managed-claude	marshal-claude	marshal-claude	0700	dedicated managed provider home; Claude CLI/auth is provisioned externally and never copied, generated or read by AI-Link
+dir	/home/marshal-managed-claude/worktrees	marshal-claude	marshal-claude	0700	parent for root-created isolated managed Claude task worktrees; ordinary manual provider remains under marshal-agent
+file	/var/lib/ai-link-agent/.ssh/authorized_keys	ai-link-agent	ai-link-agent	0600	one forced family gateway entry; public key only, no owner operation
+dir	/var/lib/ai-link-owner/rpc	ai-link-owner	ai-link-owner	0700	durable exact request receipts survive lost SSH replies
+dir	/var/lib/ai-link-owner/backend-rpc	ai-link-owner	ai-link-owner	0700	central request claims and replies survive service or SSH failure
+dir	/var/lib/ai-link-owner/client	ai-link-owner	ai-link-owner	0700	private non-authoritative client cache; canonical state remains in the broker
+dir	/run/ai-link	ai-link-control	ai-link-control-client	0751	search-only shared socket parent; each endpoint inode enforces its distinct role group and providers cannot list siblings
+socket	/run/ai-link/control.sock	ai-link-control	ai-link-control-client	0660	raw authority/scheduler surface on a fresh group; stale provider credentials grant nothing
+socket	/run/ai-link/agent.sock	ai-link-control	ai-link-agent	0660	purpose-limited standing-root/descendant/family surface; no raw ledger or owner operations
+socket	/run/ai-link/owner.sock	ai-link-owner	ai-link-owner	0600	only the forced gateway UID reaches central owner semantics
+file	/usr/local/lib/ai-link/install_profile.py	root	root	0644	secure deployment profile reader
+file	/usr/local/lib/ai-link/controld.py	root	root	0755	broker service code
+file	/usr/local/lib/ai-link/blobd.py	root	root	0755	private AF_UNIX content-addressed blob daemon
+file	/usr/local/lib/ai-link/ownerd.py	root	root	0755	central owner RPC semantics; no project, SSH or provider credentials
+file	/usr/local/bin/ai-link	root	root	0755	scheduler CLI entry point used by ai-link-runner.service; distinct from the proposal-only agent copy
+file	/usr/local/bin/marshal	root	root	0755	Fleet Marshal entry point alongside the scheduler CLI
+file	/usr/local/lib/ai-link/alink	root	root	0755	delegation helper for the system Fleet Marshal command
+file	/usr/local/bin/ai-link-remote	root	root	0755	runner-visible remote binary; sudoes to the no-argv Mac node transport and never uses the agent home PATH
+file	/usr/local/libexec/ai-link/ai-link-model-report	root	root	0755	local report of result runs by model and lane, read from the control store
+file	/usr/local/libexec/ai-link/ai-link-owner-gateway	root	root	0755	forced SSH command; verifies signed bounded owner frames and forwards to the central backend
+file	/usr/local/libexec/ai-link/ai-link-agent-gateway	root	root	0755	forced SSH command; canonical family frames only, forwarded to the distinct agent socket
+file	/usr/local/libexec/ai-link/ai-link-family-mcp	root	root	0755	managed providers get family consult/delegate/read and ordinary manual provider gets exact result-only submit through server-bound agent.sock; no shell, bearer, owner or raw ledger
+file	/usr/local/libexec/ai-link/ai-link-owner-keygen	root	root	0755	one-shot owner-only helper creates ingress.key without printing secret bytes
+dir	/usr/local/lib/ai-link/fleet_marshal	root	root	0755	the validation rules the service enforces; root-owned so an executor cannot change them
+file	/etc/systemd/system/ai-link-control.service	root	root	0644	broker unit
+file	/etc/systemd/system/ai-link-model-report.service	root	root	0644	model usage report unit
+file	/etc/systemd/system/ai-link-model-report.timer	root	root	0644	model usage report timer (daily; the script itself thins to weekly)
+file	/etc/systemd/system/ai-link-runner.service	root	root	0644	scheduler unit; installed disabled because it runs --executor live
+file	/etc/systemd/system/ai-link-blob.service	root	root	0644	CAS service isolated from owner and runner UIDs
+file	/etc/systemd/system/ai-link-blob.socket	root	root	0644	private socket activation; no TCP listener
+file	/etc/systemd/system/ai-link-owner.service	root	root	0644	central owner backend restricted to AF_UNIX and the broker
+file	/etc/systemd/system/ai-link-owner.socket	root	root	0644	0600 systemd-created owner socket; no shared runtime-directory write grant
+file	/usr/lib/tmpfiles.d/ai-link.conf	root	root	0644	single cold-boot lifetime and owner for the shared AF_UNIX socket directory
+file	/etc/ai-link/config.json	root	marshal-agent	0640	Claude agent-only config; kernel-session-bound family socket, no provider bearer path or raw broker
+file	/etc/ai-link/runner.json	root	ai-link-runner	0640	runner-only config selects its writable private cache and broker, never owner RPC
+file	/etc/ai-link/roles.json	root	ai-link-control	0640	control-only raw role map; clients are authorized by peer UID and never read this file
+file	/etc/ai-link/registry.json	root	root	0644	canonical repository map and root-owned remote-agent policy; contains no credential
+optional-file	/etc/ai-link/served-lanes.json	root	root	0644	local list of lanes served by the runner; required if supplied by the coordinator profile
+dir	/etc/ai-link	root	root	0755	searchable config parent; sensitive children keep private owner/group modes and agents read only their config plus public registry
+file	/etc/ai-link/agent-capability.key	ai-link-control	ai-link-control	0600	coordinator-only MAC authority for family-scoped session claims; never copied to coordinator/Mac node agents
+dir	/etc/ai-link/remote-signing-keys	ai-link-control	ai-link-control	0700	per-host Ed25519 private keys; generated locally and never readable by runner
+file	/etc/ai-link/remote-signing-keys/mac-node.ed25519	ai-link-control	ai-link-control	0600	Mac node capability signing key; private bytes never leave coordinator control
+file	/etc/ai-link/remote-signing-keys/linux-node.ed25519	ai-link-control	ai-link-control	0600	Linux node capability signing key; private bytes never leave coordinator control
+dir	/etc/ai-link/remote-authority-public	root	root	0755	public-only SSHSIG verifier exports; safe to copy to their exact endpoint host
+file	/etc/ai-link/remote-authority-public/mac-node.allowed_signers	root	root	0644	Mac node public verifier identity derived from the control-only private key
+file	/etc/ai-link/remote-authority-public/linux-node.allowed_signers	root	root	0644	Linux node public verifier identity derived from the distinct control-only private key
+file	/etc/sudoers.d/ai-link-runner	root	root	0440	one root-owned capability broker helper, no arguments; validated with visudo -c
+file	/home/marshal-agent/.agents/skills/ai-link/SKILL.md	marshal-agent	marshal-agent	0644	inherited-delegation Claude skill; contains no owner key or raw authority store
+dir	/home/marshal-agent/.local/share/ai-link-agent	marshal-agent	marshal-agent	0700	private bounded client cache for standing-root capability claims; no ledger
+dir	/var/lib/ai-link-owner/.ssh	ai-link-owner	ai-link-owner	0700	the one key that may deliver an owner decision
+file	/var/lib/ai-link-owner/.ssh/authorized_keys	ai-link-owner	ai-link-owner	0600	one forced command, one key; edited by the owner after install
+optional-file	/var/lib/ai-link-owner/ingress.key	ai-link-owner	ai-link-owner	0400	owner intent MAC key; generated by the owner after installation, never by the installer
+dir	/var/lib/ai-link-runner/state/memory-snapshots	ai-link-runner	marshal-agent	2750	setgid read-only snapshot tree shared only with the agent account
+dir	/var/lib/ai-link-runner/state	ai-link-runner	ai-link-runner	0700	runner-private writable cache selected by root-owned runner config
+optional-file	/etc/ai-link/inventory.json	root	ai-link	0644	activated node inventory generation; absent means the legacy lane table is the running generation
+optional-file	/etc/ai-link/node-identity-floor.json	root	ai-link	0644	monotonic node, instance and route history paired with every activated inventory generation
+optional-file	/etc/ai-link/inventory-activation.json	root	ai-link	0644	bounded crash-recovery journal for the floor-before-live inventory cutover; normally absent
+optional-dir	/etc/ai-link/inventory.d	root	root	0755	retained inventory generations; rollback selects an exact retained artifact and never reconstructs one
+optional-file	/var/lib/ai-link/authority.json	ai-link-control	ai-link-control	0600	which control plane this is and which epoch it serves; a restore fences it before serving
+file	/usr/local/lib/ai-link/stage-inventory.py	root	root	0755	stage/validate/activate/rollback one inventory generation; touches no service, key or database
+file	/usr/local/lib/ai-link/node-conformance.py	root	root	0755	fail-closed node acceptance report; unattested live checks are pending, never passing
+file	/var/lib/ai-link/nodes.jsonl	ai-link-control	ai-link-control-client	0640	one lifecycle log; controld is the sole writer, ownerd and runner receive shared-group read access only
+file	/var/lib/ai-link/nodes.lock	ai-link-control	ai-link-control	0600	private controld serialization lock; claims and node mutations acquire it only after the task authority lock
+file	/etc/ai-link/deployment.json	root	ai-link-control	0640	exact host IDs and family principal names for the broker
+optional-file	/etc/ai-link/coordinator-install.json	root	root	0600	coordinator installation profile inferred and retained by center-upgrade
+optional-dir	/etc/ai-link/center-upgrade	root	root	0755	protected coordinator extension selected during a legacy transition
+optional-file	/etc/ai-link/center-upgrade/coordinator-extension.sh	root	root	0644	protected local copy of the coordinator extension
+optional-file	/etc/ai-link/center-upgrade/coordinator.sudoers	root	root	0644	reviewed extension's sudoers template
+optional-file	/etc/ai-link/center-upgrade/coordinator-extension.manifest.tsv	root	root	0644	deployment contracts for the selected extension
+optional-file	/etc/ai-link/center-upgrade/coordinator-extension.endpoints.tsv	root	root	0644	endpoint hashes for the selected extension
+optional-file	/etc/ai-link/linux-nodes.json	root	root	0644	installed Linux node catalog containing transport coordinates and credential paths
+# Both standalone and handoff coordinators install the same enrollment and transport helpers.
+# named_linux_nodes file	/usr/local/lib/ai-link/marshal_node_add.py	root	root	0755	fixed no-argv coordinator enrollment helper invoked by the administrator
+# named_linux_nodes file	/usr/local/libexec/ai-link/ai-link-linux-node-transport	root	root	0755	no-argv capability and online admission check for the Linux transport
+# named_linux_nodes file	/usr/local/libexec/ai-link/ai-link-linux-node-ssh	root	root	0755	fixed SSH gate for the Linux Codex forced command
+# named_linux_nodes file	/usr/local/libexec/ai-link/node_profile.py	root	root	0644	protected configuration reader used by installed transport and SSH gate
+# The installer enables these rows when the profile includes linux_node.
+# linux_node dir	/etc/ai-link/transports	root	root	0755	administrator-controlled profiles for installed SSH transports
+# linux_node file	/etc/ai-link/transports/ai-link-linux-node-transport.json	root	root	0600	pinned Linux capability route rendered from the coordinator installation profile
+# linux_node file	/etc/ai-link/transports/ai-link-linux-node-ssh.json	root	root	0600	pinned SSH target, identity and host pin paths rendered from the coordinator installation profile

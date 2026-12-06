@@ -1,0 +1,1830 @@
+#!/usr/bin/env bash
+# load_coordinator_profile evaluates the validated coordinator profile assignments.
+# shellcheck disable=SC2154
+# Install the ai-link control plane on coordinator.
+#
+# Creates a locked system account that owns the task authority, so the executor
+# user can ask the broker to append an event but cannot rewrite the store. That
+# is the difference between an audit trail and an authority; see SECURITY.md.
+#
+# Idempotent: running it twice converges rather than failing. It never creates a
+# task, never rewrites an existing authority/CAS store, and never removes data.
+# A running scheduler is gracefully restarted only after a complete staged
+# generation validates; any failed health/manifest check restores the old one.
+#
+#   sudo ops/marshal/install/install-ai-link-control [--dry-run] [--executor USER]
+set -Eeuo pipefail
+
+service_user=ai-link-control
+service_group=ai-link-control
+client_group=ai-link-control-client
+blob_group=ai-link
+# The two identities the role map names. They exist so that "runner" and "owner"
+# are different principals at the kernel level, not two intentions of one UID.
+runner_user=ai-link-runner
+runner_group=ai-link-runner
+owner_user=ai-link-owner
+owner_group=ai-link-owner
+# Purpose-limited SSH principal for Mac node/coordinator agent-family frames. It is not the
+# owner ingress account and its private counterpart is never generated here.
+agent_gateway_user=ai-link-agent
+agent_gateway_group=ai-link-agent
+# Dedicated coordinator Grok provider. It is locked/no-login and receives only the
+# persistent purpose-limited family group, never raw control/blob/owner groups.
+grok_user=marshal-grok
+grok_group=marshal-grok
+# Dedicated managed Claude provider. Ordinary the configured account remains the configured account; inherited
+# AI-Link launches use this locked/no-login identity and never its user manager.
+managed_claude_user=marshal-claude
+managed_claude_group=marshal-claude
+state_dir=/var/lib/ai-link
+runner_state=/var/lib/ai-link-runner/state
+runtime_dir=/run/ai-link
+lib_dir=/usr/local/lib/ai-link
+libexec_dir=/usr/local/libexec/ai-link
+config_dir=/etc/ai-link
+signing_dir="$config_dir/remote-signing-keys"
+public_signers_dir="$config_dir/remote-authority-public"
+agent_capability_key="$config_dir/agent-capability.key"
+unit_dir=/etc/systemd/system
+tmpfiles_dir=/usr/lib/tmpfiles.d
+sudoers_file=/etc/sudoers.d/ai-link-runner
+ai_link_bin=/usr/local/bin/ai-link
+marshal_bin=/usr/local/bin/marshal
+remote_bin=/usr/local/bin/ai-link-remote
+backup_bin=/usr/local/sbin/ai-link-backup
+# Keep production bytes distinct from the physical activation root used only
+# by the fake-root transaction harness. Installed configs must never capture a
+# temporary test prefix.
+state_dir_logical=$state_dir
+runner_state_logical=$runner_state
+runtime_dir_logical=$runtime_dir
+config_dir_logical=$config_dir
+executor_user=marshal-agent
+mac_agent_public_key=
+#: The group of the account that owns the Claude sessions and checkouts.
+agent_group=marshal-agent
+profile_file=
+requested_executor=
+dry_run=0
+allow_divergent_source=0
+test_root_prefix=
+test_command_dir=
+test_mode=0
+verified_archive_commit=
+verified_archive_previous=
+center_checkpoint=
+center_authority_started=0
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+package_root="$(cd "$here/.." && pwd)"
+repo_root="$(cd "$package_root/../.." && pwd)"
+
+while (( $# )); do
+  case "$1" in
+    --profile) profile_file="${2:?--profile needs a file}"; shift 2 ;;
+    --dry-run) dry_run=1; shift ;;
+    --allow-divergent-source) allow_divergent_source=1; shift ;;
+    --verified-archive-commit) verified_archive_commit="${2:?missing archive commit}"; shift 2 ;;
+    --verified-archive-previous) verified_archive_previous="${2:?missing prior archive commit}"; shift 2 ;;
+    --center-checkpoint) center_checkpoint="${2:?missing center backup directory}"; shift 2 ;;
+    --executor) requested_executor="${2:?--executor needs a user}"; shift 2 ;;
+    --mac-agent-public-key|--pro-agent-public-key)
+      mac_agent_public_key="${2:?--mac-agent-public-key needs a file}"
+      shift 2
+      ;;
+    --test-root) test_root_prefix="${2:?--test-root needs a directory}"; shift 2 ;;
+    --test-command-dir)
+      test_command_dir="${2:?--test-command-dir needs a directory}"
+      shift 2
+      ;;
+    *) echo "unknown option: $1" >&2; exit 64 ;;
+  esac
+done
+# A live-coordinator upgrade hands this installer a checkpoint directory; the
+# installation that performs such upgrades supplies the hook that proves and
+# records the stopped authority. Without the hook the option is refused.
+checkpoint_hook="$here/private/upgrade-checkpoint"
+if [[ -n "$center_checkpoint" && ! -f "$checkpoint_hook" ]]; then
+  echo "--center-checkpoint needs this installation's upgrade checkpoint hook" >&2
+  exit 64
+fi
+
+run() {
+  if (( dry_run )); then printf '  would: %s\n' "$*"; else "$@"; fi
+}
+
+source_history_available=false
+source_commit=
+source_tree=
+source_branch=
+source_commit_time=
+source_dirty=false
+
+capture_source_identity() {
+  local checkout_status
+  source_history_available=false
+  command -v git >/dev/null 2>&1 || return 0
+  git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  source_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null)" || return 0
+  source_tree="$(git -C "$repo_root" rev-parse 'HEAD^{tree}' 2>/dev/null)" || return 0
+  source_branch="$(git -C "$repo_root" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  [[ -n "$source_branch" ]] || source_branch='(detached)'
+  source_commit_time="$(git -C "$repo_root" show -s --format=%cI HEAD 2>/dev/null)" \
+    || return 0
+  checkout_status="$(git -C "$repo_root" status --porcelain --untracked-files=normal 2>/dev/null)" || return 0
+  [[ -z "$checkout_status" ]] || source_dirty=true
+  source_history_available=true
+}
+
+check_source_lineage() {
+  local receipt="$state_dir/install-receipt.json" previous previous_commit previous_time
+  capture_source_identity
+  if [[ -n "$verified_archive_commit" ]]; then
+    # The root deploy-main wrapper has already checked origin/main membership.
+    [[ "$verified_archive_commit" =~ ^[0-9a-f]{40}$ &&
+       ( -z "$verified_archive_previous" || "$verified_archive_previous" =~ ^[0-9a-f]{40}$ ) &&
+       "$source_history_available" == false ]] || {
+      echo "REFUSING inconsistent verified archive source" >&2
+      return 65
+    }
+    source_history_available=true
+    source_commit=$verified_archive_commit
+    source_branch=origin/main
+  fi
+  if (( test_mode == 0 && dry_run == 0 )) && \
+    [[ "$source_history_available" != true || "$source_dirty" != false ]]; then
+    echo "REFUSING install without a clean, exact Git source commit" >&2
+    return 65
+  fi
+  if [[ "$source_history_available" == true && "$source_dirty" == true ]]; then
+    echo "WARNING: installing from a dirty source tree: $repo_root" >&2
+  fi
+  (( allow_divergent_source == 0 )) \
+    || echo "WARNING: --allow-divergent-source is active and will be recorded" >&2
+  [[ -f "$receipt" && ! -L "$receipt" && "$source_history_available" == true ]] \
+    || return 0
+  previous="$(state_metadata read install-file "$receipt" | python3 -c '
+import json, sys
+try:
+    value = json.load(sys.stdin)
+    commit = value.get("source_commit")
+    committed_at = value.get("source_commit_time") or "unknown"
+    if not isinstance(commit, str):
+        raise ValueError
+    print(f"{commit}\t{committed_at}")
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+')" || {
+    echo "WARNING: existing install receipt has no usable Git history; continuing" >&2
+    return 0
+  }
+  IFS=$'\t' read -r previous_commit previous_time <<<"$previous"
+  [[ "$previous_commit" != "$source_commit" ]] || return 0
+  if [[ -n "$verified_archive_commit" ]]; then
+    [[ "$previous_commit" == "$verified_archive_previous" ]] && return 0
+    echo "REFUSING archive without ancestry proof for the installed commit" >&2
+    return 65
+  fi
+  git -C "$repo_root" merge-base --is-ancestor "$previous_commit" "$source_commit" \
+    >/dev/null 2>&1 && return 0
+  (( allow_divergent_source )) && return 0
+  echo "REFUSING divergent install source:" >&2
+  echo "  installed: $previous_commit ($previous_time)" >&2
+  echo "  requested: $source_commit ($source_commit_time)" >&2
+  echo "Re-run with --allow-divergent-source only after reviewing this downgrade/divergence." >&2
+  return 65
+}
+
+activate_install_receipt() {
+  local destination="$state_dir/install-receipt.json"
+  if (( dry_run )); then
+    echo "  would: record install source in $destination"
+    return 0
+  fi
+  local index name actual
+  local -a system_destinations=()
+  for ((index=0; index<${#activated_destinations[@]}; index++)); do
+    name="${activated_destinations[index]}"
+    if [[ "$name" != "$executor_home/"* ]] &&
+       [[ -z "$state_file_rollback_dir" || "${activated_backups[index]}" != "$state_file_rollback_dir/"* ]]; then
+      system_destinations+=("$name")
+    fi
+  done
+  [[ -z "$retained_package" ]] || system_destinations+=("$retained_package")
+  for ((index=0; index<${#home_receipt_entries[@]}; index+=2)); do
+    name="${home_receipt_entries[index]}"
+    if [[ "$name" == "$executor_home/"* ]]; then
+      actual="$(home_file verify "$name" /dev/null)"
+    else
+      actual="$(state_metadata hash install-file "$name")"
+    fi
+    [[ "$actual" == "${home_receipt_entries[index+1]}" ]] \
+      || { echo "installed executor file differs from source: $name" >&2; return 70; }
+  done
+  prepare_state_file_rollback
+  local staged="$state_file_rollback_dir/receipt"
+  python3 -IB - "$staged" "$repo_root" "$source_history_available" \
+    "$source_commit" "$source_tree" "$source_branch" "$source_commit_time" \
+    "$source_dirty" "$allow_divergent_source" "$deployment_root_prefix" \
+    "${#home_receipt_entries[@]}" "${home_receipt_entries[@]}" "${system_destinations[@]}" <<'PY'
+import datetime as dt, hashlib, json, pathlib, stat, sys
+path, source, available, commit, tree, branch, commit_time, dirty, allowed, prefix = sys.argv[1:11]
+root = pathlib.Path(prefix or '/')
+files, trees = {}, []
+count = int(sys.argv[11])
+for index in range(12, 12 + count, 2):
+    destination = pathlib.Path(sys.argv[index])
+    files['/' + str(destination.relative_to(root))] = sys.argv[index + 1]
+for name in sys.argv[12 + count:]:
+    destination = pathlib.Path(name)
+    entries = [destination]
+    if destination.is_dir() and not destination.is_symlink():
+        trees.append('/' + str(destination.relative_to(root)))
+        entries = destination.rglob('*')
+    for entry in entries:
+        mode = entry.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            raise SystemExit('symlink installed artifact: ' + str(entry))
+        if '__pycache__' in entry.parts:
+            continue
+        if stat.S_ISDIR(mode):
+            continue
+        if not stat.S_ISREG(mode):
+            raise SystemExit('nonregular installed artifact: ' + str(entry))
+        files['/' + str(entry.relative_to(root))] = hashlib.sha256(entry.read_bytes()).hexdigest()
+value = {
+    "schema_version": 1,
+    "installed_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    "source_path": source,
+    "history_available": available == "true",
+    "source_commit": commit or None,
+    "source_tree": tree or None,
+    "source_branch": branch or None,
+    "source_commit_time": commit_time or None,
+    "source_dirty": dirty == "true" if available == "true" else None,
+    "allow_divergent_source": allowed == "1",
+    "files": files,
+    "trees": trees,
+}
+with open(path, "x", encoding="utf-8") as stream:
+    json.dump(value, stream, sort_keys=True, separators=(",", ":"))
+    stream.write("\n")
+PY
+  activate_state_file "$staged" "$destination" root:root:0644
+}
+
+# Every live code/config/unit replacement has an on-disk previous generation.
+# The EXIT trap restores them in reverse order if validation, restart or final
+# verification fails.  The authority database and CAS are never participants.
+declare -a activated_destinations=()
+declare -a activated_backups=()
+declare -a home_receipt_entries=()
+home_rollback_dir=
+state_file_rollback_dir=
+
+prepare_state_file_rollback() {
+  if [[ -z "$state_file_rollback_dir" ]]; then
+    # /var/lib is controlled by root. Backups must be outside the writable
+    # service and gateway homes for rollback and retained archives.
+    state_file_rollback_dir="$(mktemp -d "${state_dir%/*}/.ai-link-file-rollback.XXXXXXXX")"
+  fi
+}
+
+activate_state_file() {
+  local source=$1 destination=$2 contract=$3 action=${4:-publish} digest backup
+  prepare_state_file_rollback
+  backup="$state_file_rollback_dir/${#activated_destinations[@]}"
+  digest="$(state_metadata "$action" install-file "$destination" "$contract" "$source" "$backup")" \
+    || return $?
+  [[ -n "$digest" ]] || return 0 # The owner's existing key is kept.
+  activated_destinations+=("$destination")
+  activated_backups+=("$backup")
+  home_receipt_entries+=("$destination" "$digest")
+}
+
+home_file() {
+  local options=()
+  (( test_mode )) && options+=(--test-root)
+  python3 -IB "$here/install-home-file.py" "${options[@]}" "$1" "$executor_user" "$agent_group" "$executor_home" "${@:2}"
+}
+
+activate_home_file() {
+  local source=$1 destination=$2 mode=$3 validation=$4 digest backup
+  if (( dry_run )); then
+    printf '  would: activate %s as %s at %s\n' "$source" "$executor_user" "$destination"
+    return
+  fi
+  if [[ -z "$home_rollback_dir" ]]; then
+    home_rollback_dir="$(mktemp -d "${config_dir%/*}/.ai-link-user-rollback.XXXXXXXX")"
+  fi
+  if [[ -n "${bound_wrappers:-}" && "$source" == "$package_root/"* && -f "$bound_wrappers/${source#"$package_root/"}" ]]; then
+    source="$bound_wrappers/${source#"$package_root/"}"
+  fi
+  backup="$home_rollback_dir/${#activated_destinations[@]}"
+  digest="$(home_file install "$destination" "$backup" "$source" "$mode" "$validation")"
+  activated_destinations+=("$destination")
+  activated_backups+=("$backup")
+  home_receipt_entries+=("$destination" "$digest")
+  # The retained tar archive uses the backup inode's owner and mode. Preserve
+  # them on this private copy; its containing directory belongs to root.
+  python3 -IB - "$backup" "$executor_user" "$test_mode" <<'PYOWNER'
+import json, os, pathlib, pwd, sys
+backup = pathlib.Path(sys.argv[1])
+mode, gid, _ = json.loads(backup.with_suffix(".json").read_bytes())
+if mode is None:
+    backup.chmod(0o600)
+else:
+    uid = os.getuid() if sys.argv[3] == "1" else pwd.getpwnam(sys.argv[2]).pw_uid
+    os.chown(backup, uid, gid)
+    backup.chmod(mode & 0o777)
+PYOWNER
+}
+
+declare -a created_once_files=()
+declare -a created_accounts=()
+declare -a created_groups=()
+declare -a planned_accounts=()
+declare -a created_directories=()
+declare -a created_tree_roots=()
+declare -a directory_metadata_paths=()
+declare -a directory_metadata_before=()
+deployment_committed=0
+deployment_changes_started=0
+membership_snapshot_captured=0
+declare -a membership_groups=()
+declare -a membership_members_before=()
+declare -a state_metadata_kinds=()
+declare -a state_metadata_paths=()
+declare -a state_metadata_before=()
+# These are the only units whose active or enablement state this installer can
+# change. Snapshot both dimensions before touching a byte; a first-install
+# failure must not leave newly enabled sockets/services behind.
+managed_units=(
+  ai-link-control.service
+  ai-link-model-report.timer
+  ai-link-blob.socket
+  ai-link-owner.socket
+  ai-link-blob.service
+  ai-link-owner.service
+  ai-link-runner.service
+  ai-link-telegram-owner.service
+)
+declare -a unit_enabled_before=()
+declare -a unit_active_before=()
+unit_state_captured=0
+
+capture_unit_state() {
+  (( dry_run )) && return
+  local unit enabled active
+  for unit in "${managed_units[@]}"; do
+    enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+    active="$(systemctl is-active "$unit" 2>/dev/null || true)"
+    [[ -n "$enabled" ]] || enabled=not-found
+    [[ -n "$active" ]] || active=inactive
+    case "$enabled" in
+      enabled|enabled-runtime|disabled|static|indirect|generated|transient|not-found) ;;
+      *) echo "cannot snapshot enablement state for $unit: $enabled" >&2; return 70 ;;
+    esac
+    case "$active" in
+      active|activating|reloading|inactive|deactivating|failed|not-found) ;;
+      *) echo "cannot snapshot active state for $unit: $active" >&2; return 70 ;;
+    esac
+    unit_enabled_before+=("$enabled")
+    unit_active_before+=("$active")
+  done
+  unit_state_captured=1
+}
+
+restore_unit_state() {
+  (( unit_state_captured )) || return 0
+  local index unit enabled active failed=0
+  for (( index=0; index<${#managed_units[@]}; index++ )); do
+    unit="${managed_units[$index]}"
+    enabled="${unit_enabled_before[$index]}"
+    active="${unit_active_before[$index]}"
+    # Remove any wants symlink created by this generation first. A missing or
+    # static restored unit makes disable non-zero and is already the desired
+    # no-enable state, so only the later exact restoration is authoritative.
+    systemctl disable "$unit" >/dev/null 2>&1 || true
+    case "$enabled" in
+      enabled) systemctl enable "$unit" >/dev/null 2>&1 || failed=1 ;;
+      enabled-runtime) systemctl enable --runtime "$unit" >/dev/null 2>&1 || failed=1 ;;
+      disabled|static|indirect|generated|transient|not-found) ;;
+    esac
+  done
+  # Restore process state after enablement. Restarting a previously active unit
+  # is necessary because its process may still have the failed generation's
+  # code mapped even after files were atomically rolled back.
+  for (( index=0; index<${#managed_units[@]}; index++ )); do
+    unit="${managed_units[$index]}"
+    active="${unit_active_before[$index]}"
+    case "$active" in
+      active|activating|reloading)
+        systemctl restart "$unit" >/dev/null 2>&1 || failed=1 ;;
+      inactive|deactivating|failed|not-found)
+        systemctl stop "$unit" >/dev/null 2>&1 || true ;;
+    esac
+  done
+  return "$failed"
+}
+
+drain_runner() (
+  (( dry_run || test_mode )) && return 0
+  local unit=ai-link-runner.service override pid current deadline
+  pid="$(systemctl show "$unit" -p MainPID --value)"
+  [[ "$pid" == 0 ]] && return 0
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 70
+  # Do not use stop: the installed old unit may signal every child. Prevent
+  # automatic relaunch, signal only the scheduler, and let its workers finish.
+  install -d -m 0755 /run/systemd/system/ai-link-runner.service.d
+  override="$(mktemp /run/systemd/system/ai-link-runner.service.d/zz-install-XXXXXX.conf)"
+  trap 'unlink "$override"; systemctl daemon-reload' EXIT
+  printf '[Service]\nRestart=no\n' > "$override"
+  systemctl daemon-reload
+  [[ "$(systemctl show "$unit" -p Restart --value)" == no ]] || return 70
+  systemctl kill --kill-who=main --signal=SIGTERM "$unit" || return 70
+  deadline=$((SECONDS + 900))
+  while :; do
+    current="$(systemctl show "$unit" -p MainPID --value)"
+    [[ "$current" == 0 ]] && break
+    if [[ "$current" != "$pid" ]] || (( SECONDS >= deadline )); then
+      echo 'Runner did not drain in the install window; tasks left running, no deployment performed' >&2
+      return 75
+    fi
+    sleep 1
+  done
+  [[ "$(systemctl show "$unit" -p ActiveState --value)" == inactive ]] || return 70
+)
+
+quiesce_clients() {
+  # Drain with RPC available, then close socket activation before control.
+  # Otherwise an incoming owner RPC can cancel the control stop job.
+  local unit index
+  for unit in ai-link-runner.service ai-link-telegram-owner.service \
+              ai-link-owner.socket ai-link-blob.socket \
+              ai-link-owner.service ai-link-blob.service; do
+    for (( index=0; index<${#managed_units[@]}; index++ )); do
+      [[ "${managed_units[$index]}" == "$unit" ]] || continue
+      [[ "${unit_enabled_before[$index]:-not-found}" == not-found ]] && continue
+      run systemctl stop "$unit" || return
+    done
+  done
+}
+
+resume_clients() {
+  local index unit
+  for (( index=0; index<${#managed_units[@]}; index++ )); do
+    unit="${managed_units[$index]}"
+    case "$unit" in
+      ai-link-blob.service|ai-link-owner.service|ai-link-runner.service|ai-link-telegram-owner.service)
+        case "${unit_active_before[$index]:-inactive}" in
+          active|activating|reloading) run systemctl start "$unit" || return ;;
+        esac ;;
+    esac
+  done
+}
+
+capture_group_memberships() {
+  (( dry_run )) && return
+  local group line members
+  membership_groups=("$client_group" "$blob_group" "$agent_gateway_group")
+  membership_members_before=()
+  for group in "${membership_groups[@]}"; do
+    line="$(getent group "$group")" \
+      || { echo "cannot snapshot supplementary members of $group" >&2; return 70; }
+    members="${line##*:}"
+    [[ -z "$members" || "$members" =~ ^[a-z_][a-z0-9_-]*(,[a-z_][a-z0-9_-]*)*$ ]] \
+      || { echo "unsafe supplementary membership snapshot for $group" >&2; return 70; }
+    membership_members_before+=("$members")
+  done
+  membership_snapshot_captured=1
+}
+
+restore_group_memberships() {
+  (( membership_snapshot_captured )) || return 0
+  local index failed=0
+  for (( index=0; index<${#membership_groups[@]}; index++ )); do
+    gpasswd --members "${membership_members_before[$index]}" \
+      "${membership_groups[$index]}" >/dev/null 2>&1 || failed=1
+  done
+  return "$failed"
+}
+
+create_group() {
+  local group=$1
+  getent group "$group" >/dev/null && return 0
+  run groupadd --system "$group"
+  (( dry_run )) || created_groups+=("$group")
+}
+
+create_account() {
+  local account=$1 cleanup_home=$2 group_was_absent=0 home_was_absent=0
+  shift 2
+  id "$account" >/dev/null 2>&1 && return 0
+  if (( dry_run )); then
+    run useradd "$@" "$account"
+    planned_accounts+=("$account")
+    return
+  fi
+  getent group "$account" >/dev/null 2>&1 || group_was_absent=1
+  if [[ -n "$cleanup_home" && ! -e "$cleanup_home" && ! -L "$cleanup_home" ]]; then
+    home_was_absent=1
+  fi
+  run useradd "$@" "$account"
+  created_accounts+=("$account")
+  (( group_was_absent )) && created_groups+=("$account")
+  if (( home_was_absent )) && [[ -d "$cleanup_home" && ! -L "$cleanup_home" ]]; then
+    created_directories+=("$cleanup_home")
+  fi
+}
+
+account_is_planned() {
+  local account
+  for account in ${planned_accounts[@]+"${planned_accounts[@]}"}; do
+    [[ "$account" != "$1" ]] || return 0
+  done
+  return 1
+}
+
+ensure_directory() {
+  local owner=$1 group=$2 mode=$3 path=$4 created
+  if [[ -L "$path" || ( -e "$path" && ! -d "$path" ) ]]; then
+    echo "refusing non-directory install target: $path" >&2
+    return 70
+  fi
+  if (( dry_run )); then
+    run install -d -o "$owner" -g "$group" -m "$mode" "$path"
+    return
+  fi
+  # Several parents belong to service or executor UIDs. Apply the same
+  # descriptor walk to system directories, whose parents are root-owned.
+  created="$(state_metadata ensure directory "$path" "$owner:$group:$mode")" || return $?
+  if [[ "$created" == created ]]; then
+    created_directories+=("$path")
+  fi
+}
+
+snapshot_fresh_tree_roots() {
+  local logical physical contract
+  local -a transport_directories=()
+  if [[ -n "${linux_node_transport_json:-}" ]]; then
+    transport_directories+=("$config_dir/transports")
+  fi
+  for logical in \
+    /var/lib/ai-link \
+    /var/lib/ai-link-runner \
+    /var/lib/ai-link-owner \
+    /var/lib/ai-link-agent \
+    /var/lib/ai-link-memory-publications \
+    /var/lib/ai-link-base-spool \
+    /var/lib/ai-link-review-contexts \
+    /run/ai-link \
+    /etc/ai-link \
+    /usr/local/lib/ai-link \
+    /usr/local/libexec/ai-link \
+    "$executor_home_logical/.local/share/ai-link-agent" \
+    $grok_home_logical \
+    $managed_claude_home_logical; do
+    physical="$deployment_root_prefix$logical"
+    if [[ ! -e "$physical" && ! -L "$physical" ]]; then
+      created_tree_roots+=("$logical")
+    fi
+  done
+  for physical in \
+    "$state_dir" "$state_dir/backups" "$state_dir/reports" "$state_dir/blobstore" \
+    "$runner_home" "$owner_home" \
+    "$agent_gateway_home" "$agent_gateway_home/.ssh" \
+    "$grok_home" "$grok_home/worktrees" "$grok_home/worktrees/ai-link-review" \
+    "$managed_claude_home" "$managed_claude_home/worktrees" \
+    "$owner_home/rpc" "$owner_home/backend-rpc" "$owner_home/client" \
+    "$runner_state" "$runner_state/memory-snapshots" \
+    "$lib_dir" "$libexec_dir" "$config_dir" "$signing_dir" \
+    ${transport_directories[@]+"${transport_directories[@]}"} \
+    "$public_signers_dir" "$runtime_dir" \
+    "$deployment_root_prefix/var/lib/ai-link-memory-publications" \
+    "$deployment_root_prefix/var/lib/ai-link-base-spool" \
+    "$deployment_root_prefix/var/lib/ai-link-review-contexts" \
+    "$libexec_dir/private" "${remote_bin%/*}/private" \
+    "$owner_home/.ssh" \
+    "$deployment_root_prefix$executor_home_logical/.local/share/ai-link-agent"; do
+    if [[ -L "$physical" || ( -e "$physical" && ! -d "$physical" ) ]]; then
+      echo "refusing non-directory pre-install target: $physical" >&2
+      return 70
+    fi
+    [[ -d "$physical" ]] || continue
+    contract="$(state_metadata capture directory "$physical")" || return $?
+    [[ -n "$contract" ]] || continue
+    directory_metadata_paths+=("$physical")
+    directory_metadata_before+=("$contract")
+  done
+}
+
+restore_directory_metadata() {
+  local index failed=0
+  for (( index=0; index<${#directory_metadata_paths[@]}; index++ )); do
+    state_metadata restore directory "${directory_metadata_paths[$index]}" \
+      "${directory_metadata_before[$index]}" || failed=1
+  done
+  return "$failed"
+}
+
+remove_fresh_install_objects() {
+  local index path logical rollback_root failed=0
+  # First remove empty nested directories beneath pre-existing roots. Complete
+  # fresh trees are removed afterward by the descriptor-confined allowlist.
+  for (( index=${#created_directories[@]}-1; index>=0; index-- )); do
+    path="${created_directories[$index]}"
+    state_metadata rmdir directory "$path" >/dev/null 2>&1 || true
+  done
+  rollback_root="${deployment_root_prefix:-/}"
+  for (( index=${#created_tree_roots[@]}-1; index>=0; index-- )); do
+    logical="${created_tree_roots[$index]}"
+    python3 "$here/safe-uninstall-path.py" "${profile_args[@]}" --root "$rollback_root" "$logical" \
+      >/dev/null 2>&1 || { echo "rollback: cannot remove fresh tree /${logical#/}" >&2; failed=1; }
+  done
+  for (( index=${#created_accounts[@]}-1; index>=0; index-- )); do
+    id "${created_accounts[$index]}" >/dev/null 2>&1 || continue
+    userdel "${created_accounts[$index]}" >/dev/null 2>&1 \
+      || { echo "rollback: userdel ${created_accounts[$index]} failed" >&2; failed=1; }
+  done
+  # userdel already removes an account's own group where USERGROUPS_ENAB is
+  # set (Debian, Ubuntu); a group that is gone is not a failure.
+  for (( index=${#created_groups[@]}-1; index>=0; index-- )); do
+    getent group "${created_groups[$index]}" >/dev/null 2>&1 || continue
+    groupdel "${created_groups[$index]}" >/dev/null 2>&1 \
+      || { echo "rollback: groupdel ${created_groups[$index]} failed" >&2; failed=1; }
+  done
+  return "$failed"
+}
+
+state_metadata() {
+  local action=$1 kind=$2 path=$3 contract=${4:-}
+  if (( dry_run )) && [[ "$action" != read && "$action" != read-receipt ]]; then
+    case "$action" in
+      create) printf '  would: create if absent and set owner, group and mode %s on %s\n' "$contract" "$path" ;;
+      normalize) printf '  would: set owner and group %s on %s if present\n' "$contract" "$path" ;;
+    esac
+    return 0
+  fi
+  python3 -IB - "$action" "$kind" "$path" "$contract" "$test_mode" "${@:5}" <<'PY'
+from contextlib import contextmanager
+import errno
+import grp
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import secrets
+import stat
+import sys
+
+action, kind, path, contract, test_mode = sys.argv[1:6]
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+new_file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+label = {
+    "directory": "install-directory metadata",
+    "install-file": "install file",
+    "node": "node state",
+    "sqlite": "SQLite state during ownership migration",
+}[kind]
+exit_code = 78 if kind == "node" else 70
+fake_root = os.environ.get("AI_LINK_FAKE_META") if test_mode == "1" else None
+
+
+@contextmanager
+def parent_directory(path):
+    # Open each ancestor relative to its parent. A replaced entry cannot
+    # redirect the subsequent fstat, fchown or fchmod to another inode.
+    parts = Path(path).parts
+    if action == "ensure":
+        # Match install -d: missing intermediate directories use 0755 even
+        # with a restrictive caller umask. The leaf gets its explicit mode.
+        os.umask(0)
+    parent = os.open(parts[0], directory_flags)
+    try:
+        for name in parts[1:-1]:
+            if action == "ensure":
+                mkdir(parent, name, 0o755)
+            child = os.open(name, directory_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        yield parent, parts[-1]
+    finally:
+        os.close(parent)
+
+
+def mkdir(parent, name, mode):
+    try:
+        os.mkdir(name, mode, dir_fd=parent)
+    except FileExistsError:
+        return False
+    return True
+
+
+def file_info(fd):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("expected a regular file with exactly one link")
+    return info
+
+
+def fake_metadata(path):
+    return Path(fake_root) / (path.lstrip("/") + ".meta") if fake_root else None
+
+
+def get_metadata(info, path):
+    fake_meta = fake_metadata(path)
+    if fake_meta is not None and fake_meta.is_file():
+        return fake_meta.read_text(encoding="ascii")
+    return f"{info.st_uid}:{info.st_gid}:{stat.S_IMODE(info.st_mode):o}"
+
+
+def set_metadata(fd, contract, *, numeric=False):
+    owner, group, *mode = contract.split(":")
+    if test_mode == "0":
+        uid = int(owner) if numeric else pwd.getpwnam(owner).pw_uid
+        gid = int(group) if numeric else grp.getgrnam(group).gr_gid
+        os.fchown(fd, uid, gid)
+    if mode:
+        os.fchmod(fd, int(mode[0], 8))
+
+
+def record_fake_metadata(path, contract):
+    fake_meta = fake_metadata(path)
+    if fake_meta is not None:
+        fake_meta.parent.mkdir(parents=True, exist_ok=True)
+        fake_meta.write_text(contract, encoding="ascii")
+
+
+def update_metadata(parent, name):
+    created = action == "ensure" and mkdir(parent, name, 0o700)
+    flags = directory_flags if kind == "directory" else file_flags
+    if action == "create":
+        flags |= os.O_CREAT
+    fd = os.open(name, flags, 0o600, dir_fd=parent)
+    try:
+        info = os.fstat(fd) if kind == "directory" else file_info(fd)
+        metadata = contract
+        if action == "restore" and kind == "directory":
+            metadata, device, inode = contract.rsplit(":", 2)
+            if (info.st_dev, info.st_ino) != (int(device), int(inode)):
+                raise ValueError("directory identity changed since snapshot")
+        current = get_metadata(info, path)
+        current_owner, current_group, current_mode = current.split(":")
+        if action == "capture":
+            if fake_root and not (current_owner.isdecimal() and current_group.isdecimal()):
+                current_owner, current_group = "1000", "1000"
+            int(current_mode, 8)
+            snapshot = f"{current_owner}:{current_group}:{current_mode}"
+            if kind == "directory":
+                snapshot += f":{info.st_dev}:{info.st_ino}"
+            print(snapshot)
+            return
+
+        set_metadata(fd, metadata, numeric=action == "restore")
+        fake_contract = f"{metadata}:{current_mode}" if action == "normalize" else metadata
+        record_fake_metadata(path, fake_contract)
+        if created:
+            print("created")
+    finally:
+        os.close(fd)
+
+
+def read_file(parent, name):
+    with os.fdopen(os.open(name, file_flags, dir_fd=parent), "rb") as stream:
+        info = file_info(stream.fileno())
+        limit = 16 * 1024 * 1024
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("oversized install file")
+        return data, info
+
+
+def write_file(parent, name, data, contract, *, numeric=False):
+    with os.fdopen(os.open(name, new_file_flags, 0o600, dir_fd=parent), "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        set_metadata(stream.fileno(), contract, numeric=numeric)
+
+
+def replace_file(parent, name, data, contract, *, numeric=False, exclusive=False):
+    # The destination's parent may be writable by another UID. Keep the
+    # staging name inside a private directory on the destination filesystem.
+    stage_name = ".ai-link-install-" + secrets.token_hex(16)
+    os.mkdir(stage_name, 0o700, dir_fd=parent)
+    try:
+        stage = os.open(stage_name, directory_flags, dir_fd=parent)
+        try:
+            info = os.fstat(stage)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError("unsafe install staging directory")
+            try:
+                write_file(stage, "file", data, contract, numeric=numeric)
+                if exclusive:
+                    os.link("file", name, src_dir_fd=stage, dst_dir_fd=parent,
+                            follow_symlinks=False)
+                else:
+                    os.replace("file", name, src_dir_fd=stage, dst_dir_fd=parent)
+            finally:
+                try:
+                    os.unlink("file", dir_fd=stage)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(stage)
+    finally:
+        # Cleanup cannot change the result of a completed publication.
+        try:
+            os.rmdir(stage_name, dir_fd=parent)
+        except OSError:
+            pass
+
+
+def install_file(parent, name):
+    if action in ("read", "read-receipt", "hash"):
+        data, info = read_file(parent, name)
+        if action == "read-receipt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022):
+            raise ValueError("unsafe previous install receipt owner or mode")
+        if action != "hash":
+            sys.stdout.buffer.write(data)
+        else:
+            print(hashlib.sha256(data).hexdigest())
+        return
+
+    # The source and backup are installer-owned paths. Only the live path
+    # uses the service's namespace, through the descriptor held by the caller.
+    source, backup = sys.argv[6:]
+    absent = Path(backup + ".absent")
+    backup_meta = Path(backup + ".meta")
+    if action == "rollback":
+        if absent.exists():
+            try:
+                os.unlink(name, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+            meta = fake_metadata(path)
+            if meta is not None:
+                meta.unlink(missing_ok=True)
+        else:
+            old, info = read_file(None, backup)
+            old_contract = (backup_meta.read_text(encoding="ascii") if fake_root
+                            else get_metadata(info, backup))
+            replace_file(parent, name, old, old_contract, numeric=True)
+            record_fake_metadata(path, old_contract)
+        return
+
+    data = Path(source).read_bytes()
+    try:
+        old, info = read_file(parent, name)
+    except FileNotFoundError:
+        absent.touch(exist_ok=False)
+        write_file(None, backup, b"AI-LINK-ABSENT-v1\n", "root:root:0600")
+    else:
+        if action == "seed":
+            return
+        old_contract = get_metadata(info, path)
+        write_file(None, backup, old, old_contract, numeric=True)
+        if fake_root:
+            backup_meta.write_text(old_contract, encoding="ascii")
+    replace_file(parent, name, data, contract, exclusive=action == "seed")
+    record_fake_metadata(path, contract)
+    print(hashlib.sha256(data).hexdigest())
+
+
+try:
+    try:
+        with parent_directory(path) as (parent, name):
+            if kind == "install-file":
+                install_file(parent, name)
+            elif action == "rmdir":
+                os.rmdir(name, dir_fd=parent)
+            else:
+                update_metadata(parent, name)
+    except FileNotFoundError:
+        if action not in ("capture", "normalize", "rmdir"):
+            raise
+except (OSError, ValueError, KeyError) as error:
+    if isinstance(error, OSError) and error.errno == errno.ELOOP:
+        print(f"install-ai-link-control: refusing symlinked {label}: {path}", file=sys.stderr)
+    else:
+        print(f"install-ai-link-control: unsafe {label}: {path}: {error}", file=sys.stderr)
+    sys.exit(exit_code)
+PY
+}
+
+capture_state_metadata() {
+  (( dry_run )) && return
+  local path contract
+  state_metadata_kinds=()
+  state_metadata_paths=()
+  state_metadata_before=()
+  for path in \
+    "$state_dir" \
+    "$state_dir/backups" \
+    "$state_dir/reports" \
+    "$managed_claude_home" \
+    "$managed_claude_home/worktrees"; do
+    contract="$(state_metadata capture directory "$path")" || return $?
+    [[ -n "$contract" ]] || continue
+    state_metadata_kinds+=(directory)
+    state_metadata_paths+=("$path")
+    state_metadata_before+=("$contract")
+  done
+}
+
+capture_database_metadata() {
+  (( dry_run )) && return
+  local path contract
+  for path in \
+    "$state_dir/control.sqlite3" \
+    "$state_dir/control.sqlite3-wal" \
+    "$state_dir/control.sqlite3-shm"; do
+    contract="$(state_metadata capture sqlite "$path")" || return $?
+    [[ -n "$contract" ]] || continue
+    state_metadata_kinds+=(sqlite)
+    state_metadata_paths+=("$path")
+    state_metadata_before+=("$contract")
+  done
+}
+
+normalize_database_metadata() {
+  local database_artifact
+  for database_artifact in \
+    "$state_dir/control.sqlite3" \
+    "$state_dir/control.sqlite3-wal" \
+    "$state_dir/control.sqlite3-shm"; do
+    state_metadata normalize sqlite "$database_artifact" "$service_user:$service_group" || return $?
+  done
+  return 0
+}
+
+restore_state_metadata() {
+  local index failed=0
+  for (( index=0; index<${#state_metadata_paths[@]}; index++ )); do
+    state_metadata restore "${state_metadata_kinds[$index]}" "${state_metadata_paths[$index]}" \
+      "${state_metadata_before[$index]}" || failed=1
+  done
+  return "$failed"
+}
+
+test_failure_checkpoint() {
+  local point=$1
+  (( test_mode )) || return 0
+  if [[ ${AI_LINK_CONTROL_INSTALL_TEST_FAIL_AT:-} == "$point" ]]; then
+    echo "injected control install failure at $point" >&2
+    return 70
+  fi
+}
+
+rollback_deployment() {
+  local status=$?
+  if (( status != 0 && dry_run == 0 && deployment_committed == 0 && deployment_changes_started )); then
+    echo "install failed; restoring the previous ai-link generation" >&2
+    local index unit home_rollback_failed=0 state_file_rollback_failed=0
+    # Once unit state has been captured, stop every managed process before
+    # replacing code or restoring SQLite metadata. A failed new authority
+    # could otherwise keep writing while the previous generation is restored.
+    if (( unit_state_captured )); then
+      quiesce_clients >/dev/null 2>&1 || true
+      for unit in "${managed_units[@]}"; do
+        systemctl stop "$unit" >/dev/null 2>&1 || true
+      done
+    fi
+    if (( center_authority_started )) &&
+       { systemctl is-active --quiet ai-link-control.service ||
+         ! bash "$checkpoint_hook" guard "$center_checkpoint" "${deployment_root_prefix:-/}"; }; then
+      echo "ROLLBACK REFUSED: could not prove stopped authority with unchanged SQLite data" >&2
+      restore_unit_state || true
+      exit 70
+    fi
+    for (( index=${#activated_destinations[@]}-1; index>=0; index-- )); do
+      if [[ -n "$state_file_rollback_dir" &&
+            "${activated_backups[$index]}" == "$state_file_rollback_dir/"* ]]; then
+        state_metadata rollback install-file "${activated_destinations[$index]}" "" \
+          /dev/null "${activated_backups[$index]}" \
+          || { echo "ROLLBACK FAILED: ${activated_destinations[$index]} (backup ${activated_backups[$index]})" >&2; status=70; state_file_rollback_failed=1; }
+        continue
+      fi
+      if [[ "${activated_destinations[$index]}" == "$executor_home/"* ]]; then
+        home_file rollback "${activated_destinations[$index]}" "${activated_backups[$index]}" \
+          || { echo "ROLLBACK FAILED: ${activated_destinations[$index]} (backup ${activated_backups[$index]})" >&2; status=70; home_rollback_failed=1; }
+        continue
+      fi
+      python3 "$here/atomic-install.py" rollback \
+        "${activated_backups[$index]}" "${activated_destinations[$index]}" \
+        || echo "ROLLBACK FAILED: ${activated_destinations[$index]}" >&2
+    done
+    for (( index=${#created_once_files[@]}-1; index>=0; index-- )); do
+      [[ -f "${created_once_files[$index]}" && ! -L "${created_once_files[$index]}" ]] \
+        && unlink "${created_once_files[$index]}" \
+        || echo "ROLLBACK FAILED: ${created_once_files[$index]}" >&2
+    done
+    if ! restore_state_metadata; then
+      echo "ROLLBACK FAILED: exact control-state ownership/mode" >&2
+      status=70
+    fi
+    if ! restore_group_memberships; then
+      echo "ROLLBACK FAILED: exact supplementary group memberships" >&2
+      status=70
+    fi
+    if ! restore_directory_metadata; then
+      echo "ROLLBACK FAILED: exact pre-existing directory metadata" >&2
+      status=70
+    fi
+    if [[ -n "$home_rollback_dir" ]] && (( home_rollback_failed == 0 )); then
+      rm -rf -- "$home_rollback_dir"
+    fi
+    if [[ -n "$state_file_rollback_dir" ]] && (( state_file_rollback_failed == 0 )); then
+      rm -rf -- "$state_file_rollback_dir"
+    fi
+    if ! remove_fresh_install_objects; then
+      echo "ROLLBACK FAILED: fresh install accounts/groups/directories" >&2
+      status=70
+    fi
+    systemctl daemon-reload 2>/dev/null || true
+    if ! restore_unit_state; then
+      echo "ROLLBACK FAILED: exact systemd enablement/activity state" >&2
+      status=70
+    fi
+  fi
+  exit "$status"
+}
+trap rollback_deployment EXIT
+
+activate_path() {
+  local staged=$1 destination=$2 backup=$3
+  if (( dry_run )); then
+    printf '  would: atomically activate %s -> %s (rollback %s)\n' \
+      "$staged" "$destination" "$backup"
+    return
+  fi
+  python3 "$here/atomic-install.py" swap "$staged" "$destination" "$backup"
+  activated_destinations+=("$destination")
+  activated_backups+=("$backup")
+}
+
+activate_file() {
+  local source=$1 destination=$2 owner=$3 group=$4 mode=$5 validation=${6:-none}
+  local staged="${destination}.new.$$" backup="${destination}.rollback.$$"
+  if (( dry_run )); then
+    printf '  would: stage and validate %s as %s\n' "$source" "$destination"
+    activate_path "$staged" "$destination" "$backup"
+    return
+  fi
+  [[ ! -e "$staged" && ! -L "$staged" && ! -e "$backup" && ! -L "$backup" ]] \
+    || { echo "stale deployment staging path beside $destination" >&2; return 70; }
+  if [[ -n "${bound_wrappers:-}" && "$source" == "$package_root/"* && -f "$bound_wrappers/${source#"$package_root/"}" ]]; then
+    source="$bound_wrappers/${source#"$package_root/"}"
+  fi
+  install -o "$owner" -g "$group" -m "$mode" "$source" "$staged"
+  case "$validation" in
+    python) python3 -IB -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); compile(p.read_bytes(),str(p),"exec")' "$staged" ;;
+    shell) bash -n "$staged" ;;
+    json) python3 -m json.tool "$staged" >/dev/null ;;
+    sudoers) visudo -c -f "$staged" >/dev/null ;;
+    none) ;;
+    *) echo "unknown staged validation: $validation" >&2; return 64 ;;
+  esac
+  activate_path "$staged" "$destination" "$backup"
+}
+
+commit_deployment() {
+  local backup index
+  local -a archive_args=()
+  if (( dry_run == 0 )) && [[ -z "$center_checkpoint" ]]; then
+    for (( index=0; index<${#activated_destinations[@]}; index++ )); do
+      archive_args+=(--pair "${activated_destinations[$index]}" "${activated_backups[$index]}")
+    done
+    python3 "$here/retain-install-rollback.py" --root "${deployment_root_prefix:-/}" \
+      --store /var/backups/ai-link-installs "${archive_args[@]}"
+  fi
+  # Verification and restarts succeeded. From this point a cleanup failure is
+  # not a reason to replace a healthy new generation with an incomplete set of
+  # already-discarded rollback files.
+  deployment_committed=1
+  if (( dry_run == 0 )); then
+    for backup in "${activated_backups[@]}"; do
+      [[ "$backup" == "$home_rollback_dir/"* ]] && continue
+      [[ -n "$state_file_rollback_dir" && "$backup" == "$state_file_rollback_dir/"* ]] && continue
+      python3 "$here/atomic-install.py" discard "$backup" \
+        || echo "warning: remove stale rollback generation manually: $backup" >&2
+    done
+    if [[ -n "$home_rollback_dir" ]]; then rm -rf -- "$home_rollback_dir"; fi
+    if [[ -n "$state_file_rollback_dir" ]]; then rm -rf -- "$state_file_rollback_dir"; fi
+  fi
+}
+
+if [[ -n "$test_root_prefix" || -n "$test_command_dir" ]]; then
+  test_mode=1
+  [[ -n "$test_root_prefix" && -n "$test_command_dir" ]] \
+    || { echo "test mode requires both --test-root and --test-command-dir" >&2; exit 64; }
+  [[ -d "$test_root_prefix" && ! -L "$test_root_prefix" ]] \
+    || { echo "test root must be an existing non-symlink directory" >&2; exit 64; }
+  test_root_prefix="$(cd -P "$test_root_prefix" && pwd -P)"
+  [[ "$test_root_prefix" != / \
+     && -f "$test_root_prefix/.ai-link-control-install-test-root" \
+     && ! -L "$test_root_prefix/.ai-link-control-install-test-root" \
+     && "$(<"$test_root_prefix/.ai-link-control-install-test-root")" == \
+        AI-LINK-CONTROL-INSTALL-TEST-ROOT ]] \
+    || { echo "test root lacks exact control-install marker" >&2; exit 64; }
+  [[ -d "$test_command_dir" && ! -L "$test_command_dir" \
+     && -f "$test_command_dir/.ai-link-control-test-commands" ]] \
+    || { echo "unsafe control-install test command directory" >&2; exit 64; }
+  PATH="$test_command_dir:/usr/bin:/bin"
+  for test_command in systemctl ssh-keygen id getent groupadd useradd usermod \
+                      userdel groupdel gpasswd install chown chmod stat visudo; do
+    [[ "$(command -v "$test_command")" == "$test_command_dir/$test_command" ]] \
+      || { echo "test mode refuses a real command: $test_command" >&2; exit 64; }
+  done
+else
+  (( EUID == 0 )) || { echo "install-ai-link-control must run as root" >&2; exit 77; }
+fi
+
+# Every filesystem mutation below uses one physical destination namespace.
+# Live installs use the empty prefix. The test harness uses its marked root,
+# while generated config and forced-command bytes continue to name production
+# paths from the *_logical variables above.
+deployment_root_prefix=$test_root_prefix
+# shellcheck source-path=SCRIPTDIR source=load-coordinator-profile.sh
+source "$here/load-coordinator-profile.sh"
+linux_node_transport_json=
+linux_node_ssh_json=
+linux_nodes_json=
+load_coordinator_profile "$profile_file" "$test_mode" install
+[[ -z "$requested_executor" || "$requested_executor" == "$executor_user" ]] \
+  || { echo "--executor must match the root-owned coordinator profile" >&2; exit 64; }
+# Include extension units in the stop and resume sequence. Systemd stops any
+# dependent units when their required coordinator units stop during an upgrade.
+if [[ -n "$private_module" ]]; then
+  managed_units+=("${private_units[@]}")
+fi
+executor_home="$deployment_root_prefix$executor_home_logical"
+grok_home="$deployment_root_prefix$grok_home_logical"
+managed_claude_home="$deployment_root_prefix$managed_claude_home_logical"
+state_dir="$deployment_root_prefix$state_dir"
+runner_state="$deployment_root_prefix$runner_state"
+runtime_dir="$deployment_root_prefix$runtime_dir"
+lib_dir="$deployment_root_prefix$lib_dir"
+libexec_dir="$deployment_root_prefix$libexec_dir"
+config_dir="$deployment_root_prefix$config_dir"
+signing_dir="$config_dir/remote-signing-keys"
+public_signers_dir="$config_dir/remote-authority-public"
+agent_capability_key="$config_dir/agent-capability.key"
+unit_dir="$deployment_root_prefix$unit_dir"
+tmpfiles_dir="$deployment_root_prefix$tmpfiles_dir"
+sudoers_file="$deployment_root_prefix$sudoers_file"
+runner_home="$deployment_root_prefix/var/lib/ai-link-runner"
+owner_home="$deployment_root_prefix/var/lib/ai-link-owner"
+agent_gateway_home="$deployment_root_prefix/var/lib/ai-link-agent"
+# The private coordinator extension uses root_ssh when installing transports.
+# shellcheck disable=SC2034
+root_ssh="$deployment_root_prefix/root/.ssh"
+ai_link_bin="$deployment_root_prefix$ai_link_bin"
+marshal_bin="$deployment_root_prefix$marshal_bin"
+remote_bin="$deployment_root_prefix$remote_bin"
+backup_bin="$deployment_root_prefix$backup_bin"
+command -v systemctl >/dev/null || { echo "systemd is required" >&2; exit 78; }
+command -v ssh-keygen >/dev/null || { echo "OpenSSH ssh-keygen with -Y support is required" >&2; exit 78; }
+command -v userdel >/dev/null || { echo "userdel is required for transactional account rollback" >&2; exit 78; }
+command -v groupdel >/dev/null || { echo "groupdel is required for transactional group rollback" >&2; exit 78; }
+id "$executor_user" >/dev/null 2>&1 || { echo "no such executor user: $executor_user" >&2; exit 64; }
+if (( test_mode == 0 )); then
+  IFS=: read -r _ _ executor_uid _ _ configured_home _ < <(getent passwd "$executor_user")
+  [[ "$executor_uid" != 0 && "$configured_home" == "$executor_home_logical" ]] \
+    || { echo "executor account home differs from the coordinator profile" >&2; exit 65; }
+fi
+[[ -n "$mac_agent_public_key" ]] \
+  || { echo "--mac-agent-public-key is required; the installer never invents or copies its private half" >&2; exit 64; }
+[[ -f "$mac_agent_public_key" && ! -L "$mac_agent_public_key" ]] \
+  || { echo "Mac node agent public key must be a regular non-symlink file" >&2; exit 64; }
+[[ "$(stat -c '%h' "$mac_agent_public_key")" == 1 ]] \
+  || { echo "Mac node agent public key must not be hard-linked" >&2; exit 64; }
+mac_agent_key_fields="$(awk '
+  NF == 0 { next }
+  { lines++; fields=NF; type=$1; blob=$2 }
+  END { if (lines != 1 || (fields != 2 && fields != 3) || type != "ssh-ed25519") exit 1; print type " " blob }
+' "$mac_agent_public_key")" \
+  || { echo "Mac node agent public key must be exactly one Ed25519 public key" >&2; exit 64; }
+ssh-keygen -l -f "$mac_agent_public_key" >/dev/null 2>&1 \
+  || { echo "Mac node agent public key is malformed" >&2; exit 64; }
+check_source_lineage
+package_name="$(python3 -IB - "$here" "$package_root" <<'PYCODE'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from install_profile import source_package, package_files
+package = source_package(Path(sys.argv[2]))
+package_files(package)
+print(package.name)
+PYCODE
+)"
+retained_package=
+if [[ -d "$lib_dir" || -e "$state_dir/install-receipt.json" || -L "$state_dir/install-receipt.json" ]]; then
+  previous_package_receipt() {
+    if [[ -e "$state_dir/install-receipt.json" || -L "$state_dir/install-receipt.json" ]]; then
+      state_metadata read-receipt install-file "$state_dir/install-receipt.json"
+    else
+      echo '{}'
+    fi
+  }
+  retained_package="$(previous_package_receipt | python3 -IB -c '
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from install_profile import PACKAGE_NAMES, verify_retained_package
+other = next(name for name in PACKAGE_NAMES if name != sys.argv[3])
+path = Path(sys.argv[2]) / other
+try:
+    receipt = json.load(sys.stdin)
+except ValueError as error:
+    print(f"install-ai-link-control: cannot read previous package receipt: {error}", file=sys.stderr)
+    sys.exit(70)
+if verify_retained_package(path, receipt, "/usr/local/lib/ai-link/" + other):
+    print(path)
+' "$here" "$lib_dir" "$package_name")"
+fi
+for marshal_path in "$marshal_bin" "$executor_home/.local/bin/marshal"; do
+  if [[ -e "$marshal_path" || -L "$marshal_path" ]]; then
+    python3 -B "$here/safe-uninstall-path.py" "${profile_args[@]}" --root "${deployment_root_prefix:-/}" \
+      --check-owned "${marshal_path#"$deployment_root_prefix"}"
+  fi
+done
+# Preserve validated local agent policy and explicitly enrolled node checkouts.
+# Refuse missing accounts/repositories before stopping services or changing IDs.
+registry_prepared="$(python3 -IB - "$package_root" "$config_dir/registry.json" "$registry_source" \
+  "${deployment_root_prefix:-/}" "$linux_nodes_json" <<'PY'
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import importlib
+sys.path.insert(0, str(Path(sys.argv[1]) / "install"))
+from install_profile import source_package
+name = source_package(Path(sys.argv[1])).name
+catalog = importlib.import_module(name + ".linux_node_catalog")
+prepare_control_registry_upgrade = importlib.import_module(name + ".registry").prepare_control_registry_upgrade
+root = Path(sys.argv[4])
+nodes = catalog.load_linux_nodes(root=root, expected_uid=os.geteuid()) \
+    if sys.argv[5] and catalog.catalog_installed(root=root) else {}
+value = prepare_control_registry_upgrade(Path(sys.argv[3]), Path(sys.argv[2]), node_hosts=nodes)
+print(','.join(sorted(policy['account'] for policy in value.agents.values())))
+print(json.dumps(value.raw, sort_keys=True))
+PY
+)"
+remote_agent_members="${registry_prepared%%$'\n'*}"
+registry_generation="${registry_prepared#*$'\n'}"
+for principal in root "$service_user" "$runner_user" "$owner_user"; do
+  if [[ ",$remote_agent_members," == *",$principal,"* ]]; then
+    echo "refusing remote agent policy for privileged coordinator account: $principal" >&2
+    exit 65
+  fi
+done
+# Refuse incompatible source before touching accounts, services or code. Read
+# a consistent SQLite snapshot; never migrate/restore the operational journal.
+# Center upgrades already verified the replay copy and bind its journal head
+# again after quiescing. A second live open here can create WAL sidecars.
+if (( dry_run == 0 )) && [[ -z "$center_checkpoint" &&
+     ( -e "$state_dir/control.sqlite3" || -L "$state_dir/control.sqlite3" ) ]]; then
+  python3 "$here/verify-ai-link-control.py" --journal "$state_dir/control.sqlite3" --require-idle-lanes "$local_lanes"
+fi
+capture_unit_state
+drain_runner
+deployment_changes_started=1
+if [[ -n "$center_checkpoint" ]]; then
+  (( dry_run == 0 )) || exit 64
+  if (( test_mode == 0 )); then
+    quiesce_clients
+    systemctl stop ai-link-control.service
+  fi
+  bash "$checkpoint_hook" checkpoint "$center_checkpoint" "${deployment_root_prefix:-/}"
+fi
+snapshot_fresh_tree_roots
+
+echo "[1/10] accounts"
+create_group "$client_group"
+create_group "$blob_group"
+# No login, no shell, no home to log into: this account exists to own a file.
+create_account "$service_user" "" --system --no-create-home \
+  --home-dir /nonexistent --shell /usr/sbin/nologin --user-group
+run usermod --lock "$service_user"
+# The scheduler. It needs a home for its own state and a group membership for
+# the socket; it never gets owner rights, which is the whole point of splitting
+# it away from the agent account.
+create_account "$runner_user" "$runner_home" --system --create-home \
+  --home-dir /var/lib/ai-link-runner --shell /usr/sbin/nologin --user-group
+run usermod --lock "$runner_user"
+# Owner ingress. Approval arrives as this identity and as no other.
+create_account "$owner_user" "$owner_home" --system --create-home \
+  --home-dir /var/lib/ai-link-owner --shell /bin/sh --user-group
+# sshd invokes a forced command through the account shell. nologin would block
+# the forced gateway before it saw a signed frame; the locked password and one
+# restricted authorized key remain the actual login boundary.
+run usermod --lock --shell /bin/sh "$owner_user"
+create_account "$agent_gateway_user" "$agent_gateway_home" --system --create-home \
+  --home-dir /var/lib/ai-link-agent --shell /bin/sh --user-group
+# sshd needs a real shell only to invoke the forced command. Password login,
+# argv selection, PTY and forwarding all remain unavailable.
+run usermod --lock --shell /bin/sh "$agent_gateway_user"
+create_account "$grok_user" "$grok_home" --system --create-home \
+  --home-dir "$grok_home_logical" --shell /usr/sbin/nologin --user-group
+run usermod --lock --shell /usr/sbin/nologin "$grok_user"
+create_account "$managed_claude_user" "$managed_claude_home" \
+  --system --create-home --home-dir "$managed_claude_home_logical" \
+  --shell /usr/sbin/nologin --user-group
+# Managed Claude is direct-forked only by the root boundary. It deliberately
+# has neither a login shell nor a linger/user-manager provisioning step.
+run usermod --lock --shell /usr/sbin/nologin "$managed_claude_user"
+# Raw control.sock is reserved for the authority/scheduler split. Provider and
+# manual-agent UIDs use only agent.sock; retaining an old supplementary
+# membership across an upgrade would bypass the family protocol.
+for member in "$service_user" "$runner_user" "$owner_user"; do
+  account_is_planned "$member" && continue
+  id "$member" >/dev/null 2>&1 || { echo "missing split-role account: $member" >&2; exit 70; }
+done
+for provider_member in \
+  "$executor_user" "$agent_gateway_user" "$grok_user" "$managed_claude_user"; do
+  if account_is_planned "$provider_member"; then
+    # All accounts created above use useradd --user-group.
+    provider_primary_group="$provider_member"
+  else
+    provider_primary_group="$(id -gn "$provider_member")" \
+      || { echo "cannot resolve primary group for $provider_member" >&2; exit 70; }
+  fi
+  if [[ "$provider_primary_group" == "$client_group" \
+     || "$provider_primary_group" == "$blob_group" ]]; then
+    echo "refusing provider primary group on a raw control/CAS boundary: $provider_member" >&2
+    exit 70
+  fi
+done
+capture_group_memberships
+# Set the complete supplementary member sets, not just the known additions.
+# This removes stale provider or historical UIDs that an upgrade did not know
+# by name while preserving an exact snapshot for rollback.
+run gpasswd --members "$service_user,$runner_user,$owner_user" "$client_group"
+run gpasswd --members "$service_user,$runner_user,$owner_user" "$blob_group"
+run gpasswd --members \
+  "$service_user,$executor_user,$agent_gateway_user,$grok_user,$managed_claude_user${remote_agent_members:+,$remote_agent_members}" \
+  "$agent_gateway_group"
+test_failure_checkpoint before-state-staging
+
+echo "[2/10] directories"
+capture_state_metadata
+ensure_directory "$service_user" "$service_group" 0751 "$state_dir"
+ensure_directory "$service_user" "$service_group" 0700 "$state_dir/backups"
+# Model usage reports (ai-link-model-report.timer) live next to the backups.
+ensure_directory "$service_user" "$service_group" 0700 "$state_dir/reports"
+ensure_directory "$service_user" "$service_group" 0700 "$state_dir/blobstore"
+if (( test_mode && ! dry_run )); then
+  # The fake root has no authority process to stop, but it still executes the
+  # exact SQLite metadata migration and keeps going through every staged
+  # generation surface before the transaction is committed.
+  capture_database_metadata
+  normalize_database_metadata
+  test_failure_checkpoint after-state-staging
+fi
+# useradd creates these homes, but their final mode/ownership is part of the
+# boundary rather than an implementation-defined distro default.
+ensure_directory "$runner_user" "$runner_group" 0700 "$runner_home"
+ensure_directory "$owner_user" "$owner_group" 0700 "$owner_home"
+ensure_directory "$agent_gateway_user" "$agent_gateway_group" 0700 \
+  "$agent_gateway_home"
+ensure_directory "$agent_gateway_user" "$agent_gateway_group" 0700 \
+  "$agent_gateway_home/.ssh"
+ensure_directory "$grok_user" "$grok_group" 0700 "$grok_home"
+ensure_directory "$grok_user" "$grok_group" 0700 "$grok_home/worktrees"
+ensure_directory "$grok_user" "$grok_group" 0700 \
+  "$grok_home/worktrees/ai-link-review"
+ensure_directory "$managed_claude_user" "$managed_claude_group" 0700 \
+  "$managed_claude_home"
+ensure_directory "$managed_claude_user" "$managed_claude_group" 0700 \
+  "$managed_claude_home/worktrees"
+ensure_directory "$owner_user" "$owner_user" 0700 "$owner_home/rpc"
+ensure_directory "$owner_user" "$owner_user" 0700 "$owner_home/backend-rpc"
+ensure_directory "$owner_user" "$owner_user" 0700 "$owner_home/client"
+ensure_directory "$runner_user" "$runner_user" 0700 "$runner_state"
+ensure_directory root root 0755 "$lib_dir"
+ensure_directory root root 0755 \
+  "$deployment_root_prefix/var/lib/ai-link-memory-publications"
+ensure_directory root "$runner_group" 0750 \
+  "$deployment_root_prefix/var/lib/ai-link-base-spool"
+ensure_directory root "$service_group" 0750 \
+  "$deployment_root_prefix/var/lib/ai-link-review-contexts"
+ensure_directory root root 0755 "$config_dir"
+ensure_directory "$service_user" "$service_group" 0700 "$signing_dir"
+ensure_directory root root 0755 "$public_signers_dir"
+
+# The control authority is the sole lifecycle writer. Ownerd submits signed
+# intent over the role-mapped broker socket and retains no write grant to this
+# directory; runner/owner shared-group membership grants read/traverse only.
+# Created empty and idempotently: an existing log is history and is never
+# truncated, only re-owned to the declared contract. Modes match
+# `fleet_marshal.nodes.NODE_LOG_MODE`/`NODE_LOCK_MODE`.
+state_metadata create node "$state_dir/nodes.jsonl" "$service_user:$client_group:0640"
+state_metadata create node "$state_dir/nodes.lock" "$service_user:$service_group:0600"
+
+echo "[3/10] service code"
+if (( ! dry_run )); then
+  prepare_state_file_rollback
+  bound_wrappers="$state_file_rollback_dir/wrappers"
+  python3 -IB - "$here" "$package_root" "$package_name" "$bound_wrappers" <<'PYWRAPPERS'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from install_profile import PYTHON_WRAPPERS, stamp_python_package
+for relative in PYTHON_WRAPPERS:
+    source = Path(sys.argv[2]) / relative
+    if source.exists():
+        destination = Path(sys.argv[4]) / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(stamp_python_package(source.read_bytes(), sys.argv[3]))
+PYWRAPPERS
+fi
+# Validate a complete package generation before the one atomic namespace swap.
+package_staged="$lib_dir/.${package_name}.new.$$"
+package_backup="$lib_dir/.${package_name}.rollback.$$"
+if (( dry_run )); then
+  activate_path "$package_staged" "$lib_dir/$package_name" "$package_backup"
+else
+  [[ ! -e "$package_staged" && ! -L "$package_staged" && ! -e "$package_backup" && ! -L "$package_backup" ]] \
+    || { echo "stale package deployment staging path" >&2; exit 70; }
+  cp -R "$package_root/$package_name" "$package_staged"
+  chown -R root:root "$package_staged"
+  # cp -R preserves source modes.  A release archive may live below a private
+  # 0700 staging root (or be unpacked under umask 0077), but the service UID
+  # must still be able to traverse and import the installed package.  Publish
+  # one deterministic, root-owned read-only package generation rather than
+  # inheriting the transport's incidental modes.
+  find "$package_staged" -type d -exec chmod 0755 {} +
+  find "$package_staged" -type f -exec chmod 0644 {} +
+  python3 -m compileall -q "$package_staged"
+  find "$package_staged" -name '__pycache__' -type d -prune -exec rm -rf {} +
+  activate_path "$package_staged" "$lib_dir/$package_name" "$package_backup"
+fi
+test_failure_checkpoint after-package-activation
+# The scheduler unit executes this root-owned entry point. The proposal-only
+# copy in the configured account's home is separate and cannot satisfy a system unit.
+activate_file "$package_root/ai-link" "$ai_link_bin" root root 0755 python
+activate_file "$package_root/bin/marshal" "$marshal_bin" root root 0755 python
+activate_file "$package_root/bin/alink" "$lib_dir/alink" root root 0755 python
+activate_file "$here/controld.py" "$lib_dir/controld.py" root root 0755 python
+activate_file "$here/install_profile.py" "$lib_dir/install_profile.py" root root 0644
+activate_file "$here/blobd.py" "$lib_dir/blobd.py" root root 0755 python
+activate_file "$here/ownerd.py" "$lib_dir/ownerd.py" root root 0755 python
+# Migration tooling. Neither starts, stops or reloads anything: staging an
+# inventory generation is configuration, and a running scheduler keeps serving
+# the generation it resolved until it is deliberately restarted.
+activate_file "$here/stage-inventory.py" "$lib_dir/stage-inventory.py" root root 0755 python
+if [[ -n "$linux_nodes_json" ]]; then
+  activate_file "$here/marshal_node_add.py" "$lib_dir/marshal_node_add.py" root root 0755 python
+fi
+activate_file "$here/node-conformance.py" "$lib_dir/node-conformance.py" root root 0755 python
+
+echo "[4/10] role map"
+activate_profile_file --runtime "$config_dir/deployment.json" root "$service_group" 0640
+if [[ -n "$center_checkpoint" ]]; then
+  activate_file "$center_checkpoint/coordinator-install.json" \
+    "$config_dir/coordinator-install.json" root root 0600 json
+  if [[ -d "$center_checkpoint/extension" ]]; then
+    ensure_directory root root 0755 "$config_dir/center-upgrade"
+    for extension_file in coordinator-extension.sh coordinator.sudoers \
+                          coordinator-extension.manifest.tsv coordinator-extension.endpoints.tsv; do
+      activate_file "$center_checkpoint/extension/$extension_file" \
+        "$config_dir/center-upgrade/$extension_file" root root 0644
+    done
+  fi
+fi
+if [[ -n "$served_lanes_json" ]]; then
+  if [[ -n "$linux_nodes_json" && ( -e "$config_dir/served-lanes.json" || -L "$config_dir/served-lanes.json" ) ]]; then
+    served_lanes_json="$(python3 -B "$here/coordinator_profile.py" "${profile_args[@]}" \
+      --render-served-lanes "${deployment_root_prefix:-/}")"
+  fi
+  activate_file <(printf '%s\n' "$served_lanes_json") "$config_dir/served-lanes.json" root root 0644
+fi
+# Root-owned and generation-coupled to the event schema: keeping an older map
+# after a code upgrade can either strand a new lifecycle event or, worse, keep
+# authority that the new build removed.  It contains no secret or local policy,
+# so every validated deployment replaces it atomically with the reviewed map.
+activate_profile_file "$here/ai-link-roles.json" "$config_dir/roles.json" root "$service_group" 0640
+activate_file <(printf '%s\n' "$registry_generation") "$config_dir/registry.json" root root 0644
+
+# Family capabilities are public bearer claims scoped to one task family, but
+# the MAC authority that mints them is private control-plane state.  It is
+# generated once on coordinator, never copied to an executor, and participates in the
+# install rollback only when this generation created it.
+if (( dry_run )); then
+  printf '  would: create %s once as %s:%s 0600\n' \
+    "$agent_capability_key" "$service_user" "$service_group"
+else
+  if [[ ! -e "$agent_capability_key" && ! -L "$agent_capability_key" ]]; then
+    agent_key_staged="$config_dir/.agent-capability.key.new.$$"
+    python3 - "$agent_key_staged" <<'PY'
+import os
+import secrets
+import sys
+
+path = sys.argv[1]
+descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+try:
+    os.write(descriptor, (secrets.token_hex(32) + "\n").encode("ascii"))
+    os.fsync(descriptor)
+finally:
+    os.close(descriptor)
+PY
+    chown "$service_user:$service_group" "$agent_key_staged"
+    chmod 0600 "$agent_key_staged"
+    activate_path "$agent_key_staged" "$agent_capability_key" \
+      "$config_dir/.agent-capability.key.rollback.$$"
+  fi
+  [[ -f "$agent_capability_key" && ! -L "$agent_capability_key" ]] \
+    || { echo "agent capability authority key is incomplete or unsafe" >&2; exit 70; }
+  [[ "$(stat -c '%U:%G:%a:%h:%s' "$agent_capability_key")" == \
+      "$service_user:$service_group:600:1:65" ]] \
+    || { echo "agent capability authority key has unsafe metadata" >&2; exit 70; }
+fi
+
+# Remote executors never receive signing material. Each host has a distinct
+# Ed25519 private key under the control UID; only its OpenSSH allowed_signers
+# line is exported for installation on that endpoint. Re-installation keeps
+# existing keys. Rotation is explicit: stop control, replace one private key,
+# run this installer, deploy the matching public line, then restart control.
+remote_signing_hosts=("$mac_host")
+if [[ -z "$named_linux_nodes" ]]; then
+  remote_signing_hosts+=("$linux_host")
+fi
+for host in "${remote_signing_hosts[@]}"; do
+  private="$signing_dir/$host.ed25519"
+  public="$public_signers_dir/$host.allowed_signers"
+  if (( dry_run )); then
+    printf '  would: create %s once as %s:0600 and export public verifier %s\n' \
+      "$private" "$service_user" "$public"
+  else
+    if [[ ! -e "$private" && ! -L "$private" ]]; then
+    # The authority UID intentionally cannot traverse /etc/ai-link itself.
+    # Generate in a root-private staging directory, then install only the
+    # private bytes with their final authority ownership and mode.
+    key_stage="$(mktemp -d "$config_dir/.remote-signing-key.XXXXXX")"
+    chmod 0700 "$key_stage"
+    ssh-keygen -q -t ed25519 -N '' -C "ai-link-control:$host" \
+      -f "$key_stage/$host.ed25519"
+    install -o "$service_user" -g "$service_group" -m 0600 \
+      "$key_stage/$host.ed25519" "$private"
+    created_once_files+=("$private")
+    unlink "$key_stage/$host.ed25519"
+    unlink "$key_stage/$host.ed25519.pub"
+    rmdir "$key_stage"
+    fi
+    public_staged="$public.generated.$$"
+    public_key="$(ssh-keygen -y -f "$private" \
+      | awk 'NF >= 2 { print $1 " " $2; exit }')" \
+      || { echo "cannot read remote signing key for $host" >&2; exit 78; }
+    [[ -n "$public_key" ]] || { echo "cannot read remote signing key for $host" >&2; exit 78; }
+    printf 'ai-link-control:%s %s\n' "$host" "$public_key" > "$public_staged"
+    chown root:root "$public_staged"
+    chmod 0644 "$public_staged"
+    activate_path "$public_staged" "$public" "$public.rollback.$$"
+  fi
+done
+
+echo "[5/10] coordinator adapter boundary"
+ensure_directory root root 0755 "$libexec_dir"
+activate_file "$here/ai-link-model-report" \
+  "$libexec_dir/ai-link-model-report" root root 0755 python
+activate_file "$package_root/bin/ai-link-family-mcp" \
+  "$libexec_dir/ai-link-family-mcp" root root 0755 python
+activate_file "$package_root/bin/ai-link-remote" \
+  "$remote_bin" root root 0755 python
+if [[ -n "$private_module" ]]; then
+  install_private_transports
+  install_private_client_profile
+  install_private_backup
+fi
+if [[ -n "$linux_nodes_json" ]]; then
+  activate_file "$package_root/bin/node_profile.py" \
+    "$libexec_dir/node_profile.py" root root 0644 python
+  activate_file "$package_root/bin/ai-link-node-transport" \
+    "$libexec_dir/ai-link-linux-node-transport" root root 0755 python
+  activate_file "$package_root/bin/ai-link-linux-node-ssh" \
+    "$libexec_dir/ai-link-linux-node-ssh" root root 0755 python
+  if [[ ! -e "$config_dir/linux-nodes.json" && ! -L "$config_dir/linux-nodes.json" ]]; then
+    activate_file <(printf '%s\n' "$linux_nodes_json") \
+      "$config_dir/linux-nodes.json" root root 0644 json
+  fi
+fi
+if [[ -n "$linux_node_transport_json" ]]; then
+  ensure_directory root root 0755 "$config_dir/transports"
+  activate_file <(printf '%s\n' "$linux_node_transport_json") \
+    "$config_dir/transports/ai-link-linux-node-transport.json" root root 0600 json
+  activate_file <(printf '%s\n' "$linux_node_ssh_json") \
+    "$config_dir/transports/ai-link-linux-node-ssh.json" root root 0600 json
+fi
+activate_home_file "$package_root/bin/ai-link-remote" \
+  "$executor_home/.local/bin/ai-link-remote" 0755 python
+if (( dry_run )); then
+  printf '  would: install sudoers rule after visudo -c\n'
+else
+  activate_profile_file "$here/ai-link-runner.sudoers" "$sudoers_file" root root 0440 sudoers
+fi
+# The snapshot the runner writes has to be readable by the agent that binds it,
+# and by nobody else: 0750, owned by the runner, group the agent's own.
+ensure_directory "$runner_user" "$agent_group" 2750 "$runner_state/memory-snapshots"
+activate_home_file "$package_root/skills/marshal/SKILL.md" \
+  "$executor_home/.agents/skills/ai-link/SKILL.md" 0644 none
+activate_home_file "$package_root/ai-link" \
+  "$executor_home/.local/bin/ai-link" 0755 python
+activate_home_file "$package_root/bin/alink" \
+  "$executor_home/.local/bin/alink" 0755 python
+activate_home_file "$package_root/bin/marshal" \
+  "$executor_home/.local/bin/marshal" 0755 python
+
+echo "[6/10] owner ingress"
+# The only path by which a decision made off this machine becomes an approval on
+# it. No listener, no port: a forced command on one key, and a signed intent on
+# stdin. The key material is the owner's to generate; this only prepares the
+# place for it.
+activate_file "$package_root/bin/ai-link-owner-gateway" \
+  "$libexec_dir/ai-link-owner-gateway" root root 0755 python
+activate_file "$package_root/bin/ai-link-owner-keygen" \
+  "$libexec_dir/ai-link-owner-keygen" root root 0755 python
+ensure_directory "$owner_user" "$owner_user" 0700 "$owner_home/.ssh"
+owner_authorized="$owner_home/.ssh/authorized_keys"
+owner_key_created=0
+if (( dry_run )); then
+  if [[ ! -f "$owner_authorized" ]]; then
+    activate_file "$here/ai-link-owner.authorized_keys.gateway" \
+      "$owner_authorized" "$owner_user" "$owner_user" 0600
+    owner_key_created=1
+  fi
+else
+  previous_count=${#activated_destinations[@]}
+  activate_state_file "$here/ai-link-owner.authorized_keys.gateway" \
+    "$owner_authorized" "$owner_user:$owner_user:0600" seed
+  if (( ${#activated_destinations[@]} > previous_count )); then
+    owner_key_created=1
+  fi
+fi
+if (( owner_key_created )); then
+  echo "  edit /var/lib/ai-link-owner/.ssh/authorized_keys: put the owner's real key in it"
+fi
+echo "  then, as the owner:  sudo -u $owner_user $libexec_dir/ai-link-owner-keygen"
+
+# A second forced-command identity carries only family-scoped agent frames. Its
+# public half is an explicit install input; this installer never creates,
+# copies, reads or stores the Mac node private half.
+activate_file "$package_root/bin/ai-link-agent-gateway" \
+  "$libexec_dir/ai-link-agent-gateway" root root 0755 python
+if (( dry_run )); then
+  printf '  would: install one Mac node public key as %s/.ssh/authorized_keys for %s\n' \
+    "$agent_gateway_home" "$agent_gateway_user"
+else
+  prepare_state_file_rollback
+  agent_authorized_staged="$state_file_rollback_dir/agent-key"
+  printf '%s %s %s\n' \
+    'command="/usr/local/libexec/ai-link/ai-link-agent-gateway",no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,restrict' \
+    "$mac_agent_key_fields" "$relay_key_comment" > "$agent_authorized_staged"
+  activate_state_file "$agent_authorized_staged" "$agent_gateway_home/.ssh/authorized_keys" \
+    "$agent_gateway_user:$agent_gateway_group:0600"
+fi
+echo "  Mac node agent admission uses only the supplied public key and the bounded gateway"
+
+echo "[7/10] client config"
+agent_client_state_logical="$executor_home_logical/.local/share/ai-link-agent"
+agent_client_state="$deployment_root_prefix$agent_client_state_logical"
+ensure_directory "$executor_user" "$agent_group" 0700 "$agent_client_state"
+if (( dry_run )); then
+  printf '  would: write %s\n' "$config_dir/config.json"
+else
+  config_staged="$config_dir/config.json.generated.$$"
+  cat > "$config_staged" <<JSON
+{
+  "schema_version": 1,
+  "state_dir": "$agent_client_state_logical",
+  "node_state_dir": "$state_dir_logical",
+  "client_role": "claude",
+  "registry": "$config_dir_logical/registry.json",
+  "control": {"backend": "agent-only"},
+  "agent": {"transport": "unix", "socket": "$runtime_dir_logical/agent.sock", "server_bound": true},
+  "trust_environment": false
+}
+JSON
+  chown root:"$agent_group" "$config_staged"
+  chmod 0640 "$config_staged"
+  activate_path "$config_staged" "$config_dir/config.json" \
+    "$config_dir/config.json.rollback.$$"
+fi
+# The scheduler is a different kernel principal and therefore gets a different
+# private cache.  It still talks to the same broker; this file grants no owner
+# RPC key or owner operation.
+if (( dry_run )); then
+  printf '  would: write %s\n' "$config_dir/runner.json"
+else
+  runner_config_staged="$config_dir/runner.json.generated.$$"
+  cat > "$runner_config_staged" <<JSON
+{
+  "schema_version": 1,
+  "state_dir": "$runner_state_logical",
+  "node_state_dir": "$state_dir_logical",
+  "client_role": "runner",
+  "registry": "$config_dir_logical/registry.json",
+  "control": {"backend": "broker", "socket": "$runtime_dir_logical/control.sock"},
+  "trust_environment": false
+}
+JSON
+  chown root:"$runner_user" "$runner_config_staged"
+  chmod 0640 "$runner_config_staged"
+  activate_path "$runner_config_staged" "$config_dir/runner.json" \
+    "$config_dir/runner.json.rollback.$$"
+fi
+
+echo "[8/10] units"
+for unit in ai-link-control.service ai-link-model-report.service ai-link-model-report.timer \
+            ai-link-blob.service ai-link-blob.socket ai-link-owner.service ai-link-owner.socket \
+            ${private_units[@]+"${private_units[@]}"}; do
+  activate_profile_file "$here/$unit" "$unit_dir/$unit" root root 0644
+done
+# The scheduler unit is installed but deliberately not enabled: it runs with
+# --executor live, so switching it on is step 7 of E2E-CHECKLIST.md and an
+# owner's decision, never an install-time side effect.
+activate_profile_file "$here/ai-link-runner.service" "$unit_dir/ai-link-runner.service" root root 0644
+activate_profile_file "$here/ai-link.tmpfiles.conf" "$tmpfiles_dir/ai-link.conf" root root 0644
+if (( test_mode && ! dry_run )); then
+  # This checkpoint is deliberately after package, family MCP, coordinator binaries,
+  # agent CLI/skill/config and every relevant unit have entered the same
+  # rollback journal. No real account or service command is reachable because
+  # the marked harness PATH contains the complete fake command set.
+  test_failure_checkpoint after-surface-staging
+  activate_install_receipt
+  test_failure_checkpoint after-receipt-activation
+  commit_deployment
+  echo "AI-Link control full-surface test transaction complete"
+  exit 0
+fi
+run systemd-tmpfiles --create "$tmpfiles_dir/ai-link.conf"
+run systemctl daemon-reload
+
+echo "[9/10] enable"
+# Freeze SQLite before migrating the existing DB/WAL/SHM generation. Doing
+# this after all files validate keeps the service interruption short, and the
+# EXIT trap restores both metadata and the old active unit on any later error.
+if [[ -z "$center_checkpoint" ]]; then
+  quiesce_clients
+  run systemctl stop ai-link-control.service
+fi
+capture_database_metadata
+normalize_database_metadata
+[[ -z "$center_checkpoint" ]] || center_authority_started=1
+run systemctl enable --now ai-link-control.service
+if [[ -n "$private_module" ]]; then
+  enable_private_backup
+fi
+run systemctl enable --now ai-link-model-report.timer
+run systemctl enable --now ai-link-blob.socket
+run systemctl enable --now ai-link-owner.socket
+resume_clients
+echo "  ai-link-runner.service is installed and NOT enabled; see E2E-CHECKLIST.md step 7"
+
+echo "[10/10] verify"
+run python3 "$here/verify-endpoints.py" --host coordinator --source-only --profile "$profile_file" --repo-root "$repo_root"
+# The role map is validated before the service is trusted to enforce it: a map
+# naming an account that does not exist would otherwise be a start-time crash.
+# Run the installed copy as the authority UID: the signing directory is 0700
+# ai-link-control and a root check would reject that correct ownership.
+if (( dry_run )); then
+  printf '  would: runuser -u %s -g %s -- python3 /usr/local/lib/ai-link/controld.py --check\n' \
+    "$service_user" "$service_group"
+else
+  runuser -u "$service_user" -g "$service_group" -- python3 /usr/local/lib/ai-link/controld.py \
+    --check --socket unused --store unused \
+    --socket-group "$client_group" \
+    --agent-socket unused-agent --agent-capability-key "$agent_capability_key" \
+    --agent-group "$agent_gateway_group" \
+    --roles "$config_dir/roles.json" --registry "$config_dir/registry.json" \
+    --deployment-profile "$config_dir/deployment.json" \
+    --remote-keys "$signing_dir"
+fi
+if (( dry_run == 0 )); then
+  # Every manifest row against the machine itself: accounts, ownership, modes,
+  # the socket. A partly applied boundary is not a smaller boundary.
+  python3 "$here/verify-ai-link-control.py" --profile "$profile_file" \
+    || { echo "the installed control plane does not match its manifest" >&2; exit 70; }
+  python3 "$here/verify-endpoints.py" --host coordinator --profile "$profile_file" --repo-root "$repo_root" \
+    || { echo "the installed coordinator endpoints do not match exact source hashes" >&2; exit 70; }
+fi
+if (( dry_run == 0 )); then
+  systemctl is-active --quiet ai-link-control.service \
+    || { echo "the control service did not start; see journalctl -u ai-link-control" >&2; exit 70; }
+  test -S "$runtime_dir/control.sock" || { echo "socket missing: $runtime_dir/control.sock" >&2; exit 70; }
+  test -S "$runtime_dir/agent.sock" || { echo "socket missing: $runtime_dir/agent.sock" >&2; exit 70; }
+  test -S "$runtime_dir/blob.sock" || { echo "socket missing: $runtime_dir/blob.sock" >&2; exit 70; }
+  test -S "$runtime_dir/owner.sock" || { echo "socket missing: $runtime_dir/owner.sock" >&2; exit 70; }
+  # The whole point: the executor must not be able to write the authority.
+  if sudo -u "$executor_user" test -w "$state_dir/control.sqlite3" 2>/dev/null; then
+    echo "REFUSING: $executor_user can write the control store; the boundary is not in place" >&2
+    exit 70
+  fi
+  echo
+  echo "Installed. The executor user must re-login for its new group to apply."
+  echo "Then: ai-link doctor   (it should no longer warn about same-UID authority)"
+fi
+activate_install_receipt
+commit_deployment

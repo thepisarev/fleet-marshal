@@ -1,0 +1,111 @@
+#!/usr/bin/python3 -IB
+"""Reach a catalog Codex forced command over an administrator-pinned route."""
+
+import os
+import re
+import sys
+from importlib.machinery import ModuleSpec
+from pathlib import Path
+
+# Bound to the same release as this executable, even while both trees exist.
+PACKAGE_NAME = "fleet_marshal"
+if PACKAGE_NAME not in ("ai_link", "fleet_marshal"):
+    raise ImportError(f"unsupported package name: {PACKAGE_NAME}")
+__package__ = PACKAGE_NAME
+__spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
+
+for package_root in (Path(__file__).resolve().parent.parent, Path("/usr/local/lib/ai-link")):
+    if (package_root / PACKAGE_NAME).is_symlink():
+        raise ImportError(f"symlinked package: {package_root / PACKAGE_NAME}")
+    if (package_root / PACKAGE_NAME).is_dir():
+        sys.path.insert(0, str(package_root))
+        break
+
+from .linux_node_catalog import (
+    FORCED_COMMAND, LEGACY_ENDPOINT, LINUX_GATE, PENDING_CATALOG_PATH, PENDING_HEALTH_ENV,
+    ROUTE_DIGEST_ENV, codex_node_for_endpoint, load_candidate_catalog, load_linux_nodes, validate_ssh,
+    ssh_pin_host,
+)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from node_profile import endpoint_path, trusted_file
+
+
+PROGRAM = LINUX_GATE
+ENDPOINT = endpoint_path(FORCED_COMMAND)
+VERBS = {"health", "preflight", "prepare", "import-base", "export-base", "restore",
+         "start", "status", "get", "manifest", "chunk", "cancel", "cleanup"}
+
+
+def ssh_command(route, argv, *, endpoint=ENDPOINT, signed_health=False):
+    if len(argv) < 2 or argv[0] != endpoint or argv[1] not in VERBS:
+        raise ValueError("only the pinned Codex endpoint and its verbs are served")
+    if argv[1] == "health":
+        if len(argv) != (3 if signed_health else 2):
+            raise ValueError("unexpected health operands")
+    if argv[1] != "health" or signed_health:
+        if len(argv) < 3 or not re.fullmatch(r"[A-Za-z0-9_.-]{32,8192}", argv[2]):
+            raise ValueError("malformed remote capability")
+    if any(not re.fullmatch(r"[A-Za-z0-9._/-]+", token) for token in argv[3:]):
+        raise ValueError("malformed remote token")
+
+    route = validate_ssh(route)
+    host, user, port = route["host"], route["user"], route["port"]
+    key, known = route["identity"], route["known_hosts"]
+    trusted_file(Path(key), mode=0o600)
+    known_path = trusted_file(Path(known), mode=0o600)
+    with known_path.open("rb") as stream:
+        data = stream.read(16385)
+    if len(data) > 16384:
+        raise ValueError("oversized SSH host pin")
+    pins = [line.split() for line in data.decode("ascii").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+    pin_host = ssh_pin_host(host, port)
+    if (len(pins) != 1 or len(pins[0]) != 3 or pins[0][:2] != [pin_host, "ssh-ed25519"]
+            or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", pins[0][2])):
+        raise ValueError("expected one literal Ed25519 host pin for the configured target")
+
+    options = (
+        "BatchMode=yes", "IdentitiesOnly=yes", "IdentityAgent=none",
+        "PreferredAuthentications=publickey", "ClearAllForwardings=yes",
+        "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "RequestTTY=no",
+        "ConnectTimeout=5", "ConnectionAttempts=1", "ServerAliveInterval=15",
+        "ServerAliveCountMax=2", "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
+        "HostKeyAlgorithms=ssh-ed25519",
+        "GlobalKnownHostsFile=/dev/null", f"UserKnownHostsFile={known}",
+    )
+    return ["/usr/bin/ssh", "-F", "/dev/null", "-p", str(port), "-i", key,
+            *(arg for option in options for arg in ("-o", option)), "--",
+            f"{user}@{host}", *argv]
+
+
+def main():
+    if os.geteuid() != 0:
+        print(f"{PROGRAM}: transport must run as root", file=sys.stderr)
+        return 77
+    try:
+        if len(sys.argv) < 3:
+            raise ValueError("missing installed endpoint and verb")
+        # An older installed transport passed the forced path for the one
+        # legacy route. A named route always arrives as its logical endpoint.
+        endpoint = LEGACY_ENDPOINT if sys.argv[1] == ENDPOINT else sys.argv[1]
+        pending = os.environ.get(PENDING_HEALTH_ENV) == "1"
+        if pending and sys.argv[2] != "health":
+            raise ValueError("a pending enrollment route is available only for health")
+        catalog = load_candidate_catalog(PENDING_CATALOG_PATH) if pending else load_linux_nodes()
+        node = codex_node_for_endpoint(catalog, endpoint)
+        if sys.argv[1] != ENDPOINT or ROUTE_DIGEST_ENV in os.environ:
+            if os.environ.get(ROUTE_DIGEST_ENV) != node.route_digest:
+                raise ValueError("Linux node SSH route changed or was not bound by the helper"
+                                 if node.serves_linux_codex else "macOS node SSH route changed")
+        forced = endpoint_path(node.forced_command)
+        command = ssh_command(node.ssh, [forced, *sys.argv[2:]],
+                              endpoint=forced, signed_health=node.serves_macos_codex)
+        os.execve(command[0], command, {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    except (OSError, TypeError, ValueError) as error:
+        print(f"{PROGRAM}: {error}", file=sys.stderr)
+        return 69
+
+
+if __name__ == "__main__":
+    sys.exit(main())

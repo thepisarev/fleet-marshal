@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Atomically stage the Telegram owner console for AI-Link.
+# This installer never creates/copies a token, never enables the unit and never
+# starts getUpdates.  `--verify-ready` is the separate pre-cutover network gate.
+set -Eeuo pipefail
+
+verify_ready=0
+dry_run=0
+upgrade_stopped=0
+root=
+commands=
+while (( $# )); do
+  case "$1" in
+    --verify-ready) verify_ready=1; shift ;;
+    --dry-run) dry_run=1; shift ;;
+    --upgrade-stopped) upgrade_stopped=1; shift ;;
+    --test-root) root="${2:?missing fake-root}"; shift 2 ;;
+    --test-command-dir) commands="${2:?missing fake commands directory}"; shift 2 ;;
+    *) echo "usage: $0 [--verify-ready | --upgrade-stopped] [--dry-run]" >&2; exit 64 ;;
+  esac
+done
+if (( verify_ready && (upgrade_stopped || dry_run) )); then
+  echo "--verify-ready is only for a standalone installation" >&2
+  exit 64
+fi
+if [[ -n "$root" || -n "$commands" ]]; then
+  marker="$root/.ai-link-control-install-test-root"
+  [[ $root == /* && $root != / && $commands == /* && ! -L $root && ! -L $commands &&
+     $(cd "$root" && pwd -P) == "$root" &&
+     ! -L $marker && -f $marker && $(cat "$marker") == AI-LINK-CONTROL-INSTALL-TEST-ROOT &&
+     -f $commands/.ai-link-control-test-commands ]] || { echo "invalid fake-root" >&2; exit 64; }
+  export PATH="$commands:/usr/bin:/bin"
+  for name in systemctl systemd-analyze getent id install; do
+    [[ $(command -v "$name") == "$commands/$name" ]] || { echo "missing fake command: $name" >&2; exit 64; }
+  done
+  (( upgrade_stopped )) || { echo "fake-root requires --upgrade-stopped" >&2; exit 64; }
+else
+  (( EUID == 0 )) || { echo "installer must run as root" >&2; exit 77; }
+fi
+command -v systemctl >/dev/null || { echo "systemd is required" >&2; exit 78; }
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source_root="$(cd "$here/.." && pwd)"
+atomic="$(cd "$source_root/../install" && pwd)/atomic-install.py"
+manifest="$here/telegram-owner.manifest.tsv"
+poller_preflight="$here/assert-poller-stopped-disabled"
+code_live="$root/usr/local/lib/ai-link-telegram-owner"
+code_stage="$root/usr/local/lib/.ai-link-telegram-owner.new.$$"
+code_backup="$root/usr/local/lib/.ai-link-telegram-owner.rollback.$$"
+unit="$root/etc/systemd/system/ai-link-telegram-owner.service"
+tmpfiles="$root/usr/lib/tmpfiles.d/ai-link-telegram-owner.conf"
+private_dirs=("$root/var/lib/ai-link-owner-telegram" "$root/var/lib/ai-link-owner/rpc")
+declare -a destinations=() backups=()
+committed=0
+manager_dirty=0
+staging_path=
+
+rollback() {
+  local status=$?
+  if (( status != 0 && committed == 0 )); then
+    local index
+    if [[ -n "$staging_path" ]]; then
+      python3 "$atomic" discard "$staging_path" || true
+    fi
+    for (( index=${#destinations[@]}-1; index>=0; index-- )); do
+      python3 "$atomic" rollback "${backups[$index]}" "${destinations[$index]}" || true
+    done
+    (( manager_dirty == 0 )) || systemctl daemon-reload || true
+  fi
+  exit "$status"
+}
+trap rollback EXIT
+
+activate() {
+  # After calling swap, a staging path could hold the outgoing generation.
+  staging_path=
+  python3 "$atomic" swap "$1" "$2" "$3"
+  destinations+=("$2"); backups+=("$3")
+  [[ $2 != "$unit" ]] \
+    || manager_dirty=1
+}
+
+for required in "$atomic" "$manifest" "$poller_preflight"; do
+  [[ -f "$required" && ! -L "$required" ]] || { echo "unsafe/missing installer input: $required" >&2; exit 70; }
+done
+getent passwd ai-link-owner >/dev/null || { echo "ai-link-owner account is absent; install AI-Link core first" >&2; exit 69; }
+getent group ai-link >/dev/null || { echo "ai-link group is absent; install AI-Link core first" >&2; exit 69; }
+id -nG ai-link-owner | tr ' ' '\n' | grep -Fxq ai-link \
+  || { echo "ai-link-owner is not a member of ai-link" >&2; exit 69; }
+
+# The center can preserve enablement links while the poller is stopped.
+# Its dry-run runs before the stop and only classifies the current state.
+poller_options=(--systemctl systemctl)
+if (( upgrade_stopped )); then
+  poller_options+=(--allow-enabled)
+  if (( dry_run )); then poller_options+=(--inspect); fi
+fi
+"$poller_preflight" "${poller_options[@]}" >/dev/null
+
+if (( upgrade_stopped )); then
+  command -v systemd-analyze >/dev/null || { echo "systemd-analyze is required" >&2; exit 78; }
+else
+  command -v systemd-tmpfiles >/dev/null || { echo "systemd-tmpfiles is required" >&2; exit 78; }
+fi
+for destination in "$code_live" "$unit" "$tmpfiles" "${private_dirs[@]}"; do
+  parent="${destination%/*}"
+  while [[ -n "$parent" && "$parent" != "$root" ]]; do
+    [[ ! -L "$parent" ]] || { echo "symlink in destination parent: $parent" >&2; exit 70; }
+    parent="${parent%/*}"
+  done
+  [[ ! -L "$destination" ]] || { echo "symlink destination: $destination" >&2; exit 70; }
+done
+[[ ! -e "$code_live" || -d "$code_live" ]] \
+  || { echo "expected code directory: $code_live" >&2; exit 70; }
+if (( upgrade_stopped )); then
+  for path in "${private_dirs[@]}"; do
+    [[ -d "$path" ]] || { echo "missing private directory: ${path#"$root"}" >&2; exit 69; }
+    if [[ -z "$root" && $(stat -c %U:%G:%a "$path") != ai-link-owner:ai-link-owner:700 ]]; then
+      echo "wrong private directory metadata: ${path#"$root"}" >&2
+      exit 69
+    fi
+  done
+fi
+
+# Complete the read-only source/staging preflight before creating even a
+# private state directory.  Rollback remains necessary for later I/O failures,
+# but malformed inputs and stale generation names cannot cause a partial stage.
+[[ -f "$source_root/ai-link-telegram-owner" && ! -L "$source_root/ai-link-telegram-owner" ]] \
+  || { echo "unsafe/missing launcher source" >&2; exit 70; }
+for directory in "$source_root/fleet_marshal_telegram_owner" "$source_root/systemd"; do
+  [[ -d "$directory" && ! -L "$directory" ]] \
+    || { echo "unsafe/missing package directory: $directory" >&2; exit 70; }
+done
+for source in "$source_root"/fleet_marshal_telegram_owner/*.py \
+  "$source_root/systemd/ai-link-telegram-owner.service" \
+  "$source_root/systemd/ai-link-telegram-owner.tmpfiles"; do
+  [[ -f "$source" && ! -L "$source" ]] \
+    || { echo "unsafe/missing package source: $source" >&2; exit 70; }
+done
+[[ ! -e "$code_stage" && ! -L "$code_stage" && ! -e "$code_backup" && ! -L "$code_backup" ]] \
+  || { echo "stale code staging path" >&2; exit 70; }
+for destination in "$unit" "$tmpfiles"; do
+  [[ ! -e "$destination" || -f "$destination" ]] \
+    || { echo "expected regular file: $destination" >&2; exit 70; }
+  staged="${destination}.new.$$"; backup="${destination}.rollback.$$"
+  [[ ! -e "$staged" && ! -L "$staged" && ! -e "$backup" && ! -L "$backup" ]] \
+    || { echo "stale staging path beside $destination" >&2; exit 70; }
+done
+python3 -IB - "$manifest" "$source_root" "$source_root"/fleet_marshal_telegram_owner/*.py <<'PY'
+import ast
+import sys
+from pathlib import Path
+
+manifest, root, *modules = map(Path, sys.argv[1:])
+code = "/usr/local/lib/ai-link-telegram-owner"
+launcher = "ai-link-telegram-owner"
+expected = {
+    (launcher, f"{code}/{launcher}", "0755"),
+    ("systemd/ai-link-telegram-owner.service", "/etc/systemd/system/ai-link-telegram-owner.service", "0644"),
+    ("systemd/ai-link-telegram-owner.tmpfiles", "/usr/lib/tmpfiles.d/ai-link-telegram-owner.conf", "0644"),
+}
+for module in modules:
+    relative = module.relative_to(root).as_posix()
+    expected.add((relative, f"{code}/{relative}", "0644"))
+rows = [
+    tuple(line.split("\t"))
+    for line in manifest.read_text().splitlines()
+    if line and not line.startswith("#")
+]
+if len(rows) != len(expected) or set(rows) != {
+    ("file", source, destination, "root", "root", mode)
+    for source, destination, mode in expected
+}:
+    sys.exit("Telegram owner manifest does not match the package layout")
+
+for source in (root / launcher, *modules):
+    ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+PY
+if (( dry_run )); then
+  echo "Telegram owner installer preflight passed."
+  exit 0
+fi
+if (( verify_ready )); then
+  python3 -I -B - "$source_root" /etc/ai-link/telegram-owner.json <<'PY'
+import pwd
+import runpy
+import sys
+from pathlib import Path
+
+config_module = runpy.run_path(str(Path(sys.argv[1]) / "fleet_marshal_telegram_owner/config.py"))
+ConfigError = config_module["ConfigError"]
+
+try:
+    account = pwd.getpwnam("ai-link-owner")
+    owner = (account.pw_uid, account.pw_gid)
+    config = config_module["load_config"](sys.argv[2], validate_token=False, owner=owner)
+    for path in (config.token_file, config.owner_key):
+        config_module["check_private_metadata"](path, path.lstat(), owner=owner)
+except (ConfigError, KeyError, OSError) as error:
+    print(error, file=sys.stderr)
+    sys.exit(69)
+PY
+fi
+
+if (( ! upgrade_stopped )); then
+  for path in "${private_dirs[@]}"; do
+    install -d -o ai-link-owner -g ai-link-owner -m 0700 "$path"
+  done
+fi
+
+staging_path="$code_stage"
+install -d -o root -g root -m 0755 "$code_stage"
+install -d -o root -g root -m 0755 "$code_stage/fleet_marshal_telegram_owner"
+install -o root -g root -m 0755 "$source_root/ai-link-telegram-owner" "$code_stage/ai-link-telegram-owner"
+for source in "$source_root"/fleet_marshal_telegram_owner/*.py; do
+  install -o root -g root -m 0644 "$source" "$code_stage/fleet_marshal_telegram_owner/$(basename "$source")"
+done
+activate "$code_stage" "$code_live" "$code_backup"
+
+for spec in \
+  "$source_root/systemd/ai-link-telegram-owner.service:$unit" \
+  "$source_root/systemd/ai-link-telegram-owner.tmpfiles:$tmpfiles"; do
+  source=${spec%%:*}; destination=${spec#*:}
+  staged="${destination}.new.$$"; backup="${destination}.rollback.$$"
+  staging_path="$staged"
+  install -o root -g root -m 0644 "$source" "$staged"
+  activate "$staged" "$destination" "$backup"
+done
+
+systemctl daemon-reload
+if (( ! upgrade_stopped )); then systemd-tmpfiles --create "$tmpfiles"; fi
+if command -v systemd-analyze >/dev/null; then systemd-analyze verify "$unit" >/dev/null; fi
+
+while IFS=$'\t' read -r kind source destination owner group mode; do
+  [[ -z "$kind" || $kind == \#* ]] && continue
+  [[ $kind == file ]] || { echo "unknown manifest kind: $kind" >&2; exit 70; }
+  destination="$root$destination"
+  [[ -f "$destination" && ! -L "$destination" ]] || { echo "missing installed file: $destination" >&2; exit 70; }
+  [[ -n "$root" || $(stat -c %U:%G:%a "$destination") == "$owner:$group:${mode#0}" ]] \
+    || { echo "wrong metadata: $destination" >&2; exit 70; }
+  cmp -s "$source_root/$source" "$destination" || { echo "byte mismatch: $destination" >&2; exit 70; }
+done < "$manifest"
+
+if (( ! upgrade_stopped )); then
+  for path in "${private_dirs[@]}"; do
+    [[ $(stat -c %U:%G:%a "$path") == ai-link-owner:ai-link-owner:700 ]] \
+      || { echo "wrong private directory metadata: $path" >&2; exit 70; }
+  done
+fi
+
+"$poller_preflight" "${poller_options[@]}" >/dev/null
+
+if (( verify_ready )); then
+  runuser -u ai-link-owner -- "$code_live/ai-link-telegram-owner" \
+    --config /etc/ai-link/telegram-owner.json --check
+fi
+
+committed=1
+for backup in "${backups[@]}"; do
+  python3 "$atomic" discard "$backup" || echo "warning: retained rollback path $backup" >&2
+done
+if (( upgrade_stopped )); then
+  echo "Telegram owner sidecar staged and verified with the poller stopped."
+  exit 0
+fi
+echo "Telegram owner sidecar staged, verified, stopped and disabled."
+if (( verify_ready )); then echo "Identity/webhook/signed-ping pre-cutover check passed."; fi

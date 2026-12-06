@@ -33,13 +33,13 @@ from unittest.mock import Mock, patch
 import tempfile
 from pathlib import Path
 
-AI_LINK = Path(__file__).resolve().parent.parent / "ai-link"
+AI_LINK = Path(__file__).resolve().parent.parent / "marshal"
 if str(AI_LINK) not in sys.path:
     sys.path.insert(0, str(AI_LINK))
 
-from ai_link.prompts import DELIMITER, TEST_POLICY_PREFIX  # noqa: E402
-from ai_link.remote_capability import mint  # noqa: E402
-from ai_link.util import hash_object, sha256  # noqa: E402
+from fleet_marshal.prompts import DELIMITER, TEST_POLICY_PREFIX  # noqa: E402
+from fleet_marshal.remote_capability import mint  # noqa: E402
+from fleet_marshal.util import hash_object, sha256  # noqa: E402
 from tests.test_endpoints import (  # noqa: E402
     ATTEMPT, TASK_ID, _CodexStartFixture, endpoint_token, install_endpoint_verifier,
     private_endpoint_fixture, signing_material,
@@ -789,9 +789,9 @@ observe_attempt
         self.assertNotIn('"${relay_args[@]}"', worker[queued:])
 
     def test_signed_capability_can_expire_while_authorized_invocation_waits(self):
-        from ai_link.remote_capability import mint, verify
-        from ai_link.util import hash_object
-        from ai_link.errors import AiLinkError
+        from fleet_marshal.remote_capability import mint, verify
+        from fleet_marshal.util import hash_object
+        from fleet_marshal.errors import AiLinkError
         endpoint = Path(__file__).with_name('ai-link-codex-task').read_text()
         worker = endpoint.split('\n  start)', 1)[1].split('\n  status)', 1)[0]
         verification = worker[worker.index('    capability_claims="$('):worker.index('    project="$(project_dir', worker.index('    capability_claims="$('))]
@@ -816,7 +816,7 @@ observe_attempt
             verifier.write_text('#!' + sys.executable + '\n' +
                 'import json, os, pathlib, sys\n' +
                 'sys.path.insert(0, ' + repr(str(AI_LINK)) + ')\n' +
-                'from ai_link.remote_capability import verify\n' +
+                'from fleet_marshal.remote_capability import verify\n' +
                 'root=pathlib.Path(os.environ["FIXTURE_ROOT"])\n' +
                 'spec=json.loads((root/"spec.json").read_text())\n' +
                 'value=verify(spec["token"],pathlib.Path(spec["allowed"]),provider="codex",host="mac-node",verb="start",operands=spec["operands"],payload_sha256=spec["payload"],now=int((root/"clock").read_text()))\n' +
@@ -997,14 +997,18 @@ kill() { printf continued > "$directory/resumed"; }
             (work / 'json.py').write_text('raise RuntimeError("shadowed json")')
             (work / 'ai_link').mkdir()
             (work / 'ai_link/__init__.py').write_text('raise RuntimeError("shadowed package")')
-            (trusted / 'ai_link').mkdir(parents=True)
-            (trusted / 'ai_link/__init__.py').write_text('')
-            (trusted / 'ai_link/live_supervisor.py').write_text('import json,sys; print(json.dumps(sys.argv[1:]))')
-            result = subprocess.run(['/usr/bin/python3', '-I', '-c', bootstrap, str(trusted), 'provider', str(work)],
-                                    cwd=work, env={**os.environ, 'PYTHONPATH': str(work)},
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout), ['provider', str(work)])
+            for package in ("ai_link", "fleet_marshal"):
+                library = trusted / package
+                library.mkdir(parents=True)
+                (library / "__init__.py").write_text("")
+                (library / "live_supervisor.py").write_text(
+                    'import json,sys; print(json.dumps([__package__, *sys.argv[1:]]))')
+                result = subprocess.run(
+                    ["/usr/bin/python3", "-I", "-c", bootstrap, str(trusted), package, "provider", str(work)],
+                    cwd=work, env={**os.environ, "PYTHONPATH": str(work)},
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [package, "provider", str(work)])
 
     def test_lock_permission_denial_still_checks_process_birth(self):
         endpoint = Path(__file__).with_name('ai-link-codex-task').read_text()
@@ -1092,7 +1096,7 @@ publish_start_failure "$1" "$2" "$3" "$2"
             root = Path(tmp)
             def delay():
                 return int(subprocess.check_output(
-                    ["bash", "-c", "live_progress_delay() {" + helper + '\nai_link_package_root="$2"; live_progress_delay "$1" 2700', "test", tmp, str(AI_LINK)]))
+                    ["bash", "-c", "live_progress_delay() {" + helper + '\nai_link_package_name=fleet_marshal; ai_link_package_root="$2"; live_progress_delay "$1" 2700', "test", tmp, str(AI_LINK)]))
             self.assertEqual(delay(), 0)  # Legacy stays bounded.
             state = root / "live-state.json"
             state.write_text(json.dumps({"phase": "running"}))
@@ -1420,7 +1424,28 @@ if (directory / "crash.after.commit").exists() and count == 2:
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         return json.loads(result.stdout)
 
+    def test_renamed_endpoint_runs_old_signed_task_and_returns_chunks(self):
+        import importlib
+        install = self.root / "legacy-coordinator"
+        shutil.copytree(AI_LINK / "fleet_marshal", install / "ai_link")
+        with patch.dict(sys.modules), patch.object(sys, "path", [str(install), *sys.path]):
+            signer = importlib.import_module("ai_link.remote_capability")
+            self.assertEqual(Path(signer.__file__).parent, install / "ai_link")
+            with patch.object(test_endpoints, "mint", signer.mint):
+                self.check_signed_start_and_delivery()
+
+    def test_legacy_endpoint_runs_renamed_signer_task_and_returns_chunks(self):
+        install = self.root / "legacy-runtime"
+        shutil.copytree(AI_LINK / "fleet_marshal", install / "ai_link")
+        self.patch_endpoint(("ai_link_package_name=fleet_marshal", "ai_link_package_name=ai_link"),
+                            (f"ai_link_package_root={shlex.quote(str(AI_LINK))}",
+                             f"ai_link_package_root={shlex.quote(str(install))}"))
+        self.check_signed_start_and_delivery()
+
     def test_terminal_manifest_is_one_bounded_json_frame_with_hash_bound_chunks(self):
+        self.check_signed_start_and_delivery()
+
+    def check_signed_start_and_delivery(self):
         import hashlib
 
         self.reap(self.start_front())

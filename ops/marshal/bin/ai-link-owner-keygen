@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Create the owner transport HMAC key once, with mode 0400.
+
+This helper never prints key material. The gateway remains a pure forced
+command and therefore has no maintenance flags that an SSH client could reach.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from importlib.machinery import ModuleSpec
+from pathlib import Path
+
+PACKAGE_NAME = "fleet_marshal"
+if PACKAGE_NAME not in ("ai_link", "fleet_marshal"):
+    raise ImportError(f"unsupported package name: {PACKAGE_NAME}")
+__package__ = PACKAGE_NAME
+__spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
+
+for _candidate in ("/usr/local/lib/ai-link", str(Path(__file__).resolve().parent.parent)):
+    if _candidate not in sys.path:
+        sys.path.append(_candidate)
+
+from .errors import AiLinkError
+from .owner_protocol import write_owner_key
+
+
+DEFAULT_KEY = "/var/lib/ai-link-owner/ingress.key"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--key", default=DEFAULT_KEY)
+    arguments = parser.parse_args(argv)
+    try:
+        write_owner_key(arguments.key)
+    except AiLinkError as error:
+        print(f"ai-link-owner-keygen: {error}", file=sys.stderr)
+        return error.exit_code
+    print(f"created owner key at {arguments.key} (contents not displayed)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

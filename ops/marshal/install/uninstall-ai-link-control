@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+# load_coordinator_profile evaluates the validated coordinator profile assignments.
+# shellcheck disable=SC2154
+# Remove the AI-Link control plane.
+#
+# Default removal is recoverable: durable state, owner keys and all three role
+# accounts remain.  The exact full-purge interface is deliberately two-key:
+#
+#   sudo uninstall-ai-link-control --purge-data --remove-account
+#
+# Test-only fake roots require both switches and a marker; they never select
+# real account/service commands.
+set -Eeuo pipefail
+
+root_prefix=/
+test_command_dir=
+profile_file=
+purge_data=0
+remove_account=0
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+safe_remove="$here/safe-uninstall-path.py"
+
+while (( $# )); do
+  case "$1" in
+    --profile) profile_file="${2:?--profile needs a file}"; shift 2 ;;
+    --purge-data) purge_data=1; shift ;;
+    --remove-account) remove_account=1; shift ;;
+    --test-root) root_prefix="${2:?--test-root needs a directory}"; shift 2 ;;
+    --test-command-dir)
+      test_command_dir="${2:?--test-command-dir needs a directory}"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 64 ;;
+  esac
+done
+
+test_mode=0
+if [[ "$root_prefix" != / || -n "$test_command_dir" ]]; then
+  test_mode=1
+  [[ "$root_prefix" != / && -n "$test_command_dir" ]] \
+    || { echo "test mode requires both --test-root and --test-command-dir" >&2; exit 64; }
+  [[ -d "$root_prefix" && ! -L "$root_prefix" ]] \
+    || { echo "test root must be an existing non-symlink directory" >&2; exit 64; }
+  root_prefix="$(cd -P -- "$root_prefix" && pwd -P)"
+  [[ "$root_prefix" != / ]] || { echo "refusing / as a test root" >&2; exit 64; }
+  [[ -f "$root_prefix/.ai-link-uninstall-test-root" \
+     && ! -L "$root_prefix/.ai-link-uninstall-test-root" \
+     && "$(<"$root_prefix/.ai-link-uninstall-test-root")" == AI-LINK-UNINSTALL-TEST-ROOT ]] \
+    || { echo "test root lacks the exact AI-Link uninstall marker" >&2; exit 64; }
+  [[ -d "$test_command_dir" && ! -L "$test_command_dir" ]] \
+    || { echo "test command dir must be an existing non-symlink directory" >&2; exit 64; }
+  test_command_dir="$(cd -P -- "$test_command_dir" && pwd -P)"
+  case "$test_command_dir/" in
+    "$root_prefix"/*/) ;;
+    *) echo "test command dir must resolve beneath the test root" >&2; exit 64 ;;
+  esac
+fi
+
+if (( test_mode == 0 )); then
+  (( EUID == 0 )) \
+    || { echo "uninstall-ai-link-control must run as root" >&2; exit 77; }
+fi
+[[ -f "$safe_remove" && ! -L "$safe_remove" ]] \
+  || { echo "missing regular safe removal helper: $safe_remove" >&2; exit 70; }
+
+# shellcheck source-path=SCRIPTDIR source=load-coordinator-profile.sh
+source "$here/load-coordinator-profile.sh"
+load_coordinator_profile "$profile_file" "$test_mode"
+
+remove_path() {
+  python3 -B "$safe_remove" "${profile_args[@]}" --root "$root_prefix" "$1"
+}
+
+resolve_command() {
+  local name=$1 candidate
+  if (( test_mode )); then
+    candidate="$test_command_dir/$name"
+    [[ -f "$candidate" && -x "$candidate" && ! -L "$candidate" ]] \
+      || { echo "missing regular fake command: $candidate" >&2; return 70; }
+    printf '%s\n' "$candidate"
+  else
+    command -v "$name" \
+      || { echo "required command is unavailable: $name" >&2; return 70; }
+  fi
+}
+
+systemctl_bin="$(resolve_command systemctl)"
+getent_bin="$(resolve_command getent)"
+userdel_bin="$(resolve_command userdel)"
+groupdel_bin="$(resolve_command groupdel)"
+
+unit_artifact_present() {
+  local unit=$1 artifact
+  artifact="$root_prefix/etc/systemd/system/$unit"
+  [[ -e "$artifact" || -L "$artifact" ]]
+}
+
+# Results are returned in globals so the caller can distinguish a genuine
+# inactive/disabled unit from a D-Bus, permission, or other technical failure.
+# Treating every non-zero status as "absent" would let an uninstaller delete
+# the only recovery files while a service might still be running.
+probe_unit() {
+  local unit=$1 active_rc=0 enabled_rc=0 enabled_state=
+  PROBE_ACTIVE=0
+  PROBE_ENABLED=0
+  PROBE_KNOWN=0
+  PROBE_PROBLEMS=()
+
+  "$systemctl_bin" is-active --quiet "$unit" >/dev/null 2>&1 || active_rc=$?
+  case "$active_rc" in
+    0) PROBE_ACTIVE=1; PROBE_KNOWN=1 ;;
+    3) PROBE_KNOWN=1 ;;
+    4)
+      unit_artifact_present "$unit" \
+        && PROBE_PROBLEMS+=("is-active reports not-found while its unit artifact exists: $unit")
+      ;;
+    *) PROBE_PROBLEMS+=("is-active technical failure for $unit (rc=$active_rc)") ;;
+  esac
+
+  enabled_state="$("$systemctl_bin" is-enabled "$unit" 2>/dev/null)" || enabled_rc=$?
+  case "$enabled_state" in
+    enabled|enabled-runtime|linked|linked-runtime|alias)
+      if (( enabled_rc == 0 )); then
+        PROBE_ENABLED=1
+        PROBE_KNOWN=1
+      else
+        PROBE_PROBLEMS+=("inconsistent is-enabled result for $unit: $enabled_state (rc=$enabled_rc)")
+      fi
+      ;;
+    disabled|static|indirect|generated|transient|masked|masked-runtime)
+      if (( enabled_rc == 0 || enabled_rc == 1 )); then
+        PROBE_KNOWN=1
+      else
+        PROBE_PROBLEMS+=("is-enabled technical failure for $unit: $enabled_state (rc=$enabled_rc)")
+      fi
+      ;;
+    not-found)
+      if unit_artifact_present "$unit"; then
+        PROBE_PROBLEMS+=("is-enabled reports not-found while its unit artifact exists: $unit")
+      elif (( enabled_rc != 1 && enabled_rc != 4 )); then
+        PROBE_PROBLEMS+=("inconsistent is-enabled not-found result for $unit (rc=$enabled_rc)")
+      fi
+      ;;
+    "") PROBE_PROBLEMS+=("is-enabled returned no state for $unit (rc=$enabled_rc)") ;;
+    *) PROBE_PROBLEMS+=("unknown is-enabled state for $unit: $enabled_state (rc=$enabled_rc)") ;;
+  esac
+}
+
+# The Telegram owner is a separate package with its own service account and
+# uninstaller. Removing the core first could strand a running sidecar or delete
+# the owner authority beneath it. This gate precedes every core mutation.
+sidecar_uninstaller=ops/marshal/telegram-owner/install/uninstall-ai-link-telegram-owner
+declare -a sidecar_residuals=()
+declare -a sidecar_probe_failures=()
+for logical in \
+  /etc/systemd/system/ai-link-telegram-owner.service \
+  /etc/systemd/system/ai-link-telegram-owner.socket \
+  /etc/ai-link/telegram-owner.json \
+  ${private_sidecar_config:+"$private_sidecar_config"} \
+  /usr/local/lib/ai-link-telegram-owner \
+  /usr/lib/tmpfiles.d/ai-link-telegram-owner.conf \
+  /var/lib/ai-link-owner-telegram; do
+  [[ -e "$root_prefix/${logical#/}" || -L "$root_prefix/${logical#/}" ]] \
+    && sidecar_residuals+=("$logical")
+done
+for sidecar_unit in ai-link-telegram-owner.service ai-link-telegram-owner.socket; do
+  probe_unit "$sidecar_unit"
+  (( ${#PROBE_PROBLEMS[@]} == 0 )) \
+    || sidecar_probe_failures+=("${PROBE_PROBLEMS[@]}")
+  if (( PROBE_ACTIVE )); then
+    sidecar_residuals+=("active unit: $sidecar_unit")
+  fi
+  (( PROBE_ENABLED )) && sidecar_residuals+=("enabled unit: $sidecar_unit")
+done
+if (( ${#sidecar_residuals[@]} || ${#sidecar_probe_failures[@]} )); then
+  echo "refusing core uninstall: Telegram-owner sidecar is still installed/running:" >&2
+  (( ${#sidecar_residuals[@]} )) \
+    && printf '  - %s\n' "${sidecar_residuals[@]}" >&2
+  if (( ${#sidecar_probe_failures[@]} )); then
+    echo "systemd state could not be proved safely:" >&2
+    printf '  - %s\n' "${sidecar_probe_failures[@]}" >&2
+  fi
+  echo "run the dedicated $sidecar_uninstaller --purge-state first, then retry" >&2
+  exit 70
+fi
+
+units=(
+  ai-link-model-report.timer ai-link-model-report.service
+  ai-link-control.service ai-link-runner.service
+  ai-link-blob.service ai-link-blob.socket
+  ai-link-owner.service ai-link-owner.socket
+  ${private_units[@]+"${private_units[@]}"}
+)
+
+declare -a residuals=()
+declare -a core_known_units=()
+
+echo "[1/4] stop and disable"
+# First prove every unit's state.  A probe failure aborts before even stopping
+# a service, which keeps the preflight failure fully recoverable.
+for unit in "${units[@]}"; do
+  probe_unit "$unit"
+  (( ${#PROBE_PROBLEMS[@]} == 0 )) || residuals+=("${PROBE_PROBLEMS[@]}")
+  if (( PROBE_KNOWN )) || unit_artifact_present "$unit"; then
+    core_known_units+=("$unit")
+  fi
+done
+if (( ${#residuals[@]} )); then
+  echo "uninstall stopped before service or filesystem mutation; systemd preflight failed:" >&2
+  printf '  - %s\n' "${residuals[@]}" >&2
+  exit 70
+fi
+
+for unit in "${core_known_units[@]}"; do
+  "$systemctl_bin" disable --now "$unit" >/dev/null 2>&1 \
+    || residuals+=("disable --now failed: $unit")
+done
+if (( ${#residuals[@]} )); then
+  echo "uninstall stopped before filesystem mutation; service stop/disable failed:" >&2
+  printf '  - %s\n' "${residuals[@]}" >&2
+  exit 70
+fi
+
+for unit in "${core_known_units[@]}"; do
+  probe_unit "$unit"
+  (( ${#PROBE_PROBLEMS[@]} == 0 )) || residuals+=("${PROBE_PROBLEMS[@]}")
+  (( PROBE_ACTIVE )) && residuals+=("service remains active: $unit")
+  (( PROBE_ENABLED )) && residuals+=("service remains enabled: $unit")
+done
+if (( ${#residuals[@]} )); then
+  echo "uninstall stopped before filesystem mutation; service state is unsafe:" >&2
+  printf '  - %s\n' "${residuals[@]}" >&2
+  exit 70
+fi
+
+echo "[2/4] units and code"
+for unit in "${units[@]}"; do
+  remove_path "/etc/systemd/system/$unit"
+done
+remove_path /usr/local/lib/ai-link
+remove_path /usr/local/libexec/ai-link
+remove_path /etc/sudoers.d/ai-link-runner
+remove_path /usr/local/bin/ai-link
+remove_path /usr/local/bin/marshal
+if [[ -n "$private_agent_bin" ]]; then
+  remove_path "$private_agent_bin"
+fi
+for logical in ${private_remove_files[@]+"${private_remove_files[@]}"}; do
+  remove_path "$logical"
+done
+remove_path /usr/local/libexec/ai-link/ai-link-family-mcp
+remove_path /usr/local/bin/ai-link-remote
+if [[ -n "$private_module" ]]; then
+  remove_path /usr/local/sbin/ai-link-backup
+fi
+remove_path /usr/lib/tmpfiles.d/ai-link.conf
+remove_path "$executor_home_logical/.local/bin/ai-link-remote"
+remove_path "$executor_home_logical/.local/bin/ai-link"
+remove_path "$executor_home_logical/.local/bin/alink"
+remove_path "$executor_home_logical/.local/bin/marshal"
+remove_path "$executor_home_logical/.agents/skills/ai-link/SKILL.md"
+remove_path /run/ai-link
+"$systemctl_bin" daemon-reload
+
+echo "[3/4] generated config and durable data"
+for generated in config.json runner.json roles.json registry.json deployment.json; do
+  remove_path "/etc/ai-link/$generated"
+done
+if [[ -n "$served_lanes_json" ]]; then
+  remove_path /etc/ai-link/served-lanes.json
+fi
+if (( purge_data )); then
+  for state in \
+    /var/lib/ai-link \
+    /var/lib/ai-link-runner \
+    /var/lib/ai-link-owner \
+    /var/lib/ai-link-agent \
+    /var/lib/ai-link-memory-publications \
+    /var/lib/ai-link-base-spool \
+    /var/lib/ai-link-review-contexts; do
+    remove_path "$state"
+  done
+  remove_path "$executor_home_logical/.local/share/ai-link-agent"
+  # Includes backup policy and any operator-created configuration.  This is
+  # intentionally reachable only through the explicit data-purge flag.
+  remove_path /etc/ai-link
+  if [[ -n "$private_module" ]]; then
+    for logical in "${private_purge_files[@]}"; do
+      remove_path "$logical"
+    done
+  fi
+  if (( remove_account )); then
+    # The Grok CLI owns authentication outside AI-Link. Removing its complete
+    # home is therefore reserved for the existing two-key irreversible purge;
+    # neither --purge-data nor --remove-account alone may erase external auth.
+    remove_path "$grok_home_logical"
+    remove_path "$managed_claude_home_logical"
+  else
+    echo "  preserving $grok_home_logical (external Grok auth and provider worktrees)"
+    echo "  preserving $managed_claude_home_logical (external Claude auth, CLI and provider worktrees)"
+    echo "  removal requires the irreversible --purge-data --remove-account pair"
+  fi
+else
+  echo "  preserving durable paths:"
+  echo "    /var/lib/ai-link (authority, CAS, backups)"
+  echo "    /var/lib/ai-link-runner (runner cache and memory snapshots)"
+  echo "    /var/lib/ai-link-owner (HMAC key, SSH key, receipts and owner cache)"
+  echo "    /var/lib/ai-link-agent (public forced-command principal; no private key)"
+  echo "    /var/lib/ai-link-memory-publications (root-owned stable memory snapshots)"
+  echo "    /var/lib/ai-link-base-spool (root-owned exact-base retry spool)"
+  echo "    /var/lib/ai-link-review-contexts (root-owned read-only provider contexts/results)"
+  echo "    $executor_home_logical/.local/share/ai-link-agent (agent client state; no bearer cache)"
+  echo "    $grok_home_logical (external Grok auth and provider worktrees)"
+  echo "    $managed_claude_home_logical (external Claude auth, CLI and provider worktrees)"
+  echo "    /etc/ai-link (backup policy and any operator files)"
+  if [[ -n "$private_module" ]]; then
+    printf '    %s\n' "${private_purge_files[@]}"
+  fi
+  echo "  pass --purge-data to remove AI-Link durable targets"
+  echo "  $grok_home_logical requires the irreversible --purge-data --remove-account pair"
+  echo "  $managed_claude_home_logical requires the irreversible --purge-data --remove-account pair"
+fi
+
+if (( remove_account && ! purge_data )); then
+  echo "  preserving $grok_home_logical and its provider account"
+  echo "  preserving $managed_claude_home_logical and its provider account"
+  echo "  preserving all accounts and groups to prevent provider UID drift"
+  echo "  principal removal needs the irreversible --purge-data --remove-account pair"
+fi
+
+echo "[4/4] accounts and groups"
+account_exists() { "$getent_bin" passwd "$1" >/dev/null 2>&1; }
+group_exists() { "$getent_bin" group "$1" >/dev/null 2>&1; }
+
+if (( remove_account && purge_data )); then
+  for account in \
+    "$runner_user" "$owner_user" "$agent_gateway_user" "$grok_user" \
+    "$managed_claude_user" "$service_user"; do
+    if account_exists "$account"; then
+      "$userdel_bin" "$account" >/dev/null 2>&1 \
+        || residuals+=("userdel failed: $account")
+    fi
+    account_exists "$account" && residuals+=("account remains: $account")
+  done
+  for group in \
+    "$runner_group" "$owner_group" "$agent_gateway_group" "$grok_group" \
+    "$managed_claude_group" "$service_group" "$client_group" "$blob_group"; do
+    if group_exists "$group"; then
+      "$groupdel_bin" "$group" >/dev/null 2>&1 \
+        || residuals+=("groupdel failed: $group")
+    fi
+    group_exists "$group" && residuals+=("group remains: $group")
+  done
+else
+  echo "  preserving accounts: $service_user, $runner_user, $owner_user, $agent_gateway_user, $grok_user, $managed_claude_user"
+  echo "  preserving groups: $service_group, $runner_group, $owner_group, $agent_gateway_group, $grok_group, $managed_claude_group, $client_group, $blob_group"
+  echo "  pass --purge-data --remove-account together to remove split-role principals"
+fi
+
+if (( ${#residuals[@]} )); then
+  echo "uninstall incomplete; exact residuals:" >&2
+  printf '  - %s\n' "${residuals[@]}" >&2
+  exit 70
+fi
+
+echo
+if (( purge_data && remove_account )); then
+  echo "Full purge complete: services, split-role accounts, private state, keys,"
+  echo "receipts, generated/operator config, runtime files and groups were removed."
+else
+  echo "Recoverable uninstall complete. Preserved objects are listed above."
+fi
+echo "A source checkout may still use its local ledger as an audit trail, not an authority."

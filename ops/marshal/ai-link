@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Fleet Marshal compatibility entry point for `ai-link`.
+
+This entry point deliberately contains no logic beyond locating its own package,
+so the behaviour under test is exactly the behaviour that runs.
+"""
+
+from __future__ import annotations
+
+import sys
+from importlib.machinery import ModuleSpec
+from pathlib import Path
+
+# Bound to the same release as this executable, even while both trees exist.
+PACKAGE_NAME = "fleet_marshal"
+if PACKAGE_NAME not in ("ai_link", "fleet_marshal"):
+    raise ImportError(f"unsupported package name: {PACKAGE_NAME}")
+__package__ = PACKAGE_NAME
+__spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
+
+PACKAGE_ROOT = Path(__file__).resolve().parent
+if not (PACKAGE_ROOT / PACKAGE_NAME).is_dir():
+    # Installed agent CLI is an exact manifest-pinned file in ~/.local/bin;
+    # its implementation remains the root-owned, atomically deployed package.
+    PACKAGE_ROOT = Path("/usr/local/lib/ai-link")
+if (PACKAGE_ROOT / PACKAGE_NAME).is_symlink():
+    raise ImportError(f"symlinked package: {PACKAGE_ROOT / PACKAGE_NAME}")
+sys.path.insert(0, str(PACKAGE_ROOT))
+
+from .group_refresh import refresh_assigned_group  # noqa: E402
+
+try:
+    # Long-running sessions retain their old kernel group vector across an
+    # install. Family commands materialize only the purpose-limited agent
+    # group; owner/runner commands materialize only the fresh raw-client group.
+    # A provider is assigned neither raw group by the installer.
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    refresh_assigned_group(
+        "ai-link-agent" if command.startswith("agent-") else "ai-link-control-client",
+        Path(__file__),
+    )
+except (OSError, ValueError) as error:
+    label = "ai-link" if "--json" in sys.argv[1:] else "Fleet Marshal"
+    print(f"{label}: cannot refresh assigned group: {error}", file=sys.stderr)
+    raise SystemExit(74) from error
+
+from .cli import run_cli  # noqa: E402
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli())

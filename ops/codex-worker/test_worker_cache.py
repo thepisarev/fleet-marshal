@@ -1104,7 +1104,12 @@ class CacheTests(unittest.TestCase):
     def test_legacy_dispatch_lock_keeps_executor_pid_for_recovery(self):
         target = self.mirror('legacy', 0)
         pidfile = self.root / 'run/legacy.pid'
-        executor = Path(__file__).resolve().with_name('worker-exec')
+        source = Path(__file__).resolve().with_name('worker-exec')
+        executor = self.root / source.name
+        df = self.root / 'df'
+        df.write_text("#!/bin/sh\nprintf 'header\nfixture 100000 0 1 0 fixture\n'\n")
+        df.chmod(0o700)
+        executor.write_text(source.read_text().replace('/bin/df -Pm', f'"{df}" -Pm'))
         profile = self.root / 'test.sb'
         profile.touch()
         # Model legacy dispatch re-entry and an in-flight job with only legacy markers.
@@ -1114,9 +1119,6 @@ set -eu
 : <&"$PRO_WORKER_CACHE_FD"
 unset AI_LINK_WORKER_CACHE_WRAPPED AI_LINK_WORKER_CACHE_FD
 shift
-# Exit after installing the cleanup trap without starting a sandbox or a job.
-df() { printf 'header\nfixture 100000 0 1 0 fixture\n'; }
-export -f df
 exec /bin/bash "$@"
 '''
         command = ['/bin/bash', '-c', legacy_dispatch, 'legacy-dispatch', 'legacy',

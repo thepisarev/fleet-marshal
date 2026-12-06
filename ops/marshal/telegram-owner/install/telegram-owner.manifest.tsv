@@ -1,0 +1,12 @@
+# kind	source	path	owner	group	mode
+file	ai-link-telegram-owner	/usr/local/lib/ai-link-telegram-owner/ai-link-telegram-owner	root	root	0755
+file	fleet_marshal_telegram_owner/__init__.py	/usr/local/lib/ai-link-telegram-owner/fleet_marshal_telegram_owner/__init__.py	root	root	0644
+file	fleet_marshal_telegram_owner/app.py	/usr/local/lib/ai-link-telegram-owner/fleet_marshal_telegram_owner/app.py	root	root	0644
+file	fleet_marshal_telegram_owner/config.py	/usr/local/lib/ai-link-telegram-owner/fleet_marshal_telegram_owner/config.py	root	root	0644
+file	fleet_marshal_telegram_owner/main.py	/usr/local/lib/ai-link-telegram-owner/fleet_marshal_telegram_owner/main.py	root	root	0644
+file	fleet_marshal_telegram_owner/rpc.py	/usr/local/lib/ai-link-telegram-owner/fleet_marshal_telegram_owner/rpc.py	root	root	0644
+file	fleet_marshal_telegram_owner/store.py	/usr/local/lib/ai-link-telegram-owner/fleet_marshal_telegram_owner/store.py	root	root	0644
+file	fleet_marshal_telegram_owner/telegram.py	/usr/local/lib/ai-link-telegram-owner/fleet_marshal_telegram_owner/telegram.py	root	root	0644
+file	fleet_marshal_telegram_owner/views.py	/usr/local/lib/ai-link-telegram-owner/fleet_marshal_telegram_owner/views.py	root	root	0644
+file	systemd/ai-link-telegram-owner.service	/etc/systemd/system/ai-link-telegram-owner.service	root	root	0644
+file	systemd/ai-link-telegram-owner.tmpfiles	/usr/lib/tmpfiles.d/ai-link-telegram-owner.conf	root	root	0644
