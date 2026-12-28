@@ -184,6 +184,7 @@ if (( ${#sidecar_residuals[@]} || ${#sidecar_probe_failures[@]} )); then
 fi
 
 units=(
+  ai-link-control-compaction.timer ai-link-control-compaction.service
   ai-link-model-report.timer ai-link-model-report.service
   ai-link-control.service ai-link-runner.service
   ai-link-blob.service ai-link-blob.socket
@@ -268,6 +269,8 @@ done
 if [[ -n "$served_lanes_json" ]]; then
   remove_path /etc/ai-link/served-lanes.json
 fi
+remove_path /etc/marshal/node-add.json
+remove_path /usr/local/lib/ai-link/marshal-release.tar
 if (( purge_data )); then
   for state in \
     /var/lib/ai-link \

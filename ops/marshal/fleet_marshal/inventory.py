@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .core_profile import PROFILE as _INSTALL_PROFILE
+from .node_contract import EXTENDED_NODE_PROFILES
 from .errors import AiLinkError
 from .lanes import REFUSED_LANES, lane_for
 from .util import canonical_json, check_int, check_text, contains_secret, hash_object
@@ -653,10 +654,25 @@ def _assert_lane_invariants(nodes: dict[str, Node]) -> None:
             endpoints[route.endpoint] = node.node_id
 
 
-def profile_for(agent: str, platform: str) -> str:
+def _entry_transport(entry: dict[str, Any]) -> str | None:
+    routes = entry.get("routes")
+    default = entry.get("default_route")
+    if isinstance(routes, dict) and isinstance(default, str):
+        route = routes.get(default)
+        if isinstance(route, dict):
+            return route.get("transport")
+    return None
+
+
+def profile_for(agent: str, platform: str, transport: str | None = None) -> str:
     """The node profile of one agent on a platform: exact platform, else `any`."""
     for wanted in (platform, "any"):
         for profile in PROFILES.values():
+            if profile.name in EXTENDED_NODE_PROFILES:
+                if transport != "ssh":
+                    continue
+            elif profile.target_agent == "claude" and transport == "ssh":
+                continue
             if profile.target_agent == agent and profile.platform == wanted:
                 return profile.name
     agents = sorted({profile.target_agent for profile in PROFILES.values()})
@@ -737,7 +753,7 @@ def _expand_agents(value: dict[str, Any]) -> dict[str, Any]:
                 if node_id in executors:
                     raise AiLinkError(f"{here}.node_id is declared twice")
                 record = {key: item for key, item in entry.items() if key != "node_id"}
-                record.update(profile=profile_for(agent, platform), lane=lane, host=name)
+                record.update(profile=profile_for(agent, platform, _entry_transport(entry)), lane=lane, host=name)
                 executors[node_id] = record
     return {"schema_version": SCHEMA_VERSION, "generation": value.get("generation"),
             "nodes": executors}
@@ -771,7 +787,7 @@ def to_agents_document(inventory: Inventory) -> dict[str, Any]:
     for host, node in nodes.items():
         for agent, entries in node["agents"].items():
             for entry in entries:
-                if profile_for(agent, node["platform"]) != rendered[entry["node_id"]]["profile"]:
+                if profile_for(agent, node["platform"], _entry_transport(entry)) != rendered[entry["node_id"]]["profile"]:
                     raise AiLinkError(f"node {host}: agent {agent} would change its profile")
             # `rendered` is iterated in node_id order, so the list already is.
             node["agents"][agent] = entries[0] if len(entries) == 1 else entries

@@ -110,6 +110,11 @@ elif argv[0] == "cat":
         print(f"ssh-ed25519 key-{container} fixture")
 elif argv[0] == "runuser":
     assert container == "control" and argv[:4] == ["runuser", "-u", admin, "--"]
+    if argv[4:] == ["test", "-d", admin_home + "/demo"]:
+        raise SystemExit(1)
+    if argv[4:6] == ["git", "clone"]:
+        assert argv[6:] == ["-q", "https://github.com/example/demo.git", admin_home + "/demo"], argv
+        raise SystemExit
     assert argv[-1] == admin_home + "/.ssh/known_hosts"
     address, kind, blob = sys.stdin.read().split()
     host = {"worker": "worker", "[worker-two]:2222": "worker-two"}[address]
@@ -137,7 +142,8 @@ elif argv[0] == "sudo":
     if argv[4] == admin:
         at = argv.index("/usr/local/bin/marshal")
         node = argv[at + 3]
-        options = ["--port", "2222", "--login", node2_admin] if node == "worker-two" else []
+        options = ["--port", "2222", "--login", node2_admin, "--allow-source-history",
+                   "--source-checkout", admin_home + "/demo"] if node == "worker-two" else ["--github-fallback"]
         address = "[worker-two]:2222" if node == "worker-two" else node
         assert argv[at + 1:] == ["node", "add", node, "--host", node, *options, "--yes"]
         assert state["coordinator"] and address in state["pinned"] and node in state["installed_fake"]
@@ -227,6 +233,8 @@ class CleanInstallSmokeTests(unittest.TestCase):
             for options, suffix, expected in (
                 ((), "", STEPS),
                 (SECOND_NODE, " | node2 worker-two", STEPS + SECOND_STEPS),
+                ((*SECOND_NODE, "--claude"), " | node2 worker-two", STEPS + SECOND_STEPS +
+                 ("fixture_claude", "add_claude", "exercise_claude", "codex_after_claude", "share_claude")),
             ):
                 with self.subTest(options=options):
                     result = self.run_script(
@@ -236,11 +244,11 @@ class CleanInstallSmokeTests(unittest.TestCase):
                     header, *steps = result.stdout.splitlines()
                     self.assertEqual(header, "Engine podman | coordinator control | node worker" + suffix)
                     self.assertEqual([row.split(" | ")[0] for row in steps], list(expected))
-                    self.assertIn("marshal node add worker --host worker --yes", result.stdout)
+                    self.assertIn("marshal node add worker --host worker --github-fallback --yes", result.stdout)
                     if options:
                         self.assertIn("pin [worker-two]:2222", result.stdout)
                         self.assertIn("marshal node add worker-two --host worker-two --port 2222 "
-                                      "--login marshal-smoke-vps-admin --yes", result.stdout)
+                                      "--login marshal-smoke-vps-admin --allow-source-history --yes", result.stdout)
                     self.assertEqual(result.stderr, "")
                     self.assertEqual(list(root.iterdir()), [trap_engine])
 

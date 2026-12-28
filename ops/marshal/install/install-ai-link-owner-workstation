@@ -155,16 +155,19 @@ fi
 
 config_staged="$config_root/config.json.new.$$"
 (umask 077
-python3 -B - "$client_state_dir" "$runtime_root" "$key" "$state_root" > "$config_staged" <<'PYCONFIG'
+python3 -B - "$client_state_dir" "$runtime_root" "$key" "$state_root" "$registry_source" > "$config_staged" <<'PYCONFIG'
 import json
 import sys
 
-client_state, runtime, key, state = sys.argv[1:]
+client_state, runtime, key, state, source = sys.argv[1:]
+# On the coordinator itself the client follows the live registry, so a project
+# added there needs no reinstall. Elsewhere it reads the copy installed with it.
+live = "/etc/ai-link/registry.json"
 print(json.dumps({
     "schema_version": 1,
     "state_dir": client_state,
     "client_role": "owner",
-    "registry": runtime + "/registry.json",
+    "registry": live if source == live else runtime + "/registry.json",
     "control": {"backend": "owner-rpc-only"},
     "owner": {
         "backend": "rpc",

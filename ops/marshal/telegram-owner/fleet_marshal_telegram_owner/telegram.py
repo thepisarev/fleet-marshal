@@ -16,11 +16,19 @@ MAX_RESPONSE = 2 * 1024 * 1024
 
 
 class TelegramError(RuntimeError):
-    def __init__(self, message: str, *, retryable: bool = False, retry_after: int = 0, conflict: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, retry_after: int = 0, conflict: bool = False, missing_message: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.retry_after = retry_after
         self.conflict = conflict
+        self.missing_message = missing_message
+
+
+def _missing_edit(method: str, code: int, value: dict[str, Any]) -> bool:
+    # Only a definitive rejection justifies sending a replacement. Never copy
+    # a Telegram description (potentially containing private data) into logs.
+    return (method == "editMessageText" and code == 400
+            and value.get("description") == "Bad Request: message to edit not found")
 
 
 @dataclass(frozen=True)
@@ -59,6 +67,7 @@ class TelegramAPI:
                 retryable=error.code == 429 or error.code >= 500,
                 retry_after=int(retry_after) if isinstance(retry_after, int) else 0,
                 conflict=conflict,
+                missing_message=_missing_edit(method, error.code, value),
             ) from None
         except (ValueError, http.client.InvalidURL):
             raise TelegramError(f"Invalid Telegram request URL for {method}") from None
@@ -77,6 +86,7 @@ class TelegramAPI:
                 retryable=code == 429 or (isinstance(code, int) and code >= 500),
                 retry_after=parameters.get("retry_after", 0) if isinstance(parameters, dict) else 0,
                 conflict=code == 409,
+                missing_message=_missing_edit(method, code, value),
             )
         return value.get("result")
 

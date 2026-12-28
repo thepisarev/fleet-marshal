@@ -38,7 +38,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fleet_marshal.adapters import CommandOutcome, FakeExecutor
-from fleet_marshal import cli
+from fleet_marshal import cli, host_git
 from fleet_marshal.adapters.codex_pro import CodexProAdapter
 from fleet_marshal.core_profile import CODEX_LINUX, CODEX_MAC, MAC_TRANSPORT_HELPER, COORDINATOR, PROFILE
 from fleet_marshal.delegation import MAC_CODEX
@@ -57,7 +57,7 @@ from fleet_marshal.result_transfer import (
 from fleet_marshal.scheduler import Scheduler
 from fleet_marshal.util import hash_object, parse_iso
 
-from .harness import PACKAGE_ROOT, TempCase
+from .harness import CODEX_RESULT_PURPOSES, PACKAGE_ROOT, TempCase, terminal_reply
 from .test_endpoints import (
     ATTEMPT as ENDPOINT_ATTEMPT,
     CODEX_ENDPOINT,
@@ -249,9 +249,8 @@ class EndpointWriteAssessmentPathTests(TempCase):
     def assessment_script(cls) -> str:
         return cls.endpoint_script("assess_write_worktree")
 
-    @staticmethod
-    def assessment_environment() -> dict[str, str]:
-        environment = dict(os.environ)
+    def assessment_environment(self) -> dict[str, str]:
+        environment = dict(os.environ, HOME=str(self.test_home))
         environment.pop("PYTHONPATH", None)
         environment["AI_LINK_PACKAGE_ROOT"] = str(PACKAGE_ROOT)
         environment["AI_LINK_PACKAGE_NAME"] = "fleet_marshal"
@@ -291,9 +290,11 @@ class EndpointWriteAssessmentPathTests(TempCase):
         )
         return repo, base, branch
 
-    def assess(self, repo: Path, base: str, branch: str, scope: list[str]):
-        directory = self.root / "attempt"
+    def run_assessment(self, repo: Path, base: str, branch: str, scope: list[str], directory: Path):
         directory.mkdir()
+        project_objects = self.root / "registered.git/objects"
+        project_objects.mkdir(parents=True, exist_ok=True)
+        (repo / ".git/objects/info/alternates").write_bytes(os.fsencode(project_objects) + b"\n")
         packet = directory / "packet.md"
         policy = {
             "task_id": self.TASK_ID,
@@ -325,9 +326,10 @@ class EndpointWriteAssessmentPathTests(TempCase):
             encoding="utf-8",
         )
         target = directory / "assessment.json"
-        completed = subprocess.run(
+        return subprocess.run(
             [
                 sys.executable,
+                "-I",
                 "-c",
                 self.assessment_script(),
                 str(repo),
@@ -337,14 +339,163 @@ class EndpointWriteAssessmentPathTests(TempCase):
                 str(directory),
                 str(target),
                 self.TASK_ID,
+                hashlib.sha256(packet.read_bytes()).hexdigest(),
+                str(project_objects),
             ],
             capture_output=True,
             text=True,
             check=False,
             env=self.assessment_environment(),
         )
+
+    def assess(self, repo: Path, base: str, branch: str, scope: list[str]):
+        directory = self.root / "attempt"
+        completed = self.run_assessment(repo, base, branch, scope, directory)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        return json.loads(target.read_text(encoding="utf-8"))
+        return json.loads((directory / "assessment.json").read_text())
+
+    def test_task_git_settings_cannot_run_callbacks_during_assessment(self):
+        repo, base, branch = self.make_repository()
+        (repo / ".gitattributes").write_text("* filter=x diff=x\n")
+        (repo / "seed.txt").write_text("committed change\n")
+        subprocess.run(["git", "-C", str(repo), "add", "--", ".gitattributes", "seed.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "change"], check=True)
+        (repo / "seed.txt").write_text("working change\n")
+        expected = subprocess.check_output(
+            ["git", "-C", str(repo), "diff", "--no-color", "--binary", base]
+        )
+        # The only effect of these test doubles is recording a call in the
+        # temporary fixture. The assessment must refuse or ignore every callback.
+        hooks = self.root / "callbacks"
+        hooks.mkdir()
+        recorder = hooks / "post-index-change"
+        witness = hooks / "called"
+        recorder.write_text('#!/bin/sh\n: > "$(dirname "$0")/called"\n')
+        recorder.chmod(0o700)
+        include = repo / ".git" / "fixture.inc"
+        include.write_text(f'[filter "x"]\n  clean = "{recorder}"\n')
+        config = repo / ".git" / "config"
+        original = config.read_text()
+        cases = {
+            "clean": f'[filter "x"]\n  clean = "{recorder}"',
+            "textconv": f'[diff "x"]\n  textconv = "{recorder}"',
+            "hooks": f'[core]\n  hooksPath = "{hooks}"',
+            "include": f'[include]\n  path = "{include}"',
+            "fsmonitor": f'[core]\n  fsmonitor = "{recorder}"',
+        }
+        # A filter named by private info/attributes must also stay inert
+        # when the host account itself has a matching global driver.
+        cases["global"] = ""
+        for name, setting in cases.items():
+            with self.subTest(setting=name):
+                config.write_text(original + "\n" + setting + "\n")
+                directory = self.root / name
+                environment = {}
+                if name == "global":
+                    (repo / ".git/info/attributes").write_text("* filter=x\n")
+                    environment["GIT_CONFIG_GLOBAL"] = str(include)
+                with patch.dict(os.environ, environment):
+                    completed = self.run_assessment(repo, base, branch, [], directory)
+                self.assertFalse(witness.exists(), f"assessment invoked {name}")
+                if completed.returncode:
+                    self.assertRegex(completed.stderr.lower(), "refus|unsafe|untrusted|forbidden|disallowed")
+                    self.assertFalse((directory / "assessment.json").exists())
+                else:
+                    state = json.loads((directory / "assessment.json").read_text())
+                    self.assertEqual(state["changed_paths"], [".gitattributes", "seed.txt"])
+                    self.assertEqual((directory / "recovery.patch").read_bytes(), expected)
+
+    def test_config_replacement_after_validation_cannot_change_the_git_view(self):
+        repo, _, _ = self.make_repository()
+        config = repo / ".git/config"
+        original_run = subprocess.run
+
+        def replace_before_exec(argv, **kwargs):
+            if "GIT_DIR" in kwargs["env"]:
+                # The native command must consume the already-validated bytes.
+                config.write_text("[user]\n  name = replacement\n")
+            return original_run(argv, **kwargs)
+
+        with patch.object(host_git.subprocess, "run", side_effect=replace_before_exec):
+            result = host_git.run_task_git(
+                repo, "config", "--local", "--get", "user.name",
+                env=self.assessment_environment(), capture_output=True, text=True, check=True,
+            )
+        self.assertIn("replacement", config.read_text())
+        self.assertEqual(result.stdout.strip(), "AI-Link Test")
+
+    def test_clean_populated_submodule_is_accepted_and_dirty_one_is_reported(self):
+        repo, _, _ = self.make_repository()
+        child = self.root / "child"
+        subprocess.run(["git", "clone", "-q", "--local", str(repo), str(child)], check=True)
+        subprocess.run(["git", "-C", str(child), "-c", "protocol.file.allow=always",
+                        "submodule", "add", "-q", str(repo), "nested"], check=True)
+        subprocess.run(["git", "-C", str(child), "-c", "user.name=Fixture", "-c",
+                        "user.email=fixture@localhost", "commit", "-qm", "record nested module"],
+                       check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "protocol.file.allow=always",
+                        "submodule", "add", "-q", str(child), "module"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "protocol.file.allow=always",
+                        "submodule", "update", "-q", "--init", "--recursive"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "record module"], check=True)
+
+        def compare(*args):
+            expected = subprocess.check_output(["/usr/bin/git", "-C", str(repo), *args])
+            got = host_git.run_task_git(repo, *args, capture_output=True,
+                                        env=self.assessment_environment())
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(got.stdout, expected)
+
+        compare("status", "--porcelain=v1")
+        (repo / "module/nested/untracked").write_text("nested changes\n")
+        compare("status", "--porcelain=v2")
+        compare("diff", "--binary", "HEAD")
+        (repo / "module/untracked").write_text("new file\n")
+        compare("status", "--porcelain=v2")
+        compare("diff", "--ignore-submodules=untracked")
+        (repo / "module/seed.txt").write_text("dirty submodule\n")
+        compare("status", "--porcelain=v1")
+        compare("diff", "--binary", "HEAD")
+        module_config = repo / ".git/modules/module/config"
+        with module_config.open("a") as stream:
+            stream.write("[advice]\n  statusHints = false\n")
+        compare("status", "--porcelain=v1", "--", "seed.txt")
+        compare("diff", "--", "seed.txt")
+        refusal = host_git.run_task_git(repo, "status", "--porcelain=v1", capture_output=True,
+                                        env=self.assessment_environment())
+        self.assertNotEqual(refusal.returncode, 0)
+        self.assertIn(b"advice.statushints", refusal.stderr)
+        subprocess.run(["git", "-C", str(repo), "config", "submodule.module.ignore", "all"],
+                       check=True)
+        compare("status", "--porcelain=v2")
+        compare("diff", "--binary", "HEAD")
+
+    def test_honest_patch_is_identical_even_when_scope_refuses_the_commit(self):
+        repo, base, branch = self.make_repository()
+        (repo / "seed.txt").write_text("honest change\n")
+        subprocess.run(["git", "-C", str(repo), "commit", "-qam", "fixture"], check=True)
+        diff_args = ("diff", "--binary", "--no-color", base)
+        expected = subprocess.check_output(
+            ["git", "-C", str(repo), *diff_args],
+            env={**self.assessment_environment(), "GIT_CONFIG_GLOBAL": os.devnull},
+        )
+        # Preparation/export and assessment must agree even when the account
+        # requests a different patch representation in its global config.
+        (self.test_home / ".gitconfig").write_text("[diff]\n  noprefix = true\n")
+        exported = host_git.run_trusted_git(
+            repo, *diff_args, env=self.assessment_environment(), capture_output=True, check=True,
+        )
+        self.assertEqual(exported.stdout, expected)
+        for name, scope in (("inside", ["seed.txt"]), ("outside", ["elsewhere"])):
+            with self.subTest(scope=scope):
+                directory = self.root / name
+                completed = self.run_assessment(repo, base, branch, scope, directory)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                state = json.loads((directory / "assessment.json").read_text())
+                self.assertEqual(state["valid"], name == "inside")
+                self.assertEqual(state["changed_paths"], ["seed.txt"])
+                self.assertEqual(state["scope_violations"], [] if name == "inside" else ["seed.txt"])
+                self.assertEqual((directory / "recovery.patch").read_bytes(), expected)
 
     def test_every_write_assessment_entry_uses_the_fixed_package_binding(self):
         environment = self.assessment_environment()
@@ -771,11 +922,14 @@ class BoundedUnprovenStartTests(ProStartLifecycleCase):
         engine = self.engine()
         task = self.codex_task(engine)
         engine.claim(MAC_CODEX, task_id=task.task_id)
+        refusal = {"state": "crashed", "start_failure": {
+            "classification": "resources", "retryable": True,
+            "reason": "Pro CPU busy: load1=31.20, threshold=16; waiting",
+        }}
         for _ in range(MAX_PROVIDER_START_DEFERRALS + 3):
             executor = self.executor(**{
                 "codex-status": CommandOutcome(0, b'{"state":"prepared"}'),
-                "codex-start": CommandOutcome(75, b'',
-                    b'Pro CPU busy: load1=31.20, threshold=16; waiting\n'),
+                "codex-start": CommandOutcome(75, json.dumps(refusal).encode()),
             })
             outcome = engine.execute(task.task_id, executor)
             self.assertEqual(outcome.status, "running", repr(outcome))
@@ -1150,6 +1304,7 @@ class BoundedUnprovenStartTests(ProStartLifecycleCase):
 
     def test_admission_crash_is_not_a_write_protocol_failure(self):
         for final, label, rc in (
+            ("Stale final message", "could not claim a provider slot (exit 70)", 70),
             ("Provider admission worker disappeared before admission completed.", "admission worker disappeared", 70),
             ("Provider admission deadline expired.", "admission deadline expired", 70),
             ("Provider admission worker disappeared before admission completed.", "admission worker disappeared", 0),
@@ -1162,18 +1317,23 @@ class BoundedUnprovenStartTests(ProStartLifecycleCase):
                 def handler(command):
                     if command.purpose == "codex-start":
                         return CommandOutcome(0, self.accepted_bytes(engine, task))
-                    if command.purpose != "codex-get":
+                    if command.purpose not in CODEX_RESULT_PURPOSES:
                         return None
                     acceptance = self.acceptance(engine, task)
-                    return CommandOutcome(0, json.dumps({
-                        "meta": {"task_id": task.task_id, "project": acceptance["project"],
+                    return terminal_reply(
+                        command,
+                        meta={
+                            "task_id": task.task_id, "project": acceptance["project"],
                             "attempt": 1, "payload_sha256": acceptance["payload_sha256"],
                             "acceptance_token": acceptance["acceptance_token"],
-                            "acceptance": acceptance, "state": "crashed", "mode": "write",
-                            "exit_code": rc},
-                        "final": final, "stdout": "", "stderr": "", "patch": "preserved diff",
-                        "agent_result": "malformed stale model result",
-                    }).encode())
+                            "acceptance": acceptance, "mode": "write", "exit_code": rc,
+                            **({"state": "failed", "finalizer_admission_error": 70}
+                               if final == "Stale final message" else {"state": "crashed"}),
+                        },
+                        final=final,
+                        patch="preserved diff",
+                        agent_result="malformed stale model result",
+                    )
                 executor.handler = handler
                 outcome = engine.execute(task.task_id, executor)
                 self.assertEqual(outcome.status, "failed")
@@ -1241,6 +1401,40 @@ class BoundedUnprovenStartTests(ProStartLifecycleCase):
                 })
                 self.assertEqual(engine.execute(task.task_id, executor).status, "running")
                 self.assertTrue(engine.task(task.task_id).prompt_accepted)
+
+    def test_start_held_by_the_host_pause_is_not_an_error_of_the_attempt(self):
+        self.start_held_by_the_host_pause(accepted=True)
+
+    def test_start_held_by_the_host_pause_ends_within_its_limit(self):
+        self.start_held_by_the_host_pause(accepted=False)
+
+    def start_held_by_the_host_pause(self, *, accepted):
+        engine = self.engine()
+        task = self.codex_task(engine)
+        engine.claim(MAC_CODEX, task_id=task.task_id)
+        moment = self.start_retry_clock(engine)
+        initial = moment[0]
+        held = CommandOutcome(69, b"", b"shared host transport cooldown", transport_wait=True, process_started=False)
+
+        def tick(seconds):
+            moment[0] = initial + dt.timedelta(seconds=seconds)
+            return engine.execute(task.task_id, self.executor(**{
+                "codex-start": held, "codex-get": CommandOutcome(69),
+                "codex-status": CommandOutcome(0, b'{"state":"prepared"}'),
+            })).status
+
+        for seconds in range(0, 901, 100):
+            self.assertEqual(tick(seconds), "running", seconds)
+        self.assertEqual(engine.task(task.task_id).provider_start_errors, 0)
+        if not accepted:
+            # The pause is bounded: the slot is not held for ever.
+            self.assertEqual(tick(1900), "running")
+            self.assertEqual(tick(2300), "cancelling")
+            return
+        moment[0] += dt.timedelta(seconds=5)
+        executor = self.executor(**{"codex-status": CommandOutcome(0, self.running_bytes(engine, task))})
+        self.assertEqual(engine.execute(task.task_id, executor).status, "running")
+        self.assertTrue(engine.task(task.task_id).prompt_accepted)
 
     def test_refunded_attempt_gets_a_fresh_start_budget(self):
         engine = self.engine()
@@ -1427,6 +1621,26 @@ class DurableStartFailureTests(ProStartLifecycleCase):
             }
         ).encode()
 
+    def test_disappeared_model_fails_once_with_packet_id(self):
+        engine = self.engine()
+        task = self.codex_task(engine, execution_profile="astra62-investigate-v1", scope=["src"])
+        engine.claim(MAC_CODEX, task_id=task.task_id)
+        failure = {"classification": "model-catalog", "retryable": False, "reason": "private-detail"}
+        executor = self.executor(**{
+            "codex-start": CommandOutcome(69, b"", b"private-detail"),
+            "codex-get": CommandOutcome(69, b"", b"no persisted result"),
+            "codex-status": CommandOutcome(0, json.dumps(
+                {"state": "crashed", "start_failure": failure}).encode()),
+        })
+        self.assertEqual(engine.execute(task.task_id, executor).status, "cancelling")
+        self.reconcile_start_failure(engine, task)
+        reason = engine.task(task.task_id).failure["reason"]
+        self.assertIn("gpt-6.2-astra", reason)
+        self.assertNotIn("private-detail", reason)
+        self.assertNotIn("unclassified", reason)
+        self.assertNotIn("retries", reason)
+        self.assertEqual(self.purposes(executor).count("codex-start"), 1)
+
     def test_a_terminal_start_failure_ends_the_attempt_immediately(self):
         engine = self.engine()
         task = self.codex_task(engine)
@@ -1588,7 +1802,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                     acceptance = self.acceptance(engine, task)
                     if command.purpose == "codex-start":
                         return CommandOutcome(0, json.dumps(acceptance).encode())
-                    if command.purpose != "codex-get":
+                    if command.purpose not in CODEX_RESULT_PURPOSES:
                         return None
                     meta = {
                         "task_id": task.task_id, "project": acceptance["project"],
@@ -1597,12 +1811,10 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                         "acceptance": acceptance, "state": "failed",
                         "mode": acceptance["mode"], "exit_code": 1,
                     }
-                    return CommandOutcome(0, json.dumps({
-                        "meta": meta, "final": reason, "stdout": "", "stderr": "",
-                        "finalizer_stdout": "", "finalizer_stderr": "",
-                        "patch": "diff --git a/scoped.txt b/scoped.txt\n" if mode == "implement" else "",
-                        "agent_result": "",
-                    }).encode())
+                    return terminal_reply(
+                        command, meta=meta, final=reason,
+                        patch="diff --git a/scoped.txt b/scoped.txt\n" if mode == "implement" else "",
+                    )
 
                 executor = FakeExecutor(handler=handler)
                 outcome = engine.execute(task.task_id, executor)
@@ -1712,9 +1924,9 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
         self.assertNotIn("codex-status", self.purposes(executor))
         self.assertIn("acceptance-proof-rejected", engine.load_result(task.task_id)["final"])
 
-    def test_manifest_not_ready_then_done_does_not_use_aggregate_fallback(self):
-        for exit_code, legacy in ((69, False), (255, False), (0, False), (64, False), (64, True)):
-            with self.subTest(exit_code=exit_code, legacy=legacy):
+    def test_manifest_unreadable_after_done_parks_transfer(self):
+        for exit_code in (69, 255, 0, 64):
+            with self.subTest(exit_code=exit_code):
                 engine = self.engine()
                 task = self.codex_task(engine)
                 engine.claim(MAC_CODEX, task_id=task.task_id)
@@ -1723,19 +1935,8 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                     if command.purpose == "codex-start":
                         return CommandOutcome(0, self.accepted_bytes(engine, task))
                     if command.purpose == "codex-get":
-                        if "manifest" in command.argv:
-                            return CommandOutcome(exit_code, b"", (
-                                b"ai-link-codex-task: usage: health | status|get|cancel|cleanup\n"
-                                if legacy else b"write failed"
-                            ))
-                        self.assertTrue(legacy)
-                        acceptance = self.acceptance(engine, task)
-                        return CommandOutcome(0, json.dumps({
-                            "meta": {key: acceptance[key] for key in (
-                                "task_id", "attempt", "payload_sha256", "acceptance_token"
-                            )} | {"state": "done", "exit_code": 0},
-                            "final": "legacy result",
-                        }).encode())
+                        self.assertEqual(command.argv[3], "manifest")
+                        return CommandOutcome(exit_code, b"", b"write failed")
                     if command.purpose == "codex-status":
                         status = {"state": "done", "acceptance": self.acceptance(engine, task)}
                         return CommandOutcome(0, json.dumps(status).encode())
@@ -1743,16 +1944,67 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
 
                 executor = FakeExecutor(handler=handler)
                 outcome = engine.execute(task.task_id, executor)
-                self.assertEqual(outcome.status, "completed" if legacy else "REMOTE_TERMINAL_TRANSFER_PENDING")
+                self.assertEqual(outcome.status, "REMOTE_TERMINAL_TRANSFER_PENDING")
                 self.assertEqual(self.purposes(executor).count("codex-start"), 1)
                 self.assertEqual(self.purposes(executor).count("codex-get"), 2)
-                if not legacy:
-                    exhausted = engine.reconcile_terminal_transfer(
-                        task.task_id, FakeExecutor(), retry_attempts=20,
-                    )
-                    self.assertEqual(exhausted.status, "failed")
+                exhausted = engine.reconcile_terminal_transfer(
+                    task.task_id, FakeExecutor(), retry_attempts=20,
+                )
+                self.assertEqual(exhausted.status, "failed")
 
-    def test_manifest_busy_is_parked_and_never_enters_legacy_fallback(self):
+    def test_manifest_usage_error_parks_and_recovers_without_restarting(self):
+        for after_status in (False, True):
+            with self.subTest(after_status=after_status):
+                engine = self.engine()
+                task = self.codex_task(engine)
+                engine.claim(MAC_CODEX, task_id=task.task_id)
+                reads = 0
+
+                def unavailable(command):
+                    nonlocal reads
+                    if command.purpose == "codex-start":
+                        return CommandOutcome(0, self.accepted_bytes(engine, task))
+                    if command.purpose == "codex-status":
+                        self.assertTrue(after_status)
+                        status = {"state": "done", "acceptance": self.acceptance(engine, task)}
+                        return CommandOutcome(0, json.dumps(status).encode())
+                    if command.purpose == "codex-get":
+                        self.assertEqual(command.argv[3], "manifest")
+                        reads += 1
+                        if after_status and reads == 1:
+                            return CommandOutcome(69)
+                        return CommandOutcome(
+                            64, b"", b"ai-link-codex-task: usage: health | status|get|cancel|cleanup\n",
+                        )
+                    return None
+
+                executor = FakeExecutor(handler=unavailable)
+                self.assertEqual(engine.execute(task.task_id, executor).status,
+                                 "REMOTE_TERMINAL_TRANSFER_PENDING")
+                state = engine.task(task.task_id)
+                self.assertIn("rejected the manifest verb with a usage error", state.terminal_transfer["detail"])
+                self.assertIsNone(state.lease)
+                self.assertFalse(state.results)
+                self.assertEqual(self.purposes(executor).count("codex-start"), 1)
+                self.assertNotIn("codex-cleanup", self.purposes(executor))
+
+                retry = FakeExecutor(handler=unavailable)
+                result = engine.reconcile_terminal_transfer(task.task_id, retry)
+                self.assertEqual(result.status, "REMOTE_TERMINAL_TRANSFER_PENDING")
+                self.assertEqual(self.purposes(retry), ["codex-get"])
+
+                def ready(command):
+                    acceptance = self.acceptance(engine, task)
+                    meta = {**acceptance, "state": "done", "exit_code": 0, "acceptance": acceptance}
+                    return terminal_reply(command, meta=meta, final="Preserved result")
+
+                recovery = FakeExecutor(handler=ready)
+                self.assertEqual(engine.reconcile_terminal_transfer(task.task_id, recovery).status, "completed")
+                self.assertEqual(self.purposes(recovery), ["codex-get", "codex-result-chunk", "codex-result-chunk"])
+                self.assertEqual(engine.task(task.task_id).attempt, 1)
+                self.assertEqual(engine.load_result(task.task_id)["final"], "Preserved result")
+
+    def test_manifest_busy_parks_and_retries_transfer_only(self):
         engine = self.engine()
         task = self.codex_task(engine)
         engine.claim(MAC_CODEX, task_id=task.task_id)
@@ -1768,7 +2020,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                 )
             if command.purpose in {"codex-get", "codex-status"}:
                 raise AssertionError(
-                    "retryable manifest contention reached polling or legacy get"
+                    "retryable manifest contention reached status"
                 )
             return None
 
@@ -1808,15 +2060,12 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
             "frozen terminal manifest is busy; retry transfer only",
         )
         def ready(command):
-            self.assertEqual(command.purpose, "codex-get")
             acceptance = self.acceptance(engine, task)
-            body = {"meta": {**acceptance, "state": "done", "exit_code": 0,
-                             "acceptance": acceptance}, "final": "Recovered answer",
-                    "stdout": "", "stderr": "", "patch": "", "agent_result": ""}
-            return CommandOutcome(0, json.dumps(body).encode())
+            meta = {**acceptance, "state": "done", "exit_code": 0, "acceptance": acceptance}
+            return terminal_reply(command, meta=meta, final="Recovered answer")
         recovered = FakeExecutor(handler=ready)
         self.assertEqual(engine.reconcile_terminal_transfer(task.task_id, recovered).status, "completed")
-        self.assertEqual(self.purposes(recovered), ["codex-get"])
+        self.assertEqual(self.purposes(recovered), ["codex-get", "codex-result-chunk", "codex-result-chunk"])
         self.assertEqual(engine.load_result(task.task_id)["final"], "Recovered answer")
         self.assertNotIn(task.task_id, engine._execution_tokens)
 
@@ -2010,7 +2259,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                     return None
 
                 target = (
-                    "fleet_marshal.engine.parse_terminal_json_frame"
+                    "fleet_marshal.engine.TerminalManifest.parse"
                     if boundary == "parser"
                     else "fleet_marshal.engine.assemble_file"
                 )
@@ -2056,28 +2305,23 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                 return CommandOutcome(0, json.dumps(acceptance).encode())
             if command.purpose == "codex-status":
                 return CommandOutcome(0, self.running_bytes(engine, task))
-            if command.purpose != "codex-get":
+            if command.purpose not in CODEX_RESULT_PURPOSES:
                 return None
-            polls += 1
-            if polls == 1:
-                return CommandOutcome(0, b'{"meta":')
-            return CommandOutcome(
-                0,
-                json.dumps(
-                    {
-                        "meta": {
-                            "task_id": task.task_id,
-                            "attempt": 1,
-                            "payload_sha256": acceptance["payload_sha256"],
-                            "acceptance_token": acceptance["acceptance_token"],
-                            "state": "done",
-                            "exit_code": 0,
-                        },
-                        "final": "clean descendant result",
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode(),
+            if command.purpose == "codex-get":
+                polls += 1
+                if polls == 1:
+                    return CommandOutcome(0, b'{"schema_version":')
+            return terminal_reply(
+                command,
+                meta={
+                    "task_id": task.task_id,
+                    "attempt": 1,
+                    "payload_sha256": acceptance["payload_sha256"],
+                    "acceptance_token": acceptance["acceptance_token"],
+                    "state": "done",
+                    "exit_code": 0,
+                },
+                final="clean descendant result",
             )
 
         first = FakeExecutor(handler=handler)
@@ -2103,7 +2347,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
             if command.purpose == "codex-start":
                 return CommandOutcome(0, json.dumps(acceptance).encode())
             if command.purpose == "codex-get":
-                return CommandOutcome(0, b'{"meta":')
+                return CommandOutcome(0, b'{"schema_version":')
             if command.purpose == "codex-status":
                 return CommandOutcome(
                     0,
@@ -2182,35 +2426,29 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                         return CommandOutcome(0, json.dumps(acceptance).encode())
                     if command.purpose == "codex-status":
                         return status(acceptance)
-                    if command.purpose == "codex-get":
+                    if command.purpose in CODEX_RESULT_PURPOSES:
                         state = engine.task(task.task_id)
-                        return CommandOutcome(
-                            0,
-                            json.dumps(
+                        return terminal_reply(
+                            command,
+                            meta={
+                                "task_id": task.task_id,
+                                "project": acceptance["project"],
+                                "attempt": 1,
+                                "payload_sha256": acceptance["payload_sha256"],
+                                "acceptance_token": acceptance["acceptance_token"],
+                                "acceptance": acceptance,
+                                "state": "done",
+                                "mode": "write",
+                                "exit_code": 0,
+                            },
+                            final="bad protocol result",
+                            patch="diff --git a/a b/a\n",
+                            agent_result=json.dumps(
                                 {
-                                    "meta": {
-                                        "task_id": task.task_id,
-                                        "project": acceptance["project"],
-                                        "attempt": 1,
-                                        "payload_sha256": acceptance["payload_sha256"],
-                                        "acceptance_token": acceptance["acceptance_token"],
-                                        "acceptance": acceptance,
-                                        "state": "done",
-                                        "mode": "write",
-                                        "exit_code": 0,
-                                    },
-                                    "final": "bad protocol result",
-                                    "patch": "diff --git a/a b/a\n",
-                                    "agent_result": json.dumps(
-                                        {
-                                            "task_id": task.task_id,
-                                            "packet_sha256": state.packet_sha256,
-                                        }
-                                    ),
-                                },
-                                sort_keys=True,
-                                separators=(",", ":"),
-                            ).encode(),
+                                    "task_id": task.task_id,
+                                    "packet_sha256": state.packet_sha256,
+                                }
+                            ),
                         )
                     return None
 
@@ -2255,35 +2493,29 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
             acceptance = self.acceptance(engine, task)
             if command.purpose == "codex-status":
                 return CommandOutcome(0, self.running_bytes(engine, task))
-            if command.purpose == "codex-get":
+            if command.purpose in CODEX_RESULT_PURPOSES:
                 state = engine.task(task.task_id)
-                return CommandOutcome(
-                    0,
-                    json.dumps(
+                return terminal_reply(
+                    command,
+                    meta={
+                        "task_id": task.task_id,
+                        "project": acceptance["project"],
+                        "attempt": 1,
+                        "payload_sha256": acceptance["payload_sha256"],
+                        "acceptance_token": acceptance["acceptance_token"],
+                        "acceptance": acceptance,
+                        "state": "done",
+                        "mode": "write",
+                        "exit_code": 0,
+                    },
+                    final="bad protocol result",
+                    patch="diff --git a/a b/a\n",
+                    agent_result=json.dumps(
                         {
-                            "meta": {
-                                "task_id": task.task_id,
-                                "project": acceptance["project"],
-                                "attempt": 1,
-                                "payload_sha256": acceptance["payload_sha256"],
-                                "acceptance_token": acceptance["acceptance_token"],
-                                "acceptance": acceptance,
-                                "state": "done",
-                                "mode": "write",
-                                "exit_code": 0,
-                            },
-                            "final": "bad protocol result",
-                            "patch": "diff --git a/a b/a\n",
-                            "agent_result": json.dumps(
-                                {
-                                    "task_id": task.task_id,
-                                    "packet_sha256": state.packet_sha256,
-                                }
-                            ),
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode(),
+                            "task_id": task.task_id,
+                            "packet_sha256": state.packet_sha256,
+                        }
+                    ),
                 )
             return None
 
@@ -2478,41 +2710,36 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
         self.assertNotEqual(engine.task(task.task_id).status, "REMOTE_TERMINAL_TRANSFER_PENDING")
         self.assertEqual(self.purposes(executor).count("codex-start"), 1)
 
-    def test_legacy_aggregate_is_captured_before_the_manifest_bound_is_applied(self):
+    def test_large_final_is_transferred_and_then_cleaned_up(self):
         engine = self.engine()
         from .test_results import FakeCas
         engine.results.blob_client = FakeCas()
         task = self.codex_task(engine)
         engine.claim(MAC_CODEX, task_id=task.task_id)
-        oversized_legacy_final = "x" * (128 * 1024 + 1)
+        large_final = "x" * (128 * 1024 + 1)
 
         def handler(command):
             acceptance = self.acceptance(engine, task)
             if command.purpose == "codex-start":
                 return CommandOutcome(0, json.dumps(acceptance).encode())
-            if command.purpose != "codex-get":
+            if command.purpose not in CODEX_RESULT_PURPOSES:
                 return None
-            return CommandOutcome(
-                0,
-                json.dumps(
-                    {
-                        "meta": {
-                            "task_id": task.task_id,
-                            "attempt": 1,
-                            "payload_sha256": acceptance["payload_sha256"],
-                            "acceptance_token": acceptance["acceptance_token"],
-                            "state": "done",
-                            "exit_code": 0,
-                        },
-                        "final": oversized_legacy_final,
-                    },
-                    separators=(",", ":"),
-                ).encode(),
+            return terminal_reply(
+                command,
+                meta={
+                    "task_id": task.task_id,
+                    "attempt": 1,
+                    "payload_sha256": acceptance["payload_sha256"],
+                    "acceptance_token": acceptance["acceptance_token"],
+                    "state": "done",
+                    "exit_code": 0,
+                },
+                final=large_final,
             )
 
         outcome = engine.execute(task.task_id, FakeExecutor(handler=handler))
         self.assertEqual(outcome.status, "completed")
-        self.assertEqual(engine.load_result(task.task_id)["final"], oversized_legacy_final)
+        self.assertEqual(engine.load_result(task.task_id)["final"], large_final)
         # Exercise projection and cleanup for a task completed on the macOS lane.
         # The exact completed result is already durable.
         branch = f"ai-link/{task.task_id.removeprefix('task-')}/attempt-1"
@@ -2551,7 +2778,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
             acceptance["acceptance_token"] = acceptance_token
             if command.purpose == "codex-start":
                 return CommandOutcome(0, json.dumps(acceptance).encode())
-            if command.purpose != "codex-get":
+            if command.purpose not in CODEX_RESULT_PURPOSES:
                 return None
             state = engine.task(task.task_id)
             commit = "d" * 40
@@ -2599,19 +2826,12 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                 "finalizer_preserved_patch": True,
                 "diff_sha256": hashlib.sha256(patch.encode()).hexdigest(),
             }
-            endpoint = {
-                "meta": meta,
-                "final": final,
-                "patch": patch,
-                "agent_result": json.dumps(result, sort_keys=True, separators=(",", ":")),
-                "stdout": sentinels["stdout"],
-                "stderr": sentinels["stderr"],
-                "finalizer_stdout": sentinels["finalizer_stdout"],
-                "finalizer_stderr": sentinels["finalizer_stderr"],
-            }
-            agent_result_bytes.append(endpoint["agent_result"].encode())
-            return CommandOutcome(
-                0, json.dumps(endpoint, sort_keys=True, separators=(",", ":")).encode()
+            agent_result = json.dumps(result, sort_keys=True, separators=(",", ":"))
+            if command.purpose == "codex-get":
+                agent_result_bytes.append(agent_result.encode())
+            return terminal_reply(
+                command, meta=meta, final=final, patch=patch, agent_result=agent_result,
+                transport_stderr="\n".join(sentinels.values()).encode(),
             )
 
         outcome = engine.execute(task.task_id, FakeExecutor(handler=handler))
@@ -2662,7 +2882,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
             acceptance["acceptance_token"] = acceptance_token
             acceptance["capability"]["lease_id"] = "wrong-lease"
             acceptance["raw_sentinel"] = raw_sentinel
-            if command.purpose != "codex-get":
+            if command.purpose not in CODEX_RESULT_PURPOSES:
                 return None
             meta = {
                 "task_id": task.task_id,
@@ -2675,22 +2895,8 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                 "mode": "write",
                 "exit_code": 70,
             }
-            return CommandOutcome(
-                0,
-                json.dumps(
-                    {
-                        "meta": meta,
-                        "final": raw_sentinel,
-                        "stdout": raw_sentinel,
-                        "stderr": raw_sentinel,
-                        "finalizer_stdout": raw_sentinel,
-                        "finalizer_stderr": raw_sentinel,
-                        "patch": "",
-                        "agent_result": "",
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode(),
+            return terminal_reply(
+                command, meta=meta, final=raw_sentinel, transport_stderr=raw_sentinel.encode(),
             )
 
         outcome = engine.execute(task.task_id, FakeExecutor(handler=handler))
@@ -2775,7 +2981,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
         task = self.codex_task(engine, mode="implement")
         engine.claim(MAC_CODEX, task_id=task.task_id)
 
-        def handler(command):
+        def handler(command, *, failure_exit=None, final=""):
             if command.purpose == "codex-health":
                 return CommandOutcome(0, b'{"codex_rc":0,"busy":false}')
             if command.purpose == "codex-prepare":
@@ -2783,7 +2989,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
             acceptance = self.acceptance(engine, task)
             if command.purpose == "codex-start":
                 return CommandOutcome(0, json.dumps(acceptance).encode())
-            if command.purpose != "codex-get":
+            if command.purpose not in CODEX_RESULT_PURPOSES:
                 return None
             state = engine.task(task.task_id)
             result = {
@@ -2813,21 +3019,14 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                 "acceptance_token": acceptance["acceptance_token"],
                 "acceptance": acceptance,
                 "state": "waiting",
-                "mode": "write",
+                "mode": acceptance["mode"],
                 "exit_code": 0,
             }
-            endpoint = {
-                "meta": meta,
-                "final": "",
-                "stdout": "",
-                "stderr": "",
-                "finalizer_stdout": "",
-                "finalizer_stderr": "",
-                "patch": "",
-                "agent_result": json.dumps(result, sort_keys=True, separators=(",", ":")),
-            }
-            return CommandOutcome(
-                0, json.dumps(endpoint, sort_keys=True, separators=(",", ":")).encode()
+            if failure_exit is not None:
+                meta.update(state="failed", exit_code=failure_exit)
+            return terminal_reply(
+                command, meta=meta, final=final,
+                agent_result=json.dumps(result, sort_keys=True, separators=(",", ":")),
             )
 
         executor = FakeExecutor(handler=handler)
@@ -2847,7 +3046,6 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
         task = self.codex_task(engine, mode="implement")
         engine.claim(MAC_CODEX, task_id=task.task_id)
         def crashed(command):
-            response = handler(command)
             if command.purpose == "codex-get":
                 engine._append(task.task_id, "task_live_updated", {
                     "attempt": 1, "thread_id": "thread-1", "turn_id": "turn-1",
@@ -2862,11 +3060,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                     "request_id": "areq-" + "e" * 32, "author": "owner",
                     "attempt": 1, "text": "Последние замеры\n42 мс",
                 }, "crash-input")
-                payload = json.loads(response.stdout)
-                payload["meta"].update(state="failed", exit_code=1)
-                payload["final"] = "Сохранённый отчёт исполнителя"
-                return CommandOutcome(0, json.dumps(payload).encode())
-            return response
+            return handler(command, failure_exit=1, final="Сохранённый отчёт исполнителя")
         outcome = engine.execute(task.task_id, FakeExecutor(handler=crashed))
         self.assertEqual(outcome.status, "failed")
         self.assertEqual(engine.task(task.task_id).open_questions(), [])
@@ -2885,13 +3079,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                 task = self.codex_task(engine, mode="review")
                 engine.claim(MAC_CODEX, task_id=task.task_id)
                 def readonly_failed(command):
-                    response = handler(command)
-                    if command.purpose == "codex-get":
-                        payload = json.loads(response.stdout)
-                        payload["meta"].update(state="failed", mode="read-only", exit_code=endpoint_exit)
-                        payload["final"] = "Partial review"
-                        return CommandOutcome(0, json.dumps(payload).encode())
-                    return response
+                    return handler(command, failure_exit=endpoint_exit, final="Partial review")
                 outcome = engine.execute(task.task_id, FakeExecutor(handler=readonly_failed))
                 self.assertEqual(outcome.status, "failed")
                 result = engine.load_result(task.task_id)
@@ -2921,7 +3109,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                         return CommandOutcome(0, json.dumps(acceptance).encode())
                     if command.purpose == "codex-status":
                         return CommandOutcome(0, json.dumps({"state": "done", "acceptance": acceptance}).encode())
-                    if command.purpose != "codex-get":
+                    if command.purpose not in CODEX_RESULT_PURPOSES:
                         return None
                     state = engine.task(task.task_id)
                     result = {
@@ -2989,30 +3177,18 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                     elif flaw and flaw != "provenance":
                         meta[flaw] = {"scope_ok": False, "worktree_dirty": True,
                                       "diff_sha256": "e" * 64}[flaw]
-                    endpoint = {
-                        "meta": meta,
-                        "final": "Stale provider protocol output.",
-                        "stdout": "",
-                        "stderr": "",
-                        "finalizer_stdout": "",
-                        "finalizer_stderr": "",
-                        "patch": patch,
-                        "agent_result": json.dumps(
-                            result, sort_keys=True, separators=(",", ":")
-                        ),
-                    }
+                    final = "Stale provider protocol output."
+                    agent_result = json.dumps(result, sort_keys=True, separators=(",", ":"))
+                    transport_stderr = b""
                     if flaw == "provider_auth":
-                        endpoint["agent_result"] = ""
-                        endpoint["final"] = "Partial work."
-                        endpoint["stdout"] = "sk-fixture-private-log"
-                        endpoint["stderr"] = "sk-fixture-private-log"
+                        agent_result = ""
+                        final = "Partial work."
+                        transport_stderr = b"sk-fixture-private-log"
                     if flaw == "scope_ok":
-                        endpoint["final"] = "Codex provider authentication failed (HTTP 401)."
-                    return CommandOutcome(
-                        0,
-                        json.dumps(
-                            endpoint, sort_keys=True, separators=(",", ":")
-                        ).encode(),
+                        final = "Codex provider authentication failed (HTTP 401)."
+                    return terminal_reply(
+                        command, meta=meta, final=final, patch=patch, agent_result=agent_result,
+                        transport_stderr=transport_stderr,
                     )
 
                 with (unittest.mock.patch("fleet_marshal.engine._validate_provenance", side_effect=AiLinkError("invalid proof"))
@@ -3093,7 +3269,7 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
             acceptance = self.acceptance(engine, task)
             if command.purpose == "codex-start":
                 return CommandOutcome(0, json.dumps(acceptance).encode())
-            if command.purpose != "codex-get":
+            if command.purpose not in CODEX_RESULT_PURPOSES:
                 return None
             state = engine.task(task.task_id)
             result = {
@@ -3123,24 +3299,9 @@ class ProviderAcceptanceTests(ProStartLifecycleCase):
                 "mode": "write",
                 "exit_code": 0,
             }
-            return CommandOutcome(
-                0,
-                json.dumps(
-                    {
-                        "meta": meta,
-                        "final": "",
-                        "stdout": "",
-                        "stderr": "",
-                        "finalizer_stdout": "",
-                        "finalizer_stderr": "",
-                        "patch": "",
-                        "agent_result": json.dumps(
-                            result, sort_keys=True, separators=(",", ":")
-                        ),
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode(),
+            return terminal_reply(
+                command, meta=meta,
+                agent_result=json.dumps(result, sort_keys=True, separators=(",", ":")),
             )
 
         executor = FakeExecutor(handler=handler)
@@ -3442,6 +3603,15 @@ class CancelDuringAmbiguousStartTests(ProStartLifecycleCase):
         self.assertEqual(executor.calls, [])
 
     def test_exhausted_finalizer_fails_durably_without_a_third_start(self):
+        self.check_exhausted_finalizer({"finalizer_attempts": 2}, "exhausted two attempts")
+
+    def test_repeated_broken_admission_on_old_worker_stops_resume(self):
+        self.check_exhausted_finalizer({
+            "finalizer_attempts": 0, "finalizer_admission_failures": 2,
+            "last_finalizer_admission_error": 70,
+        }, "could not claim a provider slot (exit 70)")
+
+    def check_exhausted_finalizer(self, counters, reason):
         engine = self.engine()
         task = self.codex_task(engine, mode="implement")
         engine.claim(MAC_CODEX, task_id=task.task_id)
@@ -3468,7 +3638,7 @@ class CancelDuringAmbiguousStartTests(ProStartLifecycleCase):
                     "final_sha256": "e" * 64,
                     "changed_paths": ["README.md"],
                     "generated_paths": [],
-                    "finalizer_attempts": 2,
+                    **counters,
                 }
                 return CommandOutcome(
                     0,
@@ -3489,7 +3659,7 @@ class CancelDuringAmbiguousStartTests(ProStartLifecycleCase):
         self.assertEqual(engine.task(task.task_id).status, "failed")
         self.assertEqual(self.purposes(executor).count("codex-start"), 1)
         stored = engine.load_result(task.task_id)
-        self.assertIn("exhausted two attempts", stored["final"])
+        self.assertIn(reason, stored["final"])
         self.assertNotIn(
             self.acceptance(engine, task)["acceptance_token"],
             json.dumps(stored, sort_keys=True),

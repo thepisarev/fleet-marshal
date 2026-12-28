@@ -8,6 +8,7 @@ a scope.
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 from fleet_marshal.core_profile import COORDINATOR
 from fleet_marshal.delegation import MAC_CODEX
+from fleet_marshal.util import hash_object, now_iso
 
 from . import test_handoff
 
@@ -87,6 +89,52 @@ class ScopedConsultationTests(test_handoff.WrapperTests):
             "packet-review",
         )
 
+    def test_center_resolves_exact_model_for_friendly_agent(self):
+        previous = self.run_alink(
+            "consult", "codex", "Check Pro capabilities.",
+            "--scope", "ops/marshal/bin/alink",
+        )
+        self.assertEqual(previous.returncode, 0, previous.stderr.decode())
+        previous_id = previous.stdout.decode().split()[0]
+        store = self.controld.ControlStore(self.agent_db)
+        try:
+            task = store.agent_state(previous_id, required=True)
+            receipt = {
+                "checked_at": now_iso(),
+                "execution_profile": "sol62-investigate-v1",
+                "model": "gpt-6.2-sol",
+                "features": {"model_selection": 1, "generic_codex_profiles": 1},
+                "codex_models": ["gpt-6.2-sol", "gpt-7.10-nova"],
+            }
+            store.append(
+                event="target_preflight_recorded", task_id=previous_id,
+                idempotency_key="test:pro-catalog", peer_uid=os.getuid(), role="runner",
+                payload={
+                    "attempt": task.attempt + 1,
+                    "packet_sha256": task.packet_sha256,
+                    "target_host": task.packet["target_host"],
+                    "provider": "codex",
+                    "ok": True,
+                    "checked_at": receipt["checked_at"],
+                    "receipt_sha256": hash_object(receipt),
+                    "receipt": receipt,
+                    "binding_facts": {},
+                    "detail": "",
+                },
+            )
+        finally:
+            store.close()
+
+        with patch.dict(os.environ, AI_LINK_DYNAMIC_MODELS="1"):
+            result = self.run_alink(
+                "consult", "codex", "--model", "gpt-7.10-nova", "Review this change.",
+                "--scope", "ops/marshal/bin/alink", env_extra={"AI_LINK_DYNAMIC_MODELS": "1"},
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        packet = self.packet_for(result.stdout.decode().split()[0])
+        self.assertEqual(packet["execution_profile"], "codex-investigate-v1")
+        self.assertEqual(packet["model"], "gpt-7.10-nova")
+
     def test_scoped_implementation_defaults_to_sol62(self):
         result = self.run_alink(
             "delegate", "codex", "Implement the exact scoped change.",
@@ -158,7 +206,7 @@ class McpConsultProfileTests(unittest.TestCase):
     def test_explicit_new_and_legacy_profiles_reach_the_family(self):
         for tool, text_key, suffix in (("consult", "question", "investigate"),
                                       ("delegate_codex", "implementation", "apply")):
-            for family in ("sol62", "astra62", "sol61", "astra"):
+            for family in ("sol62", "astra63", "astra62", "sol61", "astra"):
                 profile = f"{family}-{suffix}-v1"
                 args = {text_key: "Bounded task", "scope": ["ops"],
                         "execution_profile": profile}
@@ -327,6 +375,47 @@ class DirtySourceConsultationTests(test_handoff.WrapperTests):
 
 
 class PendingSubmissionWrapperTests(unittest.TestCase):
+    def test_managed_claude_node_selection_without_dynamic_codex_models(self):
+        import importlib.machinery
+        import importlib.util
+
+        from .harness import PACKAGE_ROOT
+
+        loader = importlib.machinery.SourceFileLoader(
+            "alink_named_claude_test", str(PACKAGE_ROOT / "bin" / "alink")
+        )
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        task_id = "task-11111111-1111-4111-8111-111111111111"
+        response = json.dumps({
+            "ok": True, "created": True, "server_bound_pending": True,
+            "task": {"task_id": task_id, "status": "preflighting", "lane": "work-claude"},
+        })
+        with (patch.object(module, "build_owner_client", return_value=None),
+              patch.object(module, "dynamic_models_enabled", return_value=False),
+              patch.object(module, "capture", return_value=response) as capture,
+              patch.object(module, "managed_parent", return_value=task_id),
+              patch.object(module, "session_wait", return_value=False),
+              redirect_stdout(StringIO())):
+            for verb, mode in ((["claude"], "implement"), (["consult", "claude"], "ask"),
+                               (["consult", "claude", "--review"], "review")):
+                with self.subTest(mode=mode):
+                    keys = []
+                    for node, flag, model in (("work", "--sonnet", "claude-sonnet-5-5"),
+                                              ("work", "--haiku", "claude-haiku-5-5"),
+                                              ("lab", "--sonnet", "claude-sonnet-5-5")):
+                        self.assertEqual(module.dispatch([
+                            *verb, "--node", node, flag, "Check bounded source.", "--scope", "README.md",
+                        ]), 0)
+                        args = capture.call_args.args[0]
+                        self.assertEqual(args[0], "agent-submit")
+                        for option, value in (("--mode", mode), ("--target-agent", "claude"),
+                                              ("--target-host", node), ("--model", model), ("--parent", task_id)):
+                            self.assertEqual(args[args.index(option) + 1], value)
+                        keys.append(args[args.index("--dedupe-key") + 1])
+                    self.assertEqual(len(set(keys)), 3)
+
     def test_coordinator_pending_ack_says_durable_preflight_not_started(self):
         import os
         import importlib.machinery

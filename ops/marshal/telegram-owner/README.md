@@ -17,9 +17,8 @@ boundary.
   `/usr/local/libexec/ai-link/ai-link-owner-gateway`. The sidecar has no direct
   access to the engine, control socket or ledger.
 - A button contains only an opaque database nonce. The database binds it to the
-  user, chat, action, task, exact packet hash, status and sequence. Approval,
-  answers, cancellation and retries are two-step operations. The authority
-  rejects stale actions.
+  user, chat, action, task, exact packet hash, status and sequence. The
+  authority rejects stale actions.
 - The client stages each exact mutation frame before transport. After a lost
   reply or restart it retries the same request ID and bytes through the
   gateway's receipt mechanism.
@@ -36,8 +35,14 @@ Technical details are available from each card. Grok tasks are omitted.
 
 The console edits each task card in place as its status changes. Use a card to
 approve the exact packet, stop or retry a task, or reply to an open question.
-Mutations require confirmation. Quiet mode hides routine start and running
-notifications and still delivers questions, approvals, errors and results.
+On an approval card, one tap starts or declines the task. The card shows
+the access mode and all scoped paths. For long lists, the buttons appear on
+the last page after Telegram acknowledges all previous pages. The slash
+command `/approve ID` opens a separate confirmation. Replies, stopping a
+running task and retries also require confirmation.
+
+Quiet mode hides routine start and running notifications and still delivers
+questions, approvals, errors and results.
 Task creation is available through the CLI.
 
 Node names are shown as recorded in the task's source and target routes. For
@@ -51,6 +56,7 @@ The slash commands use the same owner RPC as the cards.
 | `/start` | Open the home screen |
 | `/tasks`, `/task ID`, `/result ID` | Inspect tasks and results |
 | `/watch ID`, `/unwatch ID` | Manage task notifications |
+| `/cleanup` | Browse fresh cleanup refusals and conflicts that need attention. Select a task to confirm a retry or archive its work for one day and clean up. Pro discards eligible unfinished work after seven days. |
 | `/approve ID`, `/cancel ID`, `/retry ID` | Open a confirmation |
 | `/answer TASK [QUESTION] TEXT` | Enter an answer and review the confirmation |
 | `/off`, `/on` | Toggle quiet mode |

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from .core_profile import PROFILE as _PROFILE
+from .node_contract import TARGET_AGENTS
 from .errors import UsageError
 
 
@@ -62,7 +63,7 @@ def lane_target(name: str) -> tuple[str, str] | None:
     lane = LANES.get(name)
     if lane is not None:
         return lane.target_agent, lane.host
-    for agent in sorted({lane.target_agent for lane in LANES.values()}):
+    for agent in TARGET_AGENTS:
         suffix = "-heavy" if agent == "worker" else f"-{agent}"
         host = name[: -len(suffix)] if name.endswith(suffix) else ""
         if host and lane_for(agent, host) == name:
@@ -70,22 +71,13 @@ def lane_target(name: str) -> tuple[str, str] | None:
     return None
 
 
-def launch_host_for(target_agent: str, mode: str, source_host: str, target_host: str) -> str:
-    """The host whose registered checkout the preflight must inspect.
-
-    It is not always the target host:
-
-    * a Claude task works inside the target host's checkout;
-    * a Codex *implementation* works inside the target host's checkout;
-    * a Codex ask/review runs with no repository access at all — the packet is
-      built from the checkout the request is launched from;
-    * a heavy build runs on a worker that mirrors the launching checkout.
-    """
-    if target_agent == "claude":
-        return target_host
-    if target_agent == "codex" and mode == "implement":
-        return target_host
-    if target_agent == "grok" and mode == "implement":
+def launch_host_for(target_agent: str, mode: str, source_host: str, target_host: str,
+                    *, coordinator_checkout: bool | None = None) -> str:
+    """Local checkout-backed sessions and agent writes preflight the target."""
+    if coordinator_checkout is None:
+        from .topology import recorded_kind
+        coordinator_checkout = recorded_kind(lane_for(target_agent, target_host)).coordinator_checkout()
+    if coordinator_checkout or (mode == "implement" and target_agent != "worker"):
         return target_host
     return source_host
 

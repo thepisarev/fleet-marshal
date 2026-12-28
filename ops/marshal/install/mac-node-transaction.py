@@ -25,6 +25,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent)]
 from install_profile import PACKAGE_NAMES, PUBLIC_PACKAGE_FILES, package_use_reason, source_package, stamp_worker_package
 __package__ = source_package(HERE.parent).name
 __spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
+from . import host_git
 from .linux_node_catalog import MACOS_EXECUTOR as EXECUTOR, MACOS_EXECUTOR_HOME as HOME
 from .node_add_protocol import InstallError, digest, json_bytes, parse_enrollment, receipt_bytes
 from marshal_install import checked_transfer, parse_repo
@@ -169,12 +170,6 @@ if not os.path.lexists(checkout):
             project.rename(checkout)
 if checkout.is_symlink() or (checkout / ".git").is_symlink() or not (checkout / ".git").is_dir():
     sys.exit("expected a regular registered checkout")
-git = [*git, "-C", checkout]
-for args, expected in ((["config", "--get", "remote.origin.url"], remote.encode()+b"\\n"),
-                       (["rev-parse", "HEAD"], commit.encode()+b"\\n"),
-                       (["status", "--porcelain", "--untracked-files=normal"], b"")):
-    if subprocess.check_output([*git, *args]) != expected:
-        sys.exit("project origin, base or cleanliness differs from enrollment")
 '''
     helper = CODEX.with_name("codex-code-mode-host")
     if (CODEX.resolve().parent != helper.resolve().parent or not helper.is_file()):
@@ -187,6 +182,16 @@ for args, expected in ((["config", "--get", "remote.origin.url"], remote.encode(
     except subprocess.CalledProcessError:
         raise Refusal(f"authorize Codex headlessly under {EXECUTOR} with HOME={HOME}") from None
     as_executor(sys.executable, "-IB", "-c", source, check, remote, commit, timeout=300)
+    # The enrollment source can live under a root-only directory. Pass the
+    # reviewed helper bytes across the UID boundary, as for the clone check.
+    program = Path(host_git.__file__).read_text(encoding="utf-8")
+    for args, expected in (
+        (["config", "--get", "remote.origin.url"], remote.encode() + b"\n"),
+        (["rev-parse", "HEAD"], commit.encode() + b"\n"),
+        (["status", "--porcelain", "--untracked-files=normal"], b""),
+    ):
+        if as_executor(sys.executable, "-IB", "-c", program, "--trusted", check, *args).stdout != expected:
+            raise Refusal("project origin, base or cleanliness differs from enrollment")
     return account
 
 

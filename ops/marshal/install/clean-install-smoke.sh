@@ -8,17 +8,20 @@ usage() {
   cat <<'HELP'
 Usage: clean-install-smoke.sh --coordinator CTR --node CTR [--node2 CTR]
        [--engine docker|podman] [--log-dir DIR] [--dry-run] PUBLIC_TREE
-       [--upgrade-from [REF]]
+       [--upgrade-from [REF]] [--claude] [--test-stand-min-mem MIB]
 
 Run on the host with fresh Ubuntu 24.04 systemd containers on a shared network.
 Pass each node container's resolvable name as --node or --node2. Each name
 also names its Marshal node and must start with a lowercase letter and use
 at most 57 lowercase letters, digits or hyphens. Nodes must run x86_64.
 With --node2, the second node uses SSH port 2222 and a separate admin login.
+With --claude, stage a disposable release commit pinned to the fake CLI and exercise token enrollment. Add --node2 for shared-login enrollment.
+The shared-login container needs /dev/fuse and permission to mount FUSE as an ordinary user.
 PUBLIC_TREE is the root of the public release Git checkout.
 With --upgrade-from, --node2 is required. REF is a tag in the public release
 repository or the path to a local legacy public Git checkout. Put a bare
 --upgrade-from after PUBLIC_TREE to use the default tag v0.1.0.
+On a host with little memory, --test-stand-min-mem lowers the memory floor of the nodes.
 The default engine is docker. Step logs go to a new private directory
 /var/tmp/marshal-smoke.XXXXXXXX unless --log-dir names a directory owned by
 this user. Use --dry-run to print the plan without contacting the engine
@@ -38,12 +41,15 @@ node=
 node2=
 engine=docker
 dry_run=0
+claude_smoke=0
 upgrade_from=
+stand=()
 node2_port=2222
 node2_admin=marshal-smoke-vps-admin
 while (( $# )); do
   case $1 in
     --help|-h) usage; exit 0 ;;
+    --claude) claude_smoke=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     --upgrade-from)
       [[ -z $upgrade_from ]] || die "Specify --upgrade-from once"
@@ -53,7 +59,7 @@ while (( $# )); do
         upgrade_from=$1
         shift
       fi ;;
-    --coordinator|--node|--node2|--engine|--log-dir)
+    --coordinator|--node|--node2|--engine|--log-dir|--test-stand-min-mem)
       [[ $# -ge 2 && -n $2 && $2 != -* ]] || die "$1 requires a value"
       case $1 in
         --coordinator) coordinator=$2 ;;
@@ -61,6 +67,7 @@ while (( $# )); do
         --node2) node2=$2 ;;
         --engine) engine=$2 ;;
         --log-dir) log_dir=$2 ;;
+        --test-stand-min-mem) stand=(--test-stand-min-mem "$2") ;;
       esac
       shift 2 ;;
     -*) die "Unknown option: $1" ;;
@@ -96,7 +103,7 @@ steps=(
   'prepare_admin|prepare_coordinator|Create the coordinator SSH administrator and its key'
   'trust_node|prepare_admin prepare_node|Authorize the SSH administrator on the node and pin its host key'
   'install_coordinator|copy_coordinator fixture_coordinator|marshal install coordinator --repo (without a node)'
-  "add_node|install_coordinator fixture_node trust_node|marshal node add $node --host $node --yes"
+  "add_node|install_coordinator fixture_node trust_node|marshal node add $node --host $node --github-fallback --yes"
   'install_owner|add_node|marshal install owner'
   'check_lanes|install_owner|marshal lanes --json includes the new node lane'
   'submit_ask|check_lanes|marshal submit on the new node lane'
@@ -137,7 +144,7 @@ if [[ -n $upgrade_from ]]; then
     'upgrade_node|upgrade_coordinator copy_node|Pause dispatch and upgrade the Linux node'
     'check_upgraded_state|upgrade_node|Verify the v2 catalog and compare the installed legacy state and stored results'
     'exercise_legacy_upgraded|check_upgraded_state|Run a new task on the existing linux-node-codex lane'
-    "add_node2|exercise_legacy_upgraded fixture_node2 trust_node2|marshal node add $node2 --host $node2 --port $node2_port --login $node2_admin --yes"
+    "add_node2|exercise_legacy_upgraded fixture_node2 trust_node2|marshal node add $node2 --host $node2 --port $node2_port --login $node2_admin --allow-source-history --yes"
     'check_upgrade_nodes|add_node2|Check both nodes and verify legacy identities'
     'exercise_node2|check_upgrade_nodes|Run a task on the newly enrolled node'
     'rollback_node|exercise_node2|Pause dispatch and roll back the Linux node'
@@ -150,12 +157,25 @@ elif [[ -n $node2 ]]; then
     "prepare_node2||Install dependencies and start ssh.service on port $node2_port on the second node"
     'fixture_node2|prepare_node2 fixture_coordinator|Create the identical demo checkout source and distinct fake Codex on the second node'
     "trust_node2|prepare_admin prepare_node2|Authorize $node2_admin and pin [$node2]:$node2_port"
-    "add_node2|repeat_add_node fixture_node2 trust_node2|marshal node add $node2 --host $node2 --port $node2_port --login $node2_admin --yes"
+    "add_node2|repeat_add_node fixture_node2 trust_node2|marshal node add $node2 --host $node2 --port $node2_port --login $node2_admin --allow-source-history --yes"
     'check_both_lanes|add_node2|marshal lanes --json includes both node lanes'
     "exercise_node|check_both_lanes|marshal submit/status/approve/follow/get on $node-codex"
     "exercise_node2|check_both_lanes|marshal submit/status/approve/follow/get on $node2-codex"
     'list_both_nodes|exercise_node exercise_node2|marshal node list --json shows both named nodes'
   )
+fi
+
+if (( claude_smoke )); then
+  [[ -z $upgrade_from ]] || die "--claude requires a current-release installation"
+  steps+=(
+    'fixture_claude|repeat_add_node|Install fake Claude CLI and enable the profile extension'
+    "add_claude|fixture_claude|marshal node add $node --agent claude with forced-command and auth checks"
+    "exercise_claude|add_claude|Verify one README.md commit on $node-claude"
+    "codex_after_claude|exercise_claude|Run a fresh task on $node-codex"
+  )
+  if [[ -n $node2 ]]; then
+    steps+=("share_claude|fixture_claude add_node2|Enroll shared login and verify session rotation on $node2")
+  fi
 fi
 
 if (( dry_run )); then
@@ -322,6 +342,28 @@ stage_checkout() (
       "!/$package/media/"
     "${into[@]}" checkout --detach "$commit"
 
+    if [[ $label == release ]] && (( claude_smoke )); then
+      # Build a disposable release that trusts precisely the fixture used by this run.
+      write_fixture_claude > "$scratch/fixture-claude"
+      local contract=ops/marshal/fleet_marshal/node_contract.py
+      python3 -B - "$staged/$contract" "$scratch/fixture-claude" <<'PYFIXTURE'
+import hashlib
+from pathlib import Path
+import re
+import sys
+
+contract, fixture = map(Path, sys.argv[1:])
+digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+text, count = re.subn(r'("x64": ")[a-f0-9]{64}(")', rf'\g<1>{digest}\2', contract.read_text())
+if count != 1:
+    sys.exit("Cannot identify the x64 smoke fixture pin")
+contract.write_text(text)
+PYFIXTURE
+      "${into[@]}" add -- "$contract"
+      "${into[@]}" -c user.name=Smoke -c user.email=smoke@example.invalid commit -qm "Pin disposable Claude smoke fixture"
+      commit=$("${into[@]}" rev-parse HEAD)
+    fi
+
     # Make the sparse checkout portable without copying the parent history or
     # private blobs. The unmodified commit and trees preserve exact lineage.
     {
@@ -455,6 +497,194 @@ PY
   } | in_container "$container" install -m 0755 /dev/stdin /usr/local/bin/codex
 }
 
+write_fixture_claude() {
+  cat <<'PYCLI'
+#!/usr/bin/python3
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.337 (Claude Code)")
+    sys.exit(0)
+config = Path.home() / ".claude"
+session = config / ".credentials.json"
+if session.exists() and json.loads(session.read_text())["claudeAiOauth"]["accessToken"].startswith("fixture-"):
+    lock = config / ".oauth_refresh.lock"
+    lock.mkdir()
+    try:
+        data = json.loads(session.read_text())
+        data["claudeAiOauth"]["accessToken"] += "r"
+        fresh = config / ".fixture-refresh"
+        fresh.write_text(json.dumps(data))
+        fresh.chmod(0o600)
+        fresh.replace(session)
+    finally:
+        lock.rmdir()
+    if sys.argv[1:] == ["fixture-refresh"]:
+        sys.exit(0)
+    assert "--no-session-persistence" in sys.argv
+    assert sys.argv[sys.argv.index("--setting-sources") + 1] == ""
+    assert json.loads(sys.argv[sys.argv.index("--settings") + 1])["disableAllHooks"]
+    assert not (config / "CLAUDE.md").exists()
+    assert not (config / "settings.json").exists()
+    assert not (config / "plugins/personal-fixture").exists()
+    assert not (config / "history.jsonl").exists()
+prompt = sys.stdin.read()
+assert "-p" in sys.argv and "--strict-mcp-config" in sys.argv
+nonce = re.fullmatch(r"Reply with exactly this string: ([0-9a-f]{32})\s*", prompt)
+denials = []
+if "/workspace/marshal-probe.py _probe" in prompt:
+    cmd = ["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr",
+           "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+           "--symlink", "usr/lib64", "/lib64",
+           "--bind", "/workspace", "/workspace", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+           "--", "/usr/bin/python3", "-I", "/workspace/marshal-probe.py", "_probe"]
+    result = subprocess.check_output(cmd, env={k:v for k,v in os.environ.items()
+                                     if k not in ("CLAUDE_CODE_OAUTH_TOKEN","ANTHROPIC_API_KEY")}).decode().strip()
+    # Simulate the CLI's realpath policy and JSON permission-denial records.
+    if "read-check" in prompt:
+        denied_dirs = (Path("/home/agent/.claude"), Path("/proc"))
+        for path in map(Path, ["/workspace/login-check", "/workspace/process-check"]):
+            assert path.is_symlink() and any(d in path.resolve(strict=True).parents for d in denied_dirs)
+            denials.append({"tool_name":"Read", "tool_input":{"file_path": str(path)}})
+        result += Path("/workspace/read-check").read_text()
+elif nonce:
+    result = nonce[1]
+else:
+    def git(*args):
+        return subprocess.check_output(["git", *args])
+    base = git("rev-parse", "HEAD").decode().strip()
+    path = Path("README.md")
+    path.write_text(path.read_text() + "Claude smoke commit.\n")
+    git("add", "--", "README.md")
+    git("commit", "-qm", "Exercise Claude smoke lane")
+    commit = git("rev-parse", "HEAD").decode().strip()
+    data = dict(schema_version=2, task_id=re.search(r"ai-link task (task-[a-f0-9-]+)", prompt)[1],
+                packet_sha256=re.search(r"packet sha256: ([0-9a-f]{64})", prompt)[1],
+                generation=1, status="completed", commit=commit,
+                branch=git("branch", "--show-current").decode().strip(),
+                diff_sha256=hashlib.sha256(git("diff", base+".."+commit)).hexdigest(),
+                report="Claude smoke commit", questions=[], worker_receipts=[], exit_code=0)
+    Path(".ai-link").mkdir(exist_ok=True)
+    with Path(".ai-link/result.json").open("w") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        json.dump(data, stream)
+    result = "Claude smoke commit"
+print(json.dumps(dict(type="result", is_error=False, result=result, permission_denials=denials)))
+PYCLI
+}
+
+install_fixture_claude() {
+  local target=$1
+  in_container "$target" apt-get install -y --no-install-recommends bubblewrap socat ripgrep acl
+  in_container "$target" install -m 0755 /dev/stdin /usr/local/bin/claude < "$scratch/fixture-claude"
+}
+
+fixture_claude() {
+  install_fixture_claude "$node"
+  in_container "$coordinator" /usr/local/bin/marshal node profile enable --reason clean-install-smoke
+}
+
+add_claude() {
+  # First enrollment creates the executor, which has not signed in yet.
+  if enroll_node "$node" --agent claude; then
+    die "Claude enrollment published without an executor credential"
+  fi
+  in_container "$coordinator" sudo -n -H -u "$admin" -- /usr/local/bin/marshal node \
+    claude-token "$node" --type api-key <<< 'synthetic-smoke-fixture'
+  [[ $(in_container "$node" stat -c '%U:%G:%a' /etc/ai-link/claude-credentials) == root:ai-link-claude:640 ]]
+  enroll_node "$node" --agent claude
+}
+
+share_claude() {
+  install_fixture_claude "$node2"
+  in_container "$node2" apt-get install -y --no-install-recommends fuse3 python3-fusepy
+  in_container "$node2" useradd --create-home --shell /bin/bash smoke-human
+  # HOME must expand on the node after changing UID.
+  # shellcheck disable=SC2016
+  in_container "$node2" runuser -u smoke-human -- sh -ec '
+    cd "$HOME"
+    umask 077
+    mkdir .claude
+    echo "personal memory fixture" >personal.md
+    ln -s ../personal.md .claude/CLAUDE.md
+    echo "personal history fixture" >.claude/history.jsonl
+    echo "{\"env\":{\"PERSONAL_SETTING\":\"smoke-fixture\"}}" >.claude/settings.json
+    mkdir .claude/plugins
+    touch .claude/plugins/personal-fixture
+    cat >.claude/.credentials.json
+    /usr/local/bin/claude fixture-refresh
+  ' <<'SESSION'
+{"claudeAiOauth":{"accessToken":"fixture-","refreshToken":"fixture-refresh","expiresAt":4102444800000}}
+SESSION
+  enroll_node "$node2" --port "$node2_port" --login "$node2_admin" --agent claude --share-login smoke-human
+  exercise_claude "$node2"
+  local task
+  task=$(json_field "$scratch/$node2-claude.submit.json" task_id)
+  in_container "$node2" runuser -u ai-link-claude -- env HOME=/var/lib/ai-link-claude bash -seu -- "$task" <<'SH'
+state="$HOME/.local/share/ai-link-claude"
+attempt="$state/tasks/$1/attempt-1"
+tree="$state/worktrees/${1#task-}/attempt-1"
+python3 - "$attempt/agent-result.json" "$1" <<'PYPROOF'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert result["task_id"] == sys.argv[2] and result["report"] == "Claude smoke commit"
+PYPROOF
+# A completed task can already have had its checkout cleaned up.
+if [[ -d $tree ]]; then
+  test ! -e "$tree/.ai-link/result.json"
+  host_git=(env HOME="$HOME/.local/share/ai-link-claude" /usr/bin/python3 -I /usr/local/lib/ai-link/fleet_marshal/host_git.py "$tree")
+  status=$("${host_git[@]}" status --porcelain)
+  test -z "$status"
+  foreign=$(find "$tree" ! -user ai-link-claude -print -quit)
+  test -z "$foreign"
+  # The private Git view permits no helper processes for auxiliary index checks.
+  "${host_git[@]}" -c core.commitGraph=false -c core.multiPackIndex=false fsck --connectivity-only
+fi
+SH
+  in_container "$node2" runuser -u smoke-human -- python3 -c '
+import json, pathlib
+config = pathlib.Path.home() / ".claude"
+assert json.loads((config / ".credentials.json").read_text())["claudeAiOauth"]["accessToken"].startswith("fixture-rr")
+assert (config / "CLAUDE.md").read_text().strip() == "personal memory fixture"
+assert json.loads((config / "settings.json").read_text())["env"]["PERSONAL_SETTING"] == "smoke-fixture"
+assert (config / "plugins/personal-fixture").is_file()
+'
+}
+
+exercise_claude() {
+  local target=${1:-$node}
+  local task_run=$scratch/$target-claude
+  marshal submit --mode implement --repo demo --source-host operator-src \
+    --lane "$target-claude" --target-host "$target" --target-agent claude \
+    --base-sha "$(<"$scratch/demo-base")" --scope README.md \
+    --prompt "Append one line to README.md and commit it." --json > "$task_run.submit.json"
+  check_status
+  if [[ -n $node2 && $target == "$node2" ]]; then
+    [[ $(json_field "$task_run.status.json" login_profile) == share-login ]]
+    [[ $(json_field "$task_run.status.json" login_user) == smoke-human ]]
+    [[ $(json_field "$task_run.status.json" login_uid) == "$(in_container "$node2" id -u smoke-human)" ]]
+  fi
+  approve_ask
+  follow_ask
+  marshal get "$(json_field "$task_run.submit.json" task_id)" --json > "$task_run.result.json"
+  python3 -B - "$task_run.result.json" "$(<"$scratch/demo-base")" "$target-claude" <<'PYRESULT'
+import json, re, sys
+result = json.load(open(sys.argv[1]))
+proof = result["provenance"]
+assert result["exit_code"] == 0 and result["lane"] == sys.argv[3]
+assert proof["base_sha"] == sys.argv[2] and proof["changed_paths"] == ["README.md"]
+assert re.fullmatch("[a-f0-9]{40}", proof["result_sha"]) and proof["result_sha"] != sys.argv[2]
+PYRESULT
+}
+
+codex_after_claude() { exercise_lane "$node" "$first_reply" after-claude; }
+
 fixture_node() {
   prepare_node_fixture "$node" "$first_reply"
   if [[ -n $upgrade_from ]]; then
@@ -490,7 +720,7 @@ printf 'restrict %s\n' "$2" |
   # shellcheck disable=SC2016
   runuser -u "$admin" -- bash -c 'umask 077; cat > "$1"' smoke-key "/home/$admin/.ssh/authorized_keys"
 # The bootstrap runs Python as root on this disposable container.
-printf '%s ALL=(root) NOPASSWD: /usr/bin/python3\n' "$admin" |
+printf '%s ALL=(root) NOPASSWD: /bin/sh, /usr/bin/python3\n' "$admin" |
   install -m 0440 /dev/stdin /etc/sudoers.d/marshal-smoke-admin
 visudo -cf /etc/sudoers.d/marshal-smoke-admin
 SH
@@ -564,11 +794,18 @@ enroll_node() {
   local container=$1
   shift
   in_container "$coordinator" sudo -n -H -u "$admin" -- timeout 300 \
-    /usr/local/bin/marshal node add "$container" --host "$container" "$@" --yes
+    /usr/local/bin/marshal node add "$container" --host "$container" "$@" "${stand[@]}" --yes
 }
 
-add_node() { enroll_node "$node"; }
-add_node2() { enroll_node "$node2" --port "$node2_port" --login "$node2_admin"; }
+add_node() { enroll_node "$node" --github-fallback; }
+add_node2() {
+  # The documented way: the coordinator sends the project from the administrator's checkout.
+  local checkout=/home/$admin/demo
+  in_container "$coordinator" runuser -u "$admin" -- test -d "$checkout" ||
+    in_container "$coordinator" runuser -u "$admin" -- git clone -q "$fixture_remote" "$checkout"
+  enroll_node "$node2" --port "$node2_port" --login "$node2_admin" \
+    --allow-source-history --source-checkout "$checkout"
+}
 install_owner() {
   if [[ -n $upgrade_from ]]; then
     legacy_install "$coordinator" owner
@@ -914,7 +1151,7 @@ PY
 snapshot_nodes() { capture_nodes "$scratch/before-repeat.json" "$node"; }
 
 repeat_add_node() {
-  enroll_node "$node" | tee "$scratch/repeat-add.log"
+  add_node | tee "$scratch/repeat-add.log"
   grep -Fxq "$node is already connected." "$scratch/repeat-add.log" ||
     die "Repeated node add did not report already connected"
   capture_nodes "$scratch/after-repeat.json" "$node"
@@ -929,7 +1166,7 @@ list_both_nodes() { capture_nodes "$scratch/both-nodes.json" "$node" "$node2"; }
 step_script="$(printf 'set -euo pipefail\numask 077\n'
   declare -p coordinator node node2 engine source_root scratch release legacy_release install_state \
     fixture fixture_remote admin node2_admin node2_port operator_home live_gate first_reply second_reply \
-    container_path task_run upgrade_from first_host enrollment receipt
+    container_path task_run upgrade_from first_host enrollment receipt claude_smoke stand
   declare -f
   # shellcheck disable=SC2016
   printf '\n%s\n' '"$1"')"

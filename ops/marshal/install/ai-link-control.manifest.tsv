@@ -55,6 +55,8 @@ file	/usr/local/libexec/ai-link/ai-link-family-mcp	root	root	0755	managed provid
 file	/usr/local/libexec/ai-link/ai-link-owner-keygen	root	root	0755	one-shot owner-only helper creates ingress.key without printing secret bytes
 dir	/usr/local/lib/ai-link/fleet_marshal	root	root	0755	the validation rules the service enforces; root-owned so an executor cannot change them
 file	/etc/systemd/system/ai-link-control.service	root	root	0644	broker unit
+file	/etc/systemd/system/ai-link-control-compaction.timer	root	root	0644	operator-activated ledger compaction
+file	/etc/systemd/system/ai-link-control-compaction.service	root	root	0644	operator-activated ledger compaction
 file	/etc/systemd/system/ai-link-model-report.service	root	root	0644	model usage report unit
 file	/etc/systemd/system/ai-link-model-report.timer	root	root	0644	model usage report timer (daily; the script itself thins to weekly)
 file	/etc/systemd/system/ai-link-runner.service	root	root	0644	scheduler unit; installed disabled because it runs --executor live
@@ -101,6 +103,11 @@ optional-file	/etc/ai-link/center-upgrade/coordinator.sudoers	root	root	0644	rev
 optional-file	/etc/ai-link/center-upgrade/coordinator-extension.manifest.tsv	root	root	0644	deployment contracts for the selected extension
 optional-file	/etc/ai-link/center-upgrade/coordinator-extension.endpoints.tsv	root	root	0644	endpoint hashes for the selected extension
 optional-file	/etc/ai-link/linux-nodes.json	root	root	0644	installed Linux node catalog containing transport coordinates and credential paths
+optional-file	/etc/ai-link/agent-node-grants.json	root	root	0644	owner policy for domestic standing sessions on enrolled Claude nodes
+optional-dir	/etc/marshal	root	root	0755	Fleet Marshal installation configuration
+optional-dir	/var/lib/marshal-install	root	root	0700	Fleet Marshal installation and enrollment state
+optional-file	/etc/marshal/node-add.json	root	root	0644	coordinator enrollment release and default project
+optional-file	/usr/local/lib/ai-link/marshal-release.tar	root	root	0644	exact portable Git release for node enrollment
 # Both standalone and handoff coordinators install the same enrollment and transport helpers.
 # named_linux_nodes file	/usr/local/lib/ai-link/marshal_node_add.py	root	root	0755	fixed no-argv coordinator enrollment helper invoked by the administrator
 # named_linux_nodes file	/usr/local/libexec/ai-link/ai-link-linux-node-transport	root	root	0755	no-argv capability and online admission check for the Linux transport

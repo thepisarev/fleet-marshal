@@ -58,28 +58,53 @@ class OwnerBackendTests(TempCase):
         }
         self.registry_path.write_text(json.dumps(registry), encoding="utf-8")
 
+    def test_list_keeps_decisions_outside_recent_history(self):
+        backend = self.backend()
+
+        def state(i, status, *, question=False, authorized=False):
+            return SimpleNamespace(
+                created_at=i, status=status, mode="implement", run_authorization=authorized,
+                open_questions=lambda: [object()] if question else [],
+                summary=lambda: {"task_id": i, "status": status},
+            )
+
+        states = [state(0, "completed"), state(1, "awaiting_approval"), state(2, "prepared"),
+                  state(3, "waiting"), state(4, "running", question=True),
+                  state(5, "prepared", authorized=True)]
+        states.extend(state(i, "completed") for i in range(6, 506))
+        with patch.object(backend.engine, "snapshot", return_value=dict(enumerate(states))):
+            listed = backend._list({"include_terminal": True})
+            self.assertEqual([item["task_id"] for item in listed], [1, 2, 3, 4, *range(6, 506)])
+            approvals = backend._list({"include_terminal": True, "state": "awaiting_approval"})
+            self.assertEqual([item["task_id"] for item in approvals], [1])
+
     def test_cleanup_retry_is_terminal_cas_bound_and_idempotent(self):
         backend = self.backend()
         args = {'task_id': 'task-12345678-1234-4234-8234-123456789abc',
                 'packet_sha256': 'a' * 64, 'expected_seq': 7, 'expected_status': 'completed'}
-        state = SimpleNamespace(task_id=args['task_id'], packet_sha256=args['packet_sha256'],
-                                last_seq=7, status='completed', idempotency_keys=set(),
-                                summary=lambda: {'status': 'completed'})
-        def retry(task_id, *, idempotency_prefix):
-            self.assertEqual(task_id, state.task_id)
-            state.idempotency_keys.add(idempotency_prefix + ':cleanup-retry')
-            state.last_seq += 1
-            return state
-        request = self.backend_request(build_request('cleanup_retry', args=args))
-        with patch.object(backend.engine, 'task', return_value=state), \
-             patch.object(backend.engine, 'retry_terminal_cleanup', side_effect=retry) as called:
-            backend._dispatch(request)
-            backend._dispatch(request)
-            called.assert_called_once()
-            with self.assertRaises(ConflictError):
-                backend._dispatch(self.backend_request(build_request('cleanup_retry', args=args)))
-        with self.assertRaises(OwnerProtocolError):
-            build_request('cleanup_retry', args={**args, 'expected_status': 'running'})
+        for operation, method, key in (
+            ("cleanup_retry", "retry_terminal_cleanup", lambda prefix: prefix + ":cleanup-retry"),
+            ("salvage", "salvage_terminal_cleanup", lambda prefix: "salvage:" + prefix),
+        ):
+            state = SimpleNamespace(task_id=args['task_id'], packet_sha256=args['packet_sha256'],
+                                    last_seq=7, status='completed', idempotency_keys=set(),
+                                    summary=lambda: {'status': 'completed'})
+            def retry(task_id, *, idempotency_prefix, expected_seq):
+                self.assertEqual(expected_seq, state.last_seq)
+                self.assertEqual(task_id, state.task_id)
+                state.idempotency_keys.add(key(idempotency_prefix))
+                state.last_seq += 1
+                return state
+            request = self.backend_request(build_request(operation, args=args))
+            with patch.object(backend.engine, 'task', return_value=state), \
+                 patch.object(backend.engine, method, side_effect=retry) as called:
+                backend._dispatch(request)
+                backend._dispatch(request)
+                called.assert_called_once()
+                with self.assertRaises(ConflictError):
+                    backend._dispatch(self.backend_request(build_request(operation, args=args)))
+            with self.assertRaises(OwnerProtocolError):
+                build_request(operation, args={**args, 'expected_status': 'running'})
 
     def test_accept_result_is_exact_and_idempotent(self):
         backend = self.backend()
@@ -128,6 +153,27 @@ class OwnerBackendTests(TempCase):
             backend.blobs.get_range.return_value = BlobWireResponse(True, 0, None, digest, 4, b"tail", size + 1)
             with self.assertRaises(ConflictError):
                 backend._artifact(request)
+
+    def test_blocked_cleanup_pages_use_task_cursor_and_filter_before_paging(self):
+        backend = self.backend()
+        states = {}
+        for i in range(7):
+            task_id = f"task-{i:08x}-1234-4234-8234-123456789abc"
+            states[task_id] = SimpleNamespace(task_id=task_id, repo="demo", lane=CODEX_MAC,
+                is_terminal=True, terminal_cleanup={"state": "completed" if i == 0 else "blocked"})
+        def page(args):
+            request = self.backend_request(build_request("cleanup_blocked", args=args))
+            return json.loads(backend._dispatch(request).body)
+        with patch.object(backend.engine, "snapshot", return_value=states):
+            first = page({})
+            self.assertEqual(len(first["tasks"]), 5)
+            self.assertEqual(first["next_after"], first["tasks"][-1]["task_id"])
+            del states[first["next_after"]]
+            last = page({"after": first["next_after"]})
+            self.assertEqual([t["task_id"] for t in last["tasks"]], [max(states)])
+            self.assertIsNone(last["next_after"])
+        with self.assertRaises(OwnerProtocolError):
+            build_request("cleanup_blocked", args={"after": "invalid"})
 
     def test_lanes_reads_only_broker_diagnostics_not_runner_files(self):
         from fleet_marshal.broker import BrokerBackend
@@ -316,6 +362,20 @@ class OwnerBackendTests(TempCase):
             old.status = "running"
             self.assertFalse(claims.decide(lane=lane, task_id=new.task_id,
                                           states={old.task_id: old, new.task_id: new}).ok)
+
+            from fleet_marshal.remote_capability import execution_payload
+
+            registry = backend.engine.registry
+            registry.repositories["demo"]["hosts"][host] = registry.host("demo", CODEX_MAC)
+            old.status = "cancelling"
+            old.attempt = 1
+            old.cancellation = {"attempt": old.attempt}
+            old.session = {"adapter": "heavy-codex", "session_id": old.task_id}
+            with patch.object(store, "agent_state", return_value=old):
+                digest = store.pro_service_digest({
+                    "task_id": old.task_id, "attempt": old.attempt, "verb": "cancel",
+                }, registry)
+            self.assertEqual(digest, sha256(execution_payload(old, "codex")))
 
     def test_signed_dirty_read_source_preserves_exact_base_checks(self) -> None:
         for mode in ("ask", "review"):

@@ -30,7 +30,7 @@ from fleet_marshal.prompts import build_review_packet
 from fleet_marshal.scheduler import Scheduler
 from fleet_marshal.util import hash_object
 
-from .harness import TempCase
+from .harness import CODEX_RESULT_PURPOSES, TempCase, terminal_reply
 
 
 class CoordinatorPollingTests(TempCase):
@@ -240,30 +240,26 @@ class RemotePollingTests(TempCase):
         claimed = engine.claim(MAC_CODEX, task_id=task.task_id)
         packet = build_review_packet(claimed.packet, claimed.packet_sha256)
         payload_sha256 = hashlib.sha256(packet).hexdigest()
-        payload = {
-            "meta": {
-                "exit_code": 0,
-                "mode": "read-only",
-                "task_id": claimed.task_id,
-                "attempt": claimed.attempt,
-                "payload_sha256": payload_sha256,
-                "acceptance_token": "c" * 64,
-            },
-            "final": "the review, from the endpoint's own storage",
-            "stdout": "",
-            "stderr": "",
-            "patch": "",
+        meta = {
+            "exit_code": 0,
+            "mode": "read-only",
+            "task_id": claimed.task_id,
+            "attempt": claimed.attempt,
+            "payload_sha256": payload_sha256,
+            "acceptance_token": "c" * 64,
         }
-        outcome = engine.execute(
-            task.task_id,
-            self.executor(
-                "done", engine=engine, task=task,
-                **{"codex-get": CommandOutcome(0, json.dumps({
-                    **payload,
-                    "meta": {**payload["meta"], "acceptance": self.acceptance(engine, task)},
-                }).encode())}
-            ),
-        )
+
+        def endpoint(command):
+            if command.purpose in CODEX_RESULT_PURPOSES:
+                return terminal_reply(
+                    command, meta={**meta, "acceptance": self.acceptance(engine, task)},
+                    final="the review, from the endpoint's own storage",
+                )
+            return None
+
+        executor = self.executor("done", engine=engine, task=task)
+        executor.handler = endpoint
+        outcome = engine.execute(task.task_id, executor)
         self.assertEqual(outcome.status, "completed")
         self.assertIn("own storage", engine.load_result(task.task_id)["final"])
 

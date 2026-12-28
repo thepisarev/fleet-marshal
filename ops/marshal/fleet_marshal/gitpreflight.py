@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .errors import AiLinkError
+from .host_git import UnsafeRepository, prove_source_ancestry, run_trusted_git, source_history
 from .naming import assert_safe_branch
 from .registry import Registry, canonical_remote
 from .util import (
@@ -249,35 +250,27 @@ class SubprocessGit(GitAdapter):
             raise AiLinkError("only `git worktree list` is permitted in preflight")
         if args[0] == "config" and "--get-regexp" not in args:
             raise AiLinkError("only `git config --get-regexp` is permitted in preflight")
-        environment = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": os.environ.get("HOME", str(Path.home())),
-            "LANG": "C",
-            "LC_ALL": "C",
-            # Ignore system and global config so a hostile `url.*.insteadOf` or
-            # alias cannot change what identity or state we observe.
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_OPTIONAL_LOCKS": "0",
-            "GIT_ASKPASS": "",
-            "GIT_ALLOW_PROTOCOL": "none",
-        }
         try:
-            completed = subprocess.run(  # noqa: S603 - argv list, shell=False
-                [self.binary, "-C", str(cwd), *args],
-                capture_output=True,
-                text=True,
-                shell=False,
-                env=environment,
+            completed = run_trusted_git(
+                cwd, *args, binary=self.binary, capture_output=True, text=True,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                     "HOME": os.environ.get("HOME", str(Path.home())), "LC_ALL": "C"},
                 timeout=self.timeout,
-                check=False,
             )
         except FileNotFoundError as error:
             raise AiLinkError(f"git binary not found: {self.binary}") from error
         except subprocess.TimeoutExpired as error:
             raise AiLinkError(f"git command timed out: {' '.join(args)}") from error
         return GitResult(completed.returncode, completed.stdout[:262144], completed.stderr[:8192])
+
+    def source_base_reachable(self, cwd: Path, base: str) -> bool:
+        try:
+            with source_history(cwd, binary=self.binary, timeout=self.timeout,
+                                read_only=True) as (git, env):
+                prove_source_ancestry(git, env, base, timeout=self.timeout)
+        except (UnsafeRepository, OSError, subprocess.TimeoutExpired):
+            return False
+        return True
 
 
 @dataclass
@@ -500,10 +493,12 @@ def run_preflight(
     )
 
     present = git.run(["cat-file", "-e", f"{base_sha}^{{commit}}"], repo_path).ok
+    if present and remote_ok and top_ok and isinstance(git, SubprocessGit):
+        present = git.source_base_reachable(repo_path, base_sha)
     facts["base_sha"] = base_sha
     facts["base_sha_present"] = present
     checks.append(
-        Check("base_sha_available", present, "" if present else f"{base_sha} is not a local commit")
+        Check("base_sha_available", present, "" if present else f"{base_sha} is not reachable from registered repository refs")
     )
 
     if brief_spec is not None and present and top_ok and remote_ok:

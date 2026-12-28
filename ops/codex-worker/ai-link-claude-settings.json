@@ -1,0 +1,31 @@
+{
+  "disableAllHooks": true,
+  "enabledPlugins": {},
+  "permissions": {
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true,
+    "deny": ["Read(//proc/*/environ)", "Read(//run/**)", "Read(~/.claude/**)", "Read(//etc/ai-link/**)", "Edit(~/.claude/**)", "Edit(//run/**)", "Edit(//proc/**)", "Edit(//etc/ai-link/**)"]
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "enableWeakerNestedSandbox": false,
+    "enableWeakerNetworkIsolation": false,
+    "excludedCommands": [],
+    "network": {
+      "allowedDomains": [],
+      "strictAllowlist": true,
+      "allowAllUnixSockets": false,
+      "allowLocalBinding": false
+    },
+    "filesystem": {
+      "denyRead": ["/proc/*/environ", "/run", "~/.claude", "/etc/ai-link"],
+      "denyWrite": ["/run", "~/.claude", "/etc/ai-link"]
+    },
+    "credentials": {
+      "files": [{"path": "~/.claude/.credentials.json", "mode": "deny"}],
+      "envVars": [{"name": "ANTHROPIC_API_KEY", "mode": "deny"}, {"name": "CLAUDE_CODE_OAUTH_TOKEN", "mode": "deny"}]
+    }
+  }
+}

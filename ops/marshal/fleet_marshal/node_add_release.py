@@ -31,11 +31,33 @@ COMMAND_ENV = {
     "HOME": "/root", "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1",
     "GIT_NO_LAZY_FETCH": "1",
 }
+LINUX_BOOTSTRAP = """\
+if [ ! -x /usr/bin/python3 ] || [ ! -x /usr/bin/git ]; then
+    if [ ! -r /etc/debian_version ] || [ ! -x /usr/bin/apt-get ]; then
+        echo 'Fleet Marshal: install git and python3 before enrolling this Linux node.' >&2
+        exit 78
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    if ! /usr/bin/apt-get update </dev/null >&2 ||
+       ! /usr/bin/apt-get install -y --no-install-recommends git python3 </dev/null >&2; then
+        echo 'Fleet Marshal: could not install git and python3. Check Debian or Ubuntu package sources.' >&2
+        exit 78
+    fi
+fi
+exec /usr/bin/python3 "$@"
+"""
+LINUX_ABANDON = """\
+if { [ ! -x /usr/bin/python3 ] || [ ! -x /usr/bin/git ]; } &&
+   [ ! -e /etc/ai-link/claude-pair-install.json ] && [ ! -L /etc/ai-link/claude-pair-install.json ]; then
+    echo absent
+    exit 0
+fi
+exec /usr/bin/python3 "$@"
+"""
 
 
 def _git(directory, *arguments, input=None):
-    # Release verification is offline. The node installer separately clones
-    # the project using the host's Git configuration and transport policy.
+    # Release verification and project enrollment use separate Git checkouts.
     env = {**COMMAND_ENV, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_ALLOW_PROTOCOL": "file", "GIT_OPTIONAL_LOCKS": "0"}
     result = subprocess.run(
@@ -181,6 +203,7 @@ def _bootstrap(argv):
     """Runs under noninteractive sudo on the enrolled host."""
     name, host, port_arg, commit, release_hash, enrollment_hash, pin, repo, *options = argv
     platform = options[0] if options else "linux"
+    agent = options[1] if len(options) > 1 else "codex"
     port = int(port_arg)
     if os.geteuid() != 0:
         raise ValueError("Fleet Marshal node enrollment requires noninteractive sudo on the remote host.")
@@ -193,11 +216,14 @@ def _bootstrap(argv):
     if not 0 < release_length <= RELEASE_LIMIT or not 0 < enrollment_length <= TRANSFER_LIMIT:
         raise ValueError("Release or enrollment exceeds the Fleet Marshal transfer limit.")
     release, enrollment = stream.read(release_length), stream.read(enrollment_length)
-    if (len(release) != release_length or len(enrollment) != enrollment_length or stream.read(1)
+    source_options = options[2:]
+    abandon = platform == "linux" and agent == "claude" and source_options == ["abandon"]
+    if (len(release) != release_length or len(enrollment) != enrollment_length
             or hashlib.sha256(release).hexdigest() != release_hash
             or hashlib.sha256(enrollment).hexdigest() != enrollment_hash):
         raise ValueError("Fleet Marshal release or enrollment digest mismatch.")
-    with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="marshal-node-") as directory:
+    with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="marshal-node-") as directory, \
+            tempfile.TemporaryFile() as project_pack:
         staging = Path(directory).resolve()
         checkout = staging / "release"
         checkout.mkdir(mode=0o700)
@@ -212,13 +238,49 @@ def _bootstrap(argv):
             raise ValueError("Enrollment protocol did not load from the verified release.")
 
         transfer = protocol.parse_enrollment(enrollment)
-        if (transfer.node_name, transfer.host, transfer.port, transfer.release_sha, transfer.platform) != (
-            name, host, port, commit, platform
-        ):
+        if ((transfer.node_name, transfer.host, transfer.port, transfer.platform, transfer.agent) !=
+                (name, host, port, platform, agent) or (not abandon and transfer.release_sha != commit)):
             raise ValueError("Enrollment does not match the requested Fleet Marshal node and release.")
         key_path = Path("/etc/ssh/ssh_host_ed25519_key.pub")
         if protocol.host_pin(host, port, key_path.read_bytes()) != pin.encode():
             raise ValueError("The remote Ed25519 host key differs from the approved SSH pin.")
+        if abandon:
+            if stream.read(1):
+                raise ValueError("Unexpected bytes after Fleet Marshal enrollment.")
+            pair = importlib.import_module(package.name + ".claude_pair_transaction")
+            print(pair.uninstall(enrollment=transfer))
+            return 0
+        github_fallback = False
+        source_pack = None
+        if source_options:
+            if platform != "linux" or agent not in ("claude", "codex") or len(source_options) != 3:
+                raise ValueError("Invalid Linux source pack options.")
+            pack_size, pack_digest, fallback = source_options
+            if fallback not in ("offline", "github") or not re.fullmatch(r"0|[1-9][0-9]{0,8}", pack_size):
+                raise ValueError("Invalid Linux source pack operands.")
+            github_fallback = fallback == "github"
+            if pack_size != "0":
+                imports = importlib.import_module(package.name + ".base_import")
+                imports.receive_initial_pack(stream, project_pack, int(pack_size), pack_digest)
+                source_pack = project_pack
+        if source_pack is None and stream.read(1):
+            raise ValueError("Unexpected bytes after Fleet Marshal enrollment.")
+        if agent != "codex":
+            installer = importlib.import_module(package.name + ".closed_node_agent")
+            if agent == "claude":
+                sys.path.insert(0, str(source / "install"))
+                setup = importlib.import_module("marshal_install")
+                provision = setup.Installer(setup.run_command, setup.STATE_DIR)
+                provision.project_pack = source_pack
+                provision.github_fallback = github_fallback
+                installer.install_closed_pair(transfer, provision=provision, repo=setup.parse_repo(repo))
+            else:
+                installer.install_closed_pair(transfer)
+            sys.stdout.buffer.write(protocol.receipt_bytes(
+                host, port, key_path.read_bytes(), node_name=name, release_sha=commit,
+                enrollment_sha=enrollment_hash, platform=platform, agent=agent,
+            ))
+            return 0
         transfer_path = staging / "enrollment.tar"
         transfer_path.write_bytes(enrollment)
         if platform == "macos":
@@ -230,7 +292,12 @@ def _bootstrap(argv):
             raise ValueError("Unknown node platform.")
         command += ["--enrollment",
                    str(transfer_path), "--enrollment-sha256", enrollment_hash, "--repo", repo, "--yes"]
-        result = subprocess.run(command, cwd=checkout, env=COMMAND_ENV, stdin=subprocess.DEVNULL,
+        if source_pack is not None:
+            command.append("--source-pack-stdin")
+        if github_fallback:
+            command.append("--github-fallback")
+        result = subprocess.run(command, cwd=checkout, env=COMMAND_ENV,
+                                stdin=source_pack if source_pack is not None else subprocess.DEVNULL,
                                 stdout=sys.stderr, check=False)
         if result.returncode:
             return result.returncode
@@ -241,7 +308,8 @@ def _bootstrap(argv):
         return 0
 
 
-def bootstrap_command(name, host, port, release_sha, archive_sha, enrollment_sha, pin, repo, *, platform="linux"):
+def bootstrap_command(name, host, port, release_sha, archive_sha, enrollment_sha, pin, repo, *,
+                      platform="linux", agent="codex", source_pack=None, github_fallback=False, abandon=False):
     """Return one SSH remote command with a fixed bootstrap and quoted operands."""
     imports = (
         "import hashlib, importlib, io, os, re, shutil, struct, subprocess, sys, tarfile, tempfile\n"
@@ -256,8 +324,9 @@ def bootstrap_command(name, host, port, release_sha, archive_sha, enrollment_sha
     guard = (
         "try:\n"
         "    code = _bootstrap(sys.argv[1:])\n"
-        "except (OSError, ValueError, tarfile.TarError) as error:\n"
-        "    print(f'Fleet Marshal: {error}', file=sys.stderr)\n"
+        "except Exception as error:\n"
+        "    reason = ' '.join(str(error).split()) or type(error).__name__\n"
+        "    print(f'Fleet Marshal: {reason}', file=sys.stderr)\n"
         "    code = 78\n"
         "sys.exit(code)\n"
     )
@@ -266,7 +335,17 @@ def bootstrap_command(name, host, port, release_sha, archive_sha, enrollment_sha
     operands = ["-I", "-B", "-c", program, name, host, str(port), release_sha, archive_sha,
                 enrollment_sha, pin.decode("ascii"), f"{repo_name}={remote}@{project_commit}"]
     if platform == "linux":
-        return shlex.join(["/usr/bin/sudo", "-n", "--", "/usr/bin/python3", *operands])
+        if abandon:
+            if agent != "claude" or source_pack is not None or github_fallback:
+                raise ValueError("Abandon requires a Linux Claude enrollment.")
+            operands.extend((platform, agent, "abandon"))
+        elif source_pack is not None or github_fallback:
+            size, digest = source_pack if source_pack is not None else (0, "-")
+            operands.extend((platform, agent, str(size), digest, "github" if github_fallback else "offline"))
+        elif agent != "codex":
+            operands.extend((platform, agent))
+        script = LINUX_ABANDON if abandon else LINUX_BOOTSTRAP
+        return shlex.join(["/usr/bin/sudo", "-n", "--", "/bin/sh", "-c", script, "marshal-bootstrap", *operands])
     if platform != "macos":
         raise ValueError("Unknown node platform.")
     # Use a fixed, preinstalled interpreter. Neither SSH options nor

@@ -35,7 +35,7 @@ for package_root in (
 from .agent_client import AgentClient  # noqa: E402
 from .agent_protocol import new_request_id  # noqa: E402
 from .errors import AiLinkError  # noqa: E402
-from .investigator import MODEL_PROFILES, READ_PROFILES, WRITE_PROFILES  # noqa: E402
+from .investigator import SELECTABLE_PROFILES, READ_PROFILES, WRITE_PROFILES  # noqa: E402
 from .util import TASK_ID_RE, canonical_json, sha256  # noqa: E402
 
 
@@ -78,6 +78,7 @@ TOOLS = {
                 "question": {"type": "string", "minLength": 1, "maxLength": 524288},
                 "mode": {"type": "string", "enum": ["ask", "review"]},
                 "scope": {"type": "array", "maxItems": 64, "items": {"type": "string"}},
+                "model": {"type": "string", "maxLength": 128},
                 "execution_profile": {
                     "type": "string", "enum": ["packet-review", *sorted(READ_PROFILES)],
                 },
@@ -94,6 +95,7 @@ TOOLS = {
             "required": ["implementation"],
             "properties": {
                 "implementation": {"type": "string", "minLength": 1, "maxLength": 524288},
+                "model": {"type": "string", "maxLength": 128},
                 "execution_profile": {"type": "string", "enum": ["packet-review", *sorted(WRITE_PROFILES - {"spark-apply-v1"})]},
                 "scope": {"type": "array", "maxItems": 64, "items": {"type": "string"}},
                 "dedupe_key": {"type": "string", "minLength": 1, "maxLength": 256},
@@ -244,7 +246,7 @@ def _call_tool(name: str, arguments: dict) -> dict:
             raise AiLinkError("submission parent_task_id is malformed")
         if name == "consult":
             allowed = {
-                "target_agent", "question", "mode", "execution_profile", "scope", "dedupe_key",
+                "target_agent", "question", "mode", "execution_profile", "model", "scope", "dedupe_key",
                 "parent_task_id",
             }
             if set(arguments) - allowed:
@@ -256,7 +258,7 @@ def _call_tool(name: str, arguments: dict) -> dict:
             if target not in {"claude", "codex", "grok"} or mode not in {"ask", "review"}:
                 raise AiLinkError("consult target or mode is unsupported")
         else:
-            allowed = {"implementation", "scope", "dedupe_key", "parent_task_id", "execution_profile"}
+            allowed = {"implementation", "scope", "dedupe_key", "parent_task_id", "execution_profile", "model"}
             if set(arguments) - allowed:
                 raise AiLinkError("delegate_codex has unknown fields")
             target, prompt, mode = "codex", arguments.get("implementation"), "implement"
@@ -280,14 +282,18 @@ def _call_tool(name: str, arguments: dict) -> dict:
             # only from its own text. The read-only profile needs an exact
             # scope, so it is chosen exactly when one was named.
             execution_profile = "sol62-investigate-v1"
+        if "model" in arguments and "execution_profile" not in arguments:
+            execution_profile = "codex-apply-v1" if mode == "implement" else "codex-investigate-v1"
         dedupe = arguments.get("dedupe_key")
         if dedupe is None:
             identity = {
                 "authority": binding, "parent": parent, "mode": mode,
                 "target": target, "prompt": prompt, "scope": normalized_scope,
             }
-            if execution_profile in {"astra-investigate-v1", "astra-apply-v1", *MODEL_PROFILES}:
+            if execution_profile in {"astra-investigate-v1", "astra-apply-v1", *SELECTABLE_PROFILES}:
                 identity["execution_profile"] = execution_profile
+            if "model" in arguments:
+                identity["model"] = arguments["model"]
             dedupe = "mcp-" + sha256(canonical_json(identity))[:48]
         intent = {
             "mode": mode, "target_agent": target, "prompt": prompt,
@@ -295,6 +301,8 @@ def _call_tool(name: str, arguments: dict) -> dict:
         }
         if execution_profile != "packet-review":
             intent["execution_profile"] = execution_profile
+        if "model" in arguments:
+            intent["model"] = arguments["model"]
         if normalized_scope is not None:
             intent["scope"] = normalized_scope
         request_id = new_request_id()

@@ -45,14 +45,16 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
-from fleet_marshal.adapters import LiveExecutor
+from fleet_marshal.adapters import CommandOutcome, LiveExecutor
 from fleet_marshal.adapters.codex_pro import CodexProAdapter
 from fleet_marshal.agent_capability import mint as mint_agent_capability
-from fleet_marshal.adapters.base import Command
+from fleet_marshal.adapters.base import Command, FileInput
 from fleet_marshal.core_profile import (
     CODEX_LINUX, CODEX_MAC, COORDINATOR, GATE_MASTERS, MAC_TRANSPORT_HELPER, PROFILE,
 )
 from fleet_marshal.delegation import root_grant
+from fleet_marshal.dot import DOT_SEND_RPC_SECONDS, DOT_SEND_SSH_SECONDS
+from fleet_marshal.dot_worker import DOT_SEND_SECONDS, HTTP_SECONDS
 from fleet_marshal.errors import AiLinkError
 from fleet_marshal.execution_routes import INSTALLED_TRANSPORTS, LEGACY_ENDPOINTS
 from fleet_marshal.lanes import lane_for
@@ -71,7 +73,7 @@ from fleet_marshal.remote_capability import (
 from fleet_marshal.result_transfer import TERMINAL_TRANSFER_BUSY_EXIT
 from fleet_marshal.util import hash_object
 
-from .harness import PACKAGE_ROOT, TempCase
+from .harness import configure_owner_checkout, PACKAGE_ROOT, TempCase
 
 
 REMOTE = PACKAGE_ROOT / "bin" / "ai-link-remote"
@@ -164,13 +166,14 @@ def mint_request(expected):
     return {field: expected[field] for field in MINT_REQUEST_FIELDS}
 
 
-def endpoint_token(key: Path, provider: str, host: str, verb: str, operands, payload: bytes):
+def endpoint_token(key: Path, provider: str, host: str, verb: str, operands, payload: bytes, *,
+                   packet_sha="f" * 64):
     task_index = 1 if provider == "codex" else 0
     return mint(
         {
             "schema_version": 1, "provider": provider, "host": host, "verb": verb,
             "task_id": operands[task_index], "attempt": int(operands[task_index + 1]),
-            "packet_sha256": "f" * 64, "operands_sha256": hash_object(list(operands)),
+            "packet_sha256": packet_sha, "operands_sha256": hash_object(list(operands)),
             "payload_sha256": sha256(payload), "lease_id": "lease", "lease_owner": "runner",
         },
         key,
@@ -343,6 +346,17 @@ class ExactBaseConstantAgreementTests(unittest.TestCase):
         )
         self.assertIsNotNone(match)
         self.assertEqual(int(match.group(1)), MAX_IMPORT_BYTES)
+
+    def test_pro_import_preserves_a_full_hour_for_input_and_budgets_verification(self):
+        from fleet_marshal.host_git import IMPORT_VERIFY_TIMEOUT, PRO_IMPORT_RECEIVE_TIMEOUT, PRO_IMPORT_TIMEOUT
+
+        pack = FileInput(Path("/tmp/fixture.pack"), 20, "a" * 64)
+        command = CodexProAdapter().import_base(
+            "demo", TASK_ID, 1, PAYLOAD_SHA, "a" * 40, "github.com/example/demo", pack,
+        )
+        self.assertEqual(PRO_IMPORT_RECEIVE_TIMEOUT, 3600)
+        self.assertEqual(PRO_IMPORT_TIMEOUT, PRO_IMPORT_RECEIVE_TIMEOUT + IMPORT_VERIFY_TIMEOUT)
+        self.assertGreater(command.timeout, PRO_IMPORT_TIMEOUT)
 
     def test_coordinator_helper_uses_the_canonical_spool_root_and_size_limit(self):
         helper = SESSION_HELPER
@@ -1195,6 +1209,21 @@ class RootProTransportTests(TempCase):
         self.assertNotIn("SSH_AUTH_SOCK", calls[-1][1]["env"])
         self.assertNotIn("PYTHONPATH", calls[-1][1]["env"])
 
+    def test_only_admitted_salvage_uses_the_archive_deadline(self):
+        claims = {
+            "schema_version": 1, "provider": "codex", "host": CODEX_MAC, "verb": "cleanup",
+            "task_id": TASK_ID, "attempt": 1, "packet_sha256": "f" * 64,
+            "operands_sha256": hash_object(self.operands), "payload_sha256": EMPTY_SHA,
+            "lease_id": "lease", "lease_owner": "runner",
+        }
+        for extra, expected in (({}, 30), ({"salvage": True}, 3300),
+                                ({"salvage": [{"archive_sha256": "a"*64}]}, 3300)):
+            token = mint({**claims, **extra}, self.key)
+            with mock.patch.object(self.module, "run_endpoint", return_value=0) as run:
+                code, _, error = self.call(self.frame(token, verb="cleanup", operands=self.operands))
+                self.assertEqual(code, 0, error)
+                self.assertEqual(run.call_args.args[2], expected)
+
     def test_control_timeout_retires_master_without_exposing_capability(self):
         command = ["ssh", "endpoint", "get", "secret-capability"]
         with (
@@ -1210,11 +1239,33 @@ class RootProTransportTests(TempCase):
         self.assertNotIn("secret-capability", die.call_args.args[0])
         self.assertIn(CODEX_MAC, die.call_args.args[0])
 
+    def test_dot_send_transport_keeps_the_worker_alive_for_its_full_budget(self):
+        payload = b'{"text":"message","reply_to":null}'
+        digest = sha256(payload)
+        operands = [*self.operands[:3], digest]
+        token = mint({
+            "schema_version": 1, "provider": "codex", "host": CODEX_MAC, "verb": "dot-send",
+            "task_id": TASK_ID, "attempt": 1, "packet_sha256": "f" * 64,
+            "operands_sha256": hash_object(operands), "payload_sha256": digest,
+            "lease_id": "lease", "lease_owner": "runner",
+        }, self.key)
+        frame = self.frame(token, payload, verb="dot-send", operands=operands)
+        with mock.patch.object(self.module, "relay_transport", return_value=0) as relay:
+            code, _, error = self.call(frame)
+        self.assertEqual(code, 0, error)
+        command, verb, timeout, _, blocks = relay.call_args.args
+        self.assertEqual(command, [self.module.GATE, self.module.ENDPOINT, "dot-send", token, *operands])
+        self.assertEqual(verb, "dot-send")
+        self.assertEqual(b"".join(blocks), payload)
+        self.assertEqual(timeout, DOT_SEND_SSH_SECONDS)
+        self.assertLess(DOT_SEND_SECONDS + HTTP_SECONDS, timeout)
+        self.assertLess(timeout, DOT_SEND_RPC_SECONDS)
+
     def test_prepare_has_longer_mac_control_deadline_only(self):
         for host, verb, expected in (
             (CODEX_MAC, "prepare", 120), (CODEX_MAC, "get", 30),
             (CODEX_LINUX, "prepare", 30), (CODEX_MAC, "chunk", 90),
-            (CODEX_LINUX, "chunk", 90),
+            (CODEX_LINUX, "chunk", 90), (CODEX_MAC, "dot-poll", 30),
         ):
             with self.subTest(host=host, verb=verb):
                 with mock.patch.object(self.module, "HOST", host), mock.patch.object(
@@ -1774,6 +1825,113 @@ class RemoteCapabilityAuthorityTests(TempCase):
         self.assertEqual(request["operands"][3], sha256(launch))
         self.assertEqual(claims["payload_sha256"], sha256(launch))
 
+    def test_pro_service_replay_survives_family_key_rotation(self):
+        from fleet_marshal.broker import BrokerBackend
+        from fleet_marshal.errors import ForbiddenError
+
+        module, store = self._control_store()
+        engine, live = self._running_remote_state()
+        live.packet["delegation_authority"] = root_grant(
+            task_id=live.task_id, origin="owner", repo=live.repo,
+            repo_identity=live.packet["repo_identity"], scope=live.packet["scope"],
+        )
+        states = {live.task_id: live}
+        mint_request_data = {"task_id": live.task_id, "session_nonce": "a" * 64}
+        principal = f"codex@{CODEX_MAC}"
+        old_key, new_key = b"o" * 32, b"n" * 32
+        signing_key, allowed = signing_material(self.root / "service-signing", CODEX_MAC)
+        keys = {CODEX_MAC: signing_key}
+
+        def broker_call(frame):
+            self.assertEqual(frame["op"], "pro_service_digest")
+            return {"digest": store.pro_service_digest(frame["request"], engine.registry)}
+
+        def mint_service(state, command, verb):
+            expected = expected_remote_request(
+                state, engine.registry, verb, managed_agent_capability=old_token,
+            )
+            request = mint_request(expected)
+            self.assertEqual(list(command.argv[-4:]), request["operands"])
+            self.assertEqual(request["operands"][3], launch_digest)
+            signed = store.remote_mint(request, engine.registry, keys)
+            claims = verify(signed, allowed, provider="codex", host=CODEX_MAC, verb=verb,
+                            operands=request["operands"], payload_sha256=EMPTY_SHA)
+            frame = {**request, "jti": claims["jti"],
+                     "token_sha256": sha256(signed.encode("ascii"))}
+            self.assertEqual(store.remote_admit(frame, engine.registry)["action"], "admit")
+            with self.assertRaises(AiLinkError):
+                verify(signed, allowed, provider="codex", host=CODEX_MAC, verb="get",
+                       operands=request["operands"], payload_sha256=EMPTY_SHA)
+            with self.assertRaises(AiLinkError):
+                verify(signed, allowed, provider="codex", host=CODEX_MAC, verb=verb,
+                       operands=[*request["operands"][:2], "2", launch_digest],
+                       payload_sha256=EMPTY_SHA)
+            return claims, frame
+
+        engine.control = BrokerBackend(self.root / "unused.sock")
+        with mock.patch.object(store, "_projection_unlocked", return_value=states), \
+             mock.patch.object(engine.control, "_call", side_effect=broker_call):
+            old_token = store.agent_mint(mint_request_data, key=old_key)
+            launch_digest = sha256(execution_payload(live, "codex", managed_agent_capability=old_token))
+            live.prompt_accepted = True
+            live.prompt_acceptance = {"delivery_id": hash_object({
+                "task_id": live.task_id, "attempt": live.attempt,
+                "session_id": live.task_id, "payload_sha256": launch_digest,
+            })}
+            for read_only in (False, True):
+                with self.assertRaisesRegex(ForbiddenError, "signature is invalid"):
+                    store.verify_agent_token(old_token, new_key, principal=principal, read_only=read_only)
+            with self.assertRaisesRegex(ForbiddenError, "signature is invalid"):
+                store.agent_mint(mint_request_data, key=new_key)
+            for verb in ("cleanup", "cancel", "start", "get"):
+                with self.subTest(verb=verb), self.assertRaises(AiLinkError):
+                    engine.control.pro_service_digest(live.task_id, live.attempt, verb)
+
+            cancelled_request = engine.cancel(live.task_id, "operator requested stop")
+            cancelling = replace(cancelled_request, packet=live.packet, prompt_accepted=True,
+                                 prompt_acceptance=live.prompt_acceptance)
+            states[live.task_id] = cancelling
+            with self.assertRaises(AiLinkError):
+                engine.control.pro_service_digest(live.task_id, live.attempt, "cleanup")
+            cancel_receipt = {}
+
+            def cancel_attempt(command):
+                _, frame = mint_service(cancelling, command, "cancel")
+                cancel_receipt.update(frame)
+                return CommandOutcome(0, b'{"state":"done"}')
+
+            executor = mock.Mock()
+            executor.run.side_effect = cancel_attempt
+            self.assertEqual(engine.reconcile_cancel(live.task_id, executor).status, "cancelled")
+            executor.run.assert_called_once()
+
+            terminal = replace(
+                live, status="failed", lease=None, terminal_cleanup={
+                    "state": "pending", "attempt": live.attempt, "session_id": live.task_id,
+                    "worktree": "demo", "terminal_status": "failed", "lane": live.lane,
+                },
+            )
+            states[live.task_id] = terminal
+            with self.assertRaises(AiLinkError):
+                store.remote_admit(cancel_receipt, engine.registry)
+            with self.assertRaises(ForbiddenError):
+                engine.control.pro_service_digest(live.task_id, live.attempt + 1, "cleanup")
+            with self.assertRaises(ForbiddenError):
+                engine.control.pro_service_digest(TASK_ID, live.attempt, "cleanup")
+            with self.assertRaisesRegex(ForbiddenError, "signature is invalid"):
+                store.agent_mint({**mint_request_data, "existing_only": True}, key=new_key)
+
+            command = engine._verified_node_cleanup_command(terminal)
+            claims, cleanup_frame = mint_service(terminal, command, "cleanup")
+            self.assertNotIn("salvage", claims)
+            salvage = replace(terminal, terminal_cleanup={**terminal.terminal_cleanup, "salvage": True})
+            states[live.task_id] = salvage
+            with self.assertRaisesRegex(ValueError, "salvage was revoked"):
+                store.remote_admit(cleanup_frame, engine.registry)
+            claims, _ = mint_service(salvage, engine._verified_node_cleanup_command(salvage), "cleanup")
+            self.assertIs(claims["salvage"], True)
+            self.assertEqual(store._managed_remote_agent_capability(salvage), old_token)
+
     def test_managed_pro_preflight_precedes_the_agent_capability(self):
         module, store = self._control_store()
         engine = self.engine(executor_id="scheduler-a")
@@ -2018,6 +2176,13 @@ class RemoteCapabilityAuthorityTests(TempCase):
         for status, verb in (("cancelling", "cancel"), ("completed", "cleanup"),
                              ("failed", "cleanup"), ("cancelled", "cleanup")):
             projected = replace(state, status=status, lease=None, session=session)
+            if verb == "cancel":
+                projected.cancellation = {"attempt": state.attempt}
+            else:
+                projected.terminal_cleanup = {
+                    "state": "pending", "attempt": state.attempt, "session_id": state.task_id,
+                    "worktree": session["workdir"], "terminal_status": status, "lane": state.lane,
+                }
             expected = expected_remote_request(projected, engine.registry, verb)
             self.assertIsNone(expected["lease_id"])
             claims = validate_mint_request(
@@ -2043,7 +2208,7 @@ class RemoteCapabilityAuthorityTests(TempCase):
         state = self.claimed(engine, mode='review', target_agent='codex',
             target_host=CODEX_MAC, source_host=CODEX_MAC, memory_policy='clean')
         for status in ('failed', 'cancelled'):
-            cleanup = dict(state='pending', attempt=state.attempt, session_id=state.task_id,
+            cleanup = dict(state='pending', attempt=state.attempt, session_id=state.task_id, lane=state.lane,
                            worktree=state.repo, terminal_status=status)
             projected = replace(state, status=status, lease=None, session=None, terminal_cleanup=cleanup)
             request = mint_request(expected_remote_request(projected, engine.registry, 'cleanup'))
@@ -3436,6 +3601,7 @@ class CodexBaseImportLifecycleTests(TempCase):
         base = subprocess.check_output(
             ["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True
         ).strip()
+        subprocess.run(["git", "-C", str(self.repo), "branch", "export-fixture", base], check=True)
         subprocess.run(["git", "-C", str(self.repo), "reset", "--hard", "-q", previous], check=True)
         before = self.checkout_snapshot()
         operands = [
@@ -3490,6 +3656,10 @@ class CodexBaseImportLifecycleTests(TempCase):
         capability = {
             "task_id": TASK_ID, "attempt": 0, "packet_sha256": packet_sha,
         }
+        # Normal developer checkouts carry transport and LFS settings. These
+        # belong to the checkout owner and must never be interpreted by root.
+        for key in ("core.sshCommand", "filter.lfs.process"):
+            subprocess.run(["git", "-C", str(self.repo), "config", key, "false"], check=True)
         before = self.checkout_snapshot()
         # Even a mux transport returning zero for truncated stdout must not
         # turn that prefix into an accepted base: validate Git's own trailer.
@@ -3522,6 +3692,82 @@ class CodexBaseImportLifecycleTests(TempCase):
             self.base,
         )
         self.assertEqual(self.checkout_snapshot(), before)
+
+    def test_named_linux_import_prepares_exact_task_checkout_and_retains_incremental_hint(self):
+        body = self.endpoint.read_text()
+        boot_id = self.root / "boot-id"
+        boot_id.write_text("11111111-1111-4111-8111-111111111111\n")
+        self.endpoint.write_text(
+            body.replace("named_linux_base_import=false", "named_linux_base_import=true", 1)
+                .replace("/proc/sys/kernel/random/boot_id", str(boot_id))
+                .replace('value="$(ps -p "$1" -o lstart= 2>/dev/null)" || return 1',
+                         'value="fixture-start:$1"')
+        )
+        before = self.checkout_snapshot()
+        first = self.import_pack(self.pack)
+        self.assertEqual(first.returncode, 0, first.stderr.decode())
+        prepared = self.run_bound("prepare", ["demo", TASK_ID, ATTEMPT, PAYLOAD_SHA, self.base])
+        self.assertEqual(prepared.returncode, 0, prepared.stderr.decode())
+        worktree = Path(json.loads(prepared.stdout)["worktree"])
+        self.assertEqual((worktree / "private.bin").read_bytes(), (self.source / "private.bin").read_bytes())
+        self.assertEqual(
+            subprocess.check_output(["git", "-C", worktree, "rev-parse", "HEAD"], text=True).strip(),
+            self.base,
+        )
+
+        newer = self.add_source_commit("incremental.txt", "sent incrementally\n")
+        document = self.pack_for(newer, self.base)
+        imported = self.import_pack(document, declared=document, base=newer, have_sha=self.base,
+                                    task_id="task-11111111-1111-4111-8111-111111111111")
+        self.assertEqual(imported.returncode, 0, imported.stderr.decode())
+        self.assertEqual(
+            subprocess.check_output(["git", "-C", self.repo, "rev-parse", "refs/ai-link/source-base"],
+                                    text=True).strip(), newer,
+        )
+        self.assertEqual(self.checkout_snapshot(), before)
+
+    def test_named_linux_terminal_import_cleanup_keeps_only_latest_cache(self):
+        self.endpoint.write_text(self.endpoint.read_text().replace(
+            "named_linux_base_import=false", "named_linux_base_import=true", 1,
+        ).replace("/usr/sbin/sysctl -n kern.bootsessionuuid",
+                  "printf %s 11111111-1111-4111-8111-111111111111")
+          .replace('value="$(ps -p "$1" -o lstart= 2>/dev/null)" || return 1',
+                   'value="fixture-start:$1"'))
+        imported = self.import_pack(self.pack)
+        self.assertEqual(imported.returncode, 0, imported.stderr.decode())
+        first = json.loads(imported.stdout)
+        newer = self.add_source_commit("new-cache", "newer\n")
+        pack = self.pack_for(newer, self.base)
+        task = "task-11111111-1111-4111-8111-111111111111"
+        imported = self.import_pack(pack, declared=pack, base=newer, have_sha=self.base, task_id=task)
+        self.assertEqual(imported.returncode, 0, imported.stderr.decode())
+        second = json.loads(imported.stdout)
+        git = ["git", "-C", self.repo]
+        operands = ["demo", TASK_ID, ATTEMPT, PAYLOAD_SHA]
+        token = endpoint_token(self.capability_key, "codex", CODEX_MAC, "cleanup", operands,
+                               b"", packet_sha=PAYLOAD_SHA)
+        for _ in range(2):
+            cleaned = subprocess.run(
+                [str(self.endpoint), "cleanup", token, *operands],
+                env=self.environment, capture_output=True, check=False,
+            )
+            self.assertEqual(cleaned.returncode, 0, cleaned.stderr.decode())
+        refs = subprocess.check_output([*git, "for-each-ref", "--format=%(refname)", "refs/ai-link"],
+                                       text=True).splitlines()
+        self.assertNotIn(first["quarantine_ref"], refs)
+        self.assertCountEqual(refs, [second["quarantine_ref"], "refs/ai-link/source-base"])
+        self.assertEqual(subprocess.check_output([*git, "rev-parse", "refs/ai-link/source-base"],
+                                                 text=True).strip(), newer)
+
+    def test_oversized_signed_source_pack_is_refused_before_import(self):
+        operands = ["demo", TASK_ID, ATTEMPT, PAYLOAD_SHA, self.base,
+                    "github.com/example-org/demo", str(MAX_IMPORT_BYTES + 1), sha256(b"")]
+        token = endpoint_token(self.capability_key, "codex", CODEX_MAC, "import-base", operands, b"")
+        result = subprocess.run([str(self.endpoint), "import-base", token, *operands], input=b"",
+                                env=self.environment, capture_output=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"invalid pack byte count", result.stderr)
+        self.assertFalse((self.endpoint_root / "tasks" / TASK_ID).exists())
 
     def test_incremental_import_accepts_only_exact_difference_and_preserves_checkout(self):
         base = self.add_source_commit("incremental.txt", "incremental delta\n")
@@ -3704,6 +3950,10 @@ class CodexBaseImportLifecycleTests(TempCase):
                 text=True,
             ).splitlines(),
             ["feature.txt"],
+        )
+        subprocess.run(
+            ["git", "-C", str(self.repo), "branch", "implementation-fixture", implementation_sha],
+            check=True,
         )
         subprocess.run(
             ["git", "-C", str(self.repo), "reset", "--hard", "-q", initial_sha],
@@ -4800,6 +5050,81 @@ class CodexHandoffRestoreLifecycleTests(TempCase):
         self.assertEqual(list((self.root / 'endpoint/run/task-locks').glob('*.lock')), [])
 
 
+class StartResultSealTests(TempCase):
+    def test_normal_start_epilogue_seals_only_macos_attempt_one(self):
+        projects = self.root / "projects"
+        (projects / "demo" / ".git").mkdir(parents=True)
+        home = self.test_home
+        key, allowed = signing_material(self.root / "signing", CODEX_MAC)
+        install_endpoint_verifier(home, allowed)
+        endpoint_root = self.root / "endpoint"
+        endpoint = install_test_codex_endpoint(
+            self.root, home / ".local/bin/ai-link-verify-capability", projects, endpoint_root,
+        )
+        source = CODEX_ENDPOINT.read_text()
+        # Exercise the actual shell epilogue and both real helpers without a
+        # provider process or host-specific process-census privileges.
+        epilogue = source[:source.index("\n  status)\n", source.index("\n  start)\n"))]
+        epilogue = epilogue[epilogue.rindex('\n    remove_managed_launch_files "$directory"'):].rsplit(";;", 1)[0]
+
+        def shell_function(name):
+            start = source.index(name + "() {\n")
+            end = source.index("\nPY\n}\n", start)
+            return source[start:end + len("\nPY\n}\n")]
+
+        script = "\n".join((
+            "set -eu", 'directory="$1"; task="$2"; attempt="$3"; payload_sha="$4"; endpoint_platform="$5"',
+            shell_function("remove_managed_launch_files"),
+            source[source.index("sealable_result() {\n"):source.index("write_transfer_manifest() {\n")],
+            shell_function("write_transfer_manifest"), epilogue,
+        ))
+        payload = sha256(b"start fixture")
+        for seq, (platform, attempt, failure) in enumerate((
+            ("darwin", 1, False), ("darwin", 2, False), ("linux", 1, False), ("darwin", 1, True),
+            ("darwin", 1, "fifo"),
+        )):
+            with self.subTest(platform=platform, attempt=attempt, failure=failure):
+                task = f"task-00000000-0000-4000-8000-{seq:012d}"
+                folder = endpoint_root / "tasks" / task / f"attempt-{attempt}"
+                folder.mkdir(parents=True)
+                (folder / "identity").write_text(f"demo|{payload}\n")
+                meta = json.dumps({"task_id": task, "attempt": attempt, "payload_sha256": payload,
+                                   "state": "done", "exit_code": 0}).encode()
+                (folder / "meta.json").write_bytes(meta)
+                (folder / "acceptance.json").write_bytes(b"acceptance fixture")
+                if failure is not True:
+                    (folder / "final.txt").write_bytes(b"final fixture")
+                if failure == "fifo":  # opening it would hold the place on the host for good
+                    os.mkfifo(folder / "result.patch")
+                (folder / "managed-prompt.txt").touch(mode=0o600)
+                (folder / "runner.pid").write_text("fixture")
+                log = folder / "daemon.log"
+                with log.open("wb") as stderr:
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", script, "test", str(folder), task, str(attempt), payload, platform],
+                        stdout=subprocess.PIPE, stderr=stderr, timeout=10,
+                    )
+                self.assertEqual(result.returncode, 0, log.read_text())
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(log.read_text(), "terminal result seal failed; use manifest transfer\n" if failure else "")
+                self.assertEqual((folder / "meta.json").read_bytes(), meta)
+                self.assertEqual((folder / "acceptance.json").read_bytes(), b"acceptance fixture")
+                self.assertFalse((folder / "managed-prompt.txt").exists())
+                self.assertFalse((folder / "runner.pid").exists())
+                published = folder / "terminal-1"
+                if platform == "darwin" and attempt == 1 and not failure:
+                    self.addCleanup(published.chmod, 0o700)
+                    sealed = (published / "manifest.json").read_bytes()
+                    operands = ["demo", task, str(attempt), payload, "1"]
+                    token = endpoint_token(key, "codex", CODEX_MAC, "manifest", operands, b"")
+                    replay = subprocess.run([str(endpoint), "manifest", token, *operands], capture_output=True,
+                                            env={**os.environ, "HOME": str(home)}, timeout=10)
+                    self.assertEqual(replay.returncode, 0, replay.stderr.decode())
+                    self.assertEqual(replay.stdout, sealed)
+                else:
+                    self.assertFalse(published.exists())
+
+
 class _CodexStartFixture(TempCase):
     """A real detached endpoint with a deterministic fake Codex provider."""
 
@@ -5331,6 +5656,7 @@ class InvestigateReadonlyEndpointTests(_CodexStartFixture):
             ["git", "-C", str(self.repo), "status", "--porcelain=v1", "--untracked-files=all"],
             text=True,
         )
+        witness = configure_owner_checkout(self.repo, self.root / "owner-hooks")
         started = self._run(
             "start", "demo", TASK_ID, ATTEMPT, self.payload_sha,
             "--read-only-base", base, "investigate-readonly", stdin=self.PACKET,
@@ -5348,6 +5674,7 @@ class InvestigateReadonlyEndpointTests(_CodexStartFixture):
         )
         observed = json.loads((self.directory / "review.observed.json").read_text())
         self.assertEqual(observed["readme"], "base\n")
+        self.assertFalse(witness.exists())
         self.assertTrue(observed["write_refused"])
         self.assertEqual(
             subprocess.check_output(

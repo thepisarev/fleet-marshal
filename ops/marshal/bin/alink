@@ -19,12 +19,16 @@ The original `alink` commands also work:
     alink consult codex  "QUESTION" [--parent TASK-ID] [--scope PATH]
                          (with --scope it reads that scope at the exact base)
     alink consult grok   "QUESTION" [--parent TASK-ID]
+    alink claude --node NODE --sonnet "IMPLEMENTATION" --scope PATH
+    alink consult claude --node NODE --haiku "QUESTION"
+    alink consult claude --node NODE --review "REVIEW" --scope PATH
     alink delegate codex "IMPLEMENTATION" [--parent TASK-ID] [--scope PATH]
     alink delegate codex --astra "IMPLEMENTATION" --scope PATH
     alink consult codex --astra "QUESTION" --scope PATH
-    alink consult codex --sol|--terra|--luna|--sol61|--astra6|--sol6|--terra56 "QUESTION" --scope PATH
-    alink delegate codex --sol|--terra|--luna|--sol61|--astra6|--sol6|--terra56 "IMPLEMENTATION" --scope PATH
+    alink consult codex --sol|--terra|--luna|--sol61|--astra62|--astra6|--sol6|--terra56 "QUESTION" --scope PATH
+    alink delegate codex --sol|--terra|--luna|--sol61|--astra62|--astra6|--sol6|--terra56 "IMPLEMENTATION" --scope PATH
     alink children TASK-ID                            # descendants and their results
+    alink dot [--wait SECONDS] [--reply-to MSG] [--category CATEGORY] < message.txt
     alink list                                        # what is in flight
     alink find --search "assignment words"            # your session's tasks
     alink find --dedupe-key KEY                       # recover an existing task ID
@@ -32,16 +36,16 @@ The original `alink` commands also work:
     alink find --request-id areq-...                   # lookup after a lost submit reply
     alink watch  ID                                   # follow until it settles
     alink watch-any ID [ID ...]                       # first status change/question/result
-    alink get    ID                                   # the answer, already stored
+    alink get    ID                                   # read a result or check for a late Dot reply
     alink rescue ID --output FILE                     # saved patch, no model restart
     alink tell ID "clarification"                     # durable additional input
     alink messages ID                                # saved inputs and delivery
     alink interrupt ID                               # stop the active model turn
     alink answer ID QUESTION-ID [--all-mine] "answer"              # answer executor clarification
     alink cancel ID [--all-mine]
-    alink stuck
+    alink stuck [--all-mine]
     alink approve ID                                  # start a prepared task
-    alink leave                                       # hand this session over
+    alink leave [--resume TASK-ID]                    # hand this session over
 
 The project, the host and the base commit come from the directory you are
 standing in. An owner submission is confirmed once. Descendants consume only
@@ -52,8 +56,9 @@ The `alink approve` shortcut looks up the packet hash from the task ID.
 Independent tasks: submit all packets first and keep their task IDs; only
 then watch/get their results. --astra supports the same parallel submissions.
 Actual execution follows host capacity and non-overlapping write scopes.
-Models: --sol GPT-6.2-Sol; --astra GPT-6.2-Astra; --terra GPT-6.1-Terra;
---luna GPT-6-Luna; previous versions --sol61 GPT-6.1-Sol, --astra6 GPT-6-Astra,
+Claude node models: --opus, --sonnet, --haiku, --fable, --model ID.
+{model_usage} --sol GPT-6.2-Sol; --astra GPT-6.3-Astra; --terra GPT-6.1-Terra;
+--luna GPT-6-Luna; previous versions --sol61 GPT-6.1-Sol, --astra62 GPT-6.2-Astra, --astra6 GPT-6-Astra,
 --sol6 GPT-6-Sol, --terra56 GPT-5.6-Terra.
 Without a flag scoped Codex tasks use Sol 6.2.
 Legacy unscoped text packets retain Sol 5.6; name --scope to read repository code.
@@ -61,6 +66,7 @@ Legacy unscoped text packets retain Sol 5.6; name --scope to read repository cod
 
 from __future__ import annotations
 
+import argparse
 import json
 import fcntl
 import contextlib
@@ -92,6 +98,7 @@ if (PACKAGE_ROOT / PACKAGE_NAME).is_symlink():
     raise ImportError(f"symlinked package: {PACKAGE_ROOT / PACKAGE_NAME}")
 sys.path.insert(0, str(PACKAGE_ROOT))
 
+from .host_git import run_trusted_git
 from .group_refresh import refresh_assigned_group  # noqa: E402
 
 try:
@@ -102,18 +109,23 @@ except (OSError, ValueError) as error:
 
 from .cli import build_owner_client, build_parser, operator_text, run_cli  # noqa: E402
 from .agent_client import remote_client_session, transport_unavailable  # noqa: E402
-from .agent_protocol import new_request_id as new_agent_request_id  # noqa: E402
+from .agent_protocol import REQUEST_ID_RE, new_request_id as new_agent_request_id  # noqa: E402
 from .config import load_config  # noqa: E402
 from .core_profile import PROFILE  # noqa: E402
+from .dot import (  # noqa: E402
+    DOT_AUTO_REQUEST_PREFIX, DOT_DEFAULT_WAIT, DOT_MAX_WAIT, DOT_MIN_WAIT, options as dot_options,
+)
 from .errors import AiLinkError, UsageError  # noqa: E402
 from .execution_routes import INSTALLED_TRANSPORTS, LEGACY_ENDPOINTS  # noqa: E402
-from .investigator import MODEL_PROFILES, PROFILES, WRITE_PROFILES  # noqa: E402
+from .node_contract import CLAUDE_MODELS, valid_claude_model  # noqa: E402
+from .investigator import FAMILY_DEFAULTS, PINS, MODEL_ID, SELECTABLE_PROFILES, PROFILES, WRITE_PROFILES, dynamic_models_enabled  # noqa: E402
 from .handoff import (  # noqa: E402
     Checkpoint,
     build_handoff_archive,
     collect_bundle,
     handoff_metadata,
     parse_checkpoint,
+    validate_handoff_archive,
 )
 from .delegation import (  # noqa: E402
     MAX_DELEGATION_DEPTH, MAX_DESCENDANTS, shares_pro_codex_pool, wait_would_deadlock,
@@ -123,7 +135,8 @@ from .lanes import LANES, lane_for  # noqa: E402
 from .registry import load_registry, canonical_remote  # noqa: E402
 from .owner_protocol import new_request_id  # noqa: E402
 from .implement_brief import validate_implement_prompt  # noqa: E402
-from .util import canonical_json, check_name, parse_iso, sha256  # noqa: E402
+from .question_notice import agent_question_lines, open_questions  # noqa: E402
+from .util import TASK_ID_RE, canonical_json, check_name, parse_iso, sha256  # noqa: E402
 
 
 # These are client defaults for new submissions. The broker still authorizes
@@ -181,6 +194,7 @@ CONSULT = {
     "grok": {"mode": "review", "target_agent": "grok", "target_host": CLAUDE_HOST},
 }
 DELEGATE = {
+    "claude": {**CONSULT["claude"], "mode": "implement"},
     "codex": {"mode": "implement", "target_agent": "codex", "target_host": CODEX_HOST},
 }
 
@@ -205,6 +219,8 @@ for name, endpoint in LEGACY_ENDPOINTS.items():
         }
 
 USAGE = (__doc__ or "").format(
+    model_usage=("Models: --<family> selects latest on Pro, --model ID selects an exact model.\n"
+                 "Built-in defaults:" if dynamic_models_enabled() else "Models:"),
     build_usage='    alink build  "npm test"                           # owner-only build/test\n'
     if "build" in ALIASES else "",
 )
@@ -215,10 +231,9 @@ def die(message: str, code: int = 64) -> "None":
     raise SystemExit(code)
 
 
-def git(*args: str, cwd: Path | None = None) -> str:
-    result = subprocess.run(  # noqa: S603 - argv list, shell=False
-        ["git", *args],
-        cwd=str(cwd or Path.cwd()),
+def git(*args: str, cwd: Path | None = None, discover: bool = False) -> str:
+    result = run_trusted_git(
+        cwd or Path.cwd(), *args, discover=discover,
         capture_output=True,
         text=True,
         check=False,
@@ -230,7 +245,7 @@ def git(*args: str, cwd: Path | None = None) -> str:
 
 def here() -> tuple[str, str, Path]:
     """Which registered project this directory is, and where its root is."""
-    root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd()).strip()).resolve()
+    root = Path(git("rev-parse", "--show-toplevel", cwd=Path.cwd(), discover=True).strip()).resolve()
     if remote_context():
         return canonical_remote(git("remote", "get-url", "origin", cwd=root).strip(), "origin"), "", root
     registry = load_registry()
@@ -308,7 +323,7 @@ def requested_run(extra: list[str], summary: str, *, owner: bool) -> bool:
     return confirm(f"  run {summary} when exact target preflight passes?") if owner else False
 
 
-def descendant_options(verb: str, extra: list[str]) -> tuple[str | None, list[str]]:
+def descendant_options(verb: str, extra: list[str], *, claude_node: bool = False) -> tuple[str | None, list[str]]:
     """Parse the deliberately tiny option surface of a descendant request.
 
     This is a whitelist, not a list of today's dangerous submit flags.  A new
@@ -319,6 +334,8 @@ def descendant_options(verb: str, extra: list[str]) -> tuple[str | None, list[st
     forwarded: list[str] = []
     index = 0
     value_options = {"--scope", "--dedupe-key", "--execution-profile"}
+    if claude_node or dynamic_models_enabled():
+        value_options.add("--model")
     seen_singletons: set[str] = set()
     while index < len(extra):
         token = extra[index]
@@ -355,7 +372,7 @@ def descendant_options(verb: str, extra: list[str]) -> tuple[str | None, list[st
         else:
             # A repeated profile would let the dedupe key (first value) and the
             # submitted profile (argparse keeps the last) name different work.
-            if token in {"--dedupe-key", "--execution-profile"}:
+            if token in {"--dedupe-key", "--execution-profile", "--model"}:
                 if token in seen_singletons:
                     die(f"{verb} accepts exactly one {token}")
                 seen_singletons.add(token)
@@ -413,8 +430,10 @@ def descendant_dedupe(
     }
     if "--execution-profile" in extra:
         profile_index = extra.index("--execution-profile")
-        if extra[profile_index + 1] in {"astra-investigate-v1", "astra-apply-v1", *MODEL_PROFILES}:
+        if extra[profile_index + 1] in {"astra-investigate-v1", "astra-apply-v1", *SELECTABLE_PROFILES}:
             identity["execution_profile"] = extra[profile_index + 1]
+    if (shape["target_agent"] == "claude" or dynamic_models_enabled()) and "--model" in extra:
+        identity["model"] = extra[extra.index("--model") + 1]
     if parent_id is None:
         identity.update({"repo": repo, "base_sha": base, "standing_root": True})
     return [*extra, "--dedupe-key", "alink-" + sha256(canonical_json(identity))[:48]]
@@ -459,6 +478,23 @@ def submit_shape(
     if sum(token == "--execution-profile" or token.startswith("--execution-profile=") for token in options) > 1:
         die(f"{verb} accepts exactly one --execution-profile")
     owner = build_owner_client() is not None
+    if owner and shape["target_agent"] == "claude":
+        hosts = [i for i, token in enumerate(options)
+                 if token == "--target-host" or token.startswith("--target-host=")]
+        if len(hosts) > 1:
+            die(f"{verb} accepts exactly one --target-host")
+        if hosts:
+            index = hosts[0]
+            token = options[index]
+            count = 2 if token == "--target-host" else 1
+            host = (options[index + 1] if index + 1 < len(options) else "") if count == 2 else token.partition("=")[2]
+            if not host or host.startswith("-"):
+                die("--target-host needs one host name")
+            if shape["target_host"] != CLAUDE_HOST:
+                die("--node cannot be combined with --target-host")
+            shape = {**shape, "target_host": host}
+            extra = extra[:index] + extra[index + count:]
+            options = options[:index] + options[index + count:]
     explicit_apply = any(
         (token.startswith("--execution-profile=") and token.partition("=")[2] in WRITE_PROFILES)
         or (token == "--execution-profile" and index + 1 < len(options) and options[index + 1] in WRITE_PROFILES)
@@ -475,7 +511,9 @@ def submit_shape(
         descendant = not owner
     parent_id: str | None = None
     if descendant:
-        explicit_parent, extra = descendant_options(verb, extra)
+        explicit_parent, extra = descendant_options(
+            verb, extra, claude_node=shape["target_agent"] == "claude" and shape["target_host"] != CLAUDE_HOST,
+        )
         parent_id = managed_parent(explicit_parent)
     # Managed provider sandboxes intentionally need no checkout and may start
     # in an empty runtime directory.  Their exact repo/base/source are bound in
@@ -586,25 +624,14 @@ def submit_shape(
     }:
         display_status = "authorized_preflight_pending"
     print(f"{task['task_id']}  {display_status}  {task['lane']}", flush=True)
-    if mark is not None:
-        if task["status"] == "refused" or response.get("refusal"):
-            mark.unlink(missing_ok=True)
-        else:
-            waiting = auto_wait()
-            write_mark(mark, {**data, "task_id": task["task_id"], "repo": task.get("repo") or data["repo"], "pid": os.getpid() if waiting else 0})
-            update_marks(task["task_id"], request_id=task.get("submission_request_id"))
-            return watch_family(task["task_id"], []) if waiting else 0
-
-    if response.get("server_bound_pending") is True or response.get("admission_pending"):
-        print("  saved durably; source preflight is pending; no provider has started")
-        print("  ещё проверяется, повторять не нужно")
-        print(f"  check status: marshal agent-status {task['task_id']}")
-        return 0
-
     # Report the admission refusal here and return a failure status. A
     # refused submission creates no family binding for later status reads.
+    # While admission is pending, refusal can carry a transient diagnostic.
+    pending = response.get("server_bound_pending") is True or response.get("admission_pending")
     refusal = response.get("refusal")
-    if task["status"] == "refused" or refusal:
+    if task["status"] == "refused" or (refusal and not pending):
+        if mark is not None:
+            mark.unlink(missing_ok=True)
         # Printed to a terminal, so strip anything that could move the cursor
         # or start an escape sequence rather than trusting the server to have
         # done it. The reason is diagnostic text, never a control channel.
@@ -626,15 +653,30 @@ def submit_shape(
     # "queues automatically" when it has already ended is the same untruth the
     # refusal branch above exists to stop.
     if task["status"] in {"failed", "cancelled"}:
+        if mark is not None:
+            mark.unlink(missing_ok=True)
+            return 69  # The compact status line already names the outcome.
         print(f"  this exact request already ran and ended as {task['status']}")
         command = "agent-status" if descendant else "status"
         print(f"  why: marshal {command} {task['task_id']}")
         print(f"  before rerunning, recover saved work: alink rescue {task['task_id']} --output recovered.patch")
         return 69
+    if mark is not None:
+        waiting = auto_wait()
+        write_mark(mark, {**data, "task_id": task["task_id"], "repo": task.get("repo") or data["repo"], "pid": os.getpid() if waiting else 0})
+        update_marks(task["task_id"], request_id=task.get("submission_request_id"))
+        return watch_family(task["task_id"], []) if waiting else 0
+
     if task["status"] == "completed":
         print("  this exact request already completed")
         command = "agent-get" if descendant else "get"
         print(f"  read it: marshal {command} {task['task_id']}")
+        return 0
+
+    if pending:
+        print("  saved durably; source preflight is pending; no provider has started")
+        print("  ещё проверяется, повторять не нужно")
+        print(f"  check status: marshal agent-status {task['task_id']}")
         return 0
 
     if descendant:
@@ -659,7 +701,7 @@ def submit_shape(
     return 0
 
 
-def submit_alias(verb: str, text: str, extra: list[str]) -> int:
+def submit_alias(verb: str, text: str, extra: list[str], *, node: str | None = None) -> int:
     # The compatibility aliases follow the caller's installed authority
     # surface: an owner creates a root, while remote agents create an
     # inherited descendant or standing-policy root.  `codex-implement` is no
@@ -677,6 +719,8 @@ def submit_alias(verb: str, text: str, extra: list[str]) -> int:
     if verb == "grok" and agent_context():
         # Agent-family requests use the consultation route.
         shape = CONSULT["grok"]
+    if node is not None:
+        shape = {**shape, "target_host": node}
     return submit_shape(verb, shape, text, extra)
 
 
@@ -685,12 +729,17 @@ def submit(kind: str, text: str, extra: list[str]) -> int:
     return submit_alias(kind, text, extra)
 
 
-def submit_named(kind: str, target: str, text: str, extra: list[str]) -> int:
+def submit_named(
+    kind: str, target: str, text: str, extra: list[str], *, node: str | None = None, review: bool = False,
+) -> int:
     table = CONSULT if kind == "consult" else DELEGATE
     if target not in table:
         supported = ", ".join(sorted(table))
         die(f"{kind} target must be one of: {supported}")
-    return submit_shape(f"{kind} {target}", table[target], text, extra)
+    shape = table[target]
+    if node is not None:
+        shape = {**shape, "target_host": node, "mode": "review" if review else shape["mode"]}
+    return submit_shape(f"{kind} {target}", shape, text, extra)
 
 
 def approve(task_id: str) -> int:
@@ -1003,23 +1052,20 @@ def watch_any_family(task_ids: list[str]) -> int:
             check_stalled(task, seen, submitted[task_id])
             update_marks(task_id, request_id=task.get("submission_request_id"), bind_wait=True)
             signature = (task["status"], json.dumps(task.get("questions", []), sort_keys=True))
-            open_question = task["status"] == "waiting" and any(
-                q.get("answer") is None for q in task.get("questions", []))
+            open_question = bool(open_questions(task))
             settled = open_question or task["status"] in {"completed", "failed", "cancelled", "refused"}
             if settled or (task_id in previous and signature != previous[task_id]):
                 update_marks(task_id, settled=settled)
                 print(f"{task_id}  {task['status']}  {task['lane']}", flush=True)
-                if session_wait():
+                if session_wait() and not open_question:
                     print(f"  read result: alink get {task_id}", flush=True)
                 if task["status"] == "refused":
                     reason = " ".join("".join(c if c.isprintable() else " " for c in str(task.get("refusal") or "no reason was returned")).split())
                     print(f"  refused: {reason}", flush=True)
                     return 69
                 if open_question:
-                    for question in task.get("questions", []):
-                        if question.get("answer") is None:
-                            print(f"{question['question_id']} ({question['kind']}): {question['text']}", flush=True)
-                            print(f"  alink answer {task_id} {question['question_id']} 'ANSWER'", flush=True)
+                    for line in agent_question_lines(task):
+                        print(operator_text(f"  {line}"), flush=True)
                     return 2
                 if task["status"] in {"failed", "cancelled"}:
                     if notice := task.get("cancellation_notice"):
@@ -1039,25 +1085,28 @@ def watch_family(task_id: str, extra: list[str], *, all_mine: bool = False) -> i
     submitted_at = update_marks(task_id, waiting=True)
     child = (read_watched_task(task_id, all_mine=True) if all_mine else read_watched_task(task_id))
     seen = {}
+    previous, next_notice = None, 0.0
     while True:
-        response = {"task": child}
-        task = response["task"]
+        task = child
         check_stalled(task, seen, submitted_at)
         update_marks(task_id, request_id=task.get("submission_request_id"), bind_wait=True)
-        print(f"{task['task_id']}  {task['status']}  {task['lane']}", flush=True)
-        if session_wait() and (task["status"] in {"completed", "failed", "cancelled", "refused"} or
-                task["status"] == "waiting" and any(q.get("answer") is None for q in task.get("questions", []))):
+        open_question = bool(open_questions(task))
+        signature = (task["status"], task["lane"])
+        now = time.perf_counter()
+        if signature != previous or open_question or now >= next_notice:
+            print(f"{task['task_id']}  {task['status']}  {task['lane']}", flush=True)
+            previous, next_notice = signature, now + 300
+        if session_wait() and (open_question or task["status"] in {"completed", "failed", "cancelled", "refused"}):
             update_marks(task_id, settled=True)
-            print(f"  read result: alink get {task_id}", flush=True)
+            if not open_question:
+                print(f"  read result: alink get {task_id}", flush=True)
         if task["status"] == "refused":
             reason = " ".join("".join(c if c.isprintable() else " " for c in str(task.get("refusal") or "no reason was returned")).split())
             print(operator_text(f"  refused: {reason}"), flush=True)
             return 69
-        if task["status"] == "waiting" and any(q.get("answer") is None for q in task.get("questions", [])):
-            for question in task.get("questions", []):
-                if question.get("answer") is None:
-                    print(f"{question['question_id']} ({question['kind']}): {question['text']}", flush=True)
-                    print(f"  alink answer {task_id} {question['question_id']} 'ANSWER'", flush=True)
+        if open_question:
+            for line in agent_question_lines(task, all_mine=all_mine):
+                print(operator_text(f"  {line}"), flush=True)
             return 2  # Waiting for an answer is neither failure nor completion.
         if task["status"] in {"completed", "failed", "cancelled"}:
             if notice := task.get("cancellation_notice"):
@@ -1071,6 +1120,79 @@ def watch_family(task_id: str, extra: list[str], *, all_mine: bool = False) -> i
         child = (read_watched_task(task_id, all_mine=True) if all_mine else read_watched_task(task_id))
 
 
+def send_dot(arguments: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="alink dot", allow_abbrev=False,
+        description="Read a message for the owner's Dot from standard input.",
+    )
+    parser.add_argument("--wait", type=int, default=DOT_DEFAULT_WAIT, metavar="SECONDS",
+                        help=(f"wait {DOT_MIN_WAIT} to {DOT_MAX_WAIT} seconds after sending for a reply "
+                              f"(default: {DOT_DEFAULT_WAIT})"))
+    parser.add_argument("--reply-to", metavar="MSG")
+    parser.add_argument(
+        "--category", metavar="CATEGORY",
+        help="reference: a lookup in prior conversations, memory or connected services",
+    )
+    parser.add_argument("--request-id", metavar="AREQ-ID", help="reuse an explicit request ID")
+    options = parser.parse_args(arguments)
+    if options.request_id is not None and (not REQUEST_ID_RE.fullmatch(options.request_id)
+                                           or options.request_id.startswith(DOT_AUTO_REQUEST_PREFIX)):
+        parser.error("--request-id must be areq- followed by 32 lowercase hex digits outside the reserved d07a prefix")
+    if sys.stdin.isatty():
+        parser.error("provide the message on standard input")
+    try:
+        message = sys.stdin.buffer.read(16001).decode("utf-8")
+        dot_options(message, options.wait, options.reply_to, options.category)
+    except UnicodeDecodeError:
+        parser.error("Dot message must be valid UTF-8")
+    except AiLinkError as error:
+        parser.error(str(error))
+    if not agent_context():
+        die("alink dot доступен из агентской сессии", 69)
+
+    submit = ["agent-submit", "--mode", "dot", "--target-agent", "codex",
+              "--dot-wait", str(options.wait), "--json"]
+    for name, value in (("reply-to", options.reply_to), ("category", options.category)):
+        if value is not None:
+            submit.append(f"--dot-{name}={value}")
+    parent = managed_parent(None)
+    repo = None
+    if not parent:
+        repo, _, root = here()
+        submit += ["--standing-root", "--repo", repo,
+                   "--base-sha", git("rev-parse", "HEAD", cwd=root).strip()]
+        if remote_context():
+            branch = git("branch", "--show-current", cwd=root).strip()
+            if branch:
+                submit += ["--source-branch", branch]
+
+    identity = [message, options.category, options.reply_to, parent, repo,
+                os.environ.get(SESSION_ID_ENV) or os.environ.get("AI_LINK_CLIENT_SESSION")]
+    request_id = options.request_id or DOT_AUTO_REQUEST_PREFIX + sha256(canonical_json(identity))[:28]
+    with tempfile.NamedTemporaryFile(prefix="alink-dot-") as prompt:
+        prompt.write(message.encode("utf-8"))
+        prompt.flush()
+        response = json.loads(capture([*submit, "--request-id", request_id, "--prompt-file", prompt.name]))
+    task = response["task"]
+    task_id = task["task_id"]
+    print(task_id, flush=True)
+    status = None
+    while True:
+        previous, status = status, task["status"]
+        if status == "awaiting_approval" and previous != status:
+            print("Ожидается одобрение владельца в Telegram.", file=sys.stderr, flush=True)
+        if status in {"refused", "cancelled"} or (status == "failed" and not task.get("results")):
+            reason = (task.get("cancellation_notice") or response.get("refusal")
+                      or task.get("refusal") or task.get("failure") or "Задача Dot остановлена.")
+            print(operator_text("".join(char if char.isprintable() else " " for char in str(reason))),
+                  file=sys.stderr)
+            return 1
+        if status in {"completed", "failed"}:
+            return run_cli(["agent-get", task_id, "--no-dot-refresh"])
+        time.sleep(family_poll_seconds())
+        task = read_watched_task(task_id)
+
+
 def rescue(task_id: str, output: str) -> int:
     """Fetch an existing task-bound patch through the caller's normal authority."""
     if agent_context():
@@ -1082,6 +1204,8 @@ def rescue(task_id: str, output: str) -> int:
     response = json.loads(capture([
         "agent-artifacts" if agent_context() else "get", task_id, "--json",
     ]))
+    if (response.get("task") or {}).get("compacted"):
+        die("Задача сжата, сохранённый результат недоступен.", 69)
     result = response.get("result", response)
     paths = {item["path"] for item in result.get("artifacts", [])}
     selected = next((name for name in (
@@ -1118,21 +1242,112 @@ def read_checkpoint(path: str | None) -> bytes:
 
 def working_state(root: Path, base: str) -> tuple[bytes, list[str]]:
     """The uncommitted work, as a patch and a list of untracked paths."""
-    patch = subprocess.run(  # noqa: S603 - argv list, shell=False
-        ["git", "-C", str(root), "diff", "--binary", "--no-color", base],
-        capture_output=True,
-        check=False,
-    )
+    patch = run_trusted_git(root, "diff", "--binary", "--no-color", base, capture_output=True)
     if patch.returncode:
         die(f"cannot read the uncommitted diff: {patch.stderr.decode('utf-8', 'replace')[:400]}", 69)
-    listed = git(
-        "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"
-    ).split("\0")
-    return patch.stdout, [entry for entry in listed if entry]
+    listed = git("ls-files", "--others", "--exclude-standard", "-z", cwd=root)
+    return patch.stdout, [entry for entry in listed.split("\0") if entry]
+
+
+def pending_handoff(client, task_id: str) -> Path:
+    if client is None:
+        die("leave --resume requires the owner client", 77)
+    if not TASK_ID_RE.fullmatch(task_id):
+        die("invalid handoff task id")
+    return client.outbox.root / f"handoff-{task_id}.pending"
+
+
+def handoff_submission(raw: str | bytes, task_id: str) -> dict:
+    try:
+        task = json.loads(raw)
+    except ValueError as error:
+        raise AiLinkError("invalid handoff submission response") from error
+    if (not isinstance(task, dict) or task.get("task_id") != task_id
+            or not task.get("packet_sha256") or not task.get("status") or not task.get("lane")):
+        die("owner authority returned an invalid handoff task or packet", 70)
+    return task
+
+
+def deliver_handoff(client, task_id: str, *, submitted: dict | None = None) -> None:
+    """Resume from immutable bytes, even if the source checkout has moved."""
+    from .owner_client import _read_regular
+
+    path = pending_handoff(client, task_id)
+    try:
+        header, _, data = _read_regular(path).partition(b"\n")
+        binding = json.loads(header)
+    except (OSError, ValueError) as error:
+        raise AiLinkError(f"cannot read pending handoff for {task_id}: {error}") from error
+    saved = validate_handoff_archive(data, expected_task_id=task_id)
+    if not isinstance(binding, dict) or binding.get("blob") != saved["blob_sha256"]:
+        die("saved handoff archive has changed", 70)
+    if "packet" not in binding:
+        request_id = binding.get("request_id")
+        if request_id != "req-" + task_id.removeprefix("task-"):
+            die("saved handoff request id has changed", 70)
+        if submitted is None:
+            # Replay only the staged signed frame, including its original
+            # preflight and dedupe key. Never rebuild it from today's checkout.
+            response = client.retry(request_id)
+            if not response.ok:
+                die(response.error or "cannot recover handoff submission", 69)
+            submitted = handoff_submission(response.body, task_id)
+        # Pin the packet from submit before any further interruption. Older
+        # pending archives already have this binding and skip recovery.
+        from .results import _atomic_write
+
+        binding["packet"] = submitted["packet_sha256"]
+        _atomic_write(path, canonical_json(binding) + b"\n" + data)
+    checkpoint = saved["checkpoint"]
+    state_response = client.read("status", {"task_id": task_id})
+    if not state_response.ok:
+        die(state_response.error or "cannot read durable task before handoff upload", 69)
+    try:
+        state = json.loads(state_response.body)
+    except ValueError as error:
+        raise AiLinkError("invalid handoff status") from error
+    if (not isinstance(state, dict) or state.get("task_id") != task_id
+            or not state.get("packet_sha256") or state["packet_sha256"] != binding.get("packet")):
+        die("handoff task or packet changed", 70)
+    if state.get("handoff") is not None:
+        # The upload may have committed before its reply was lost.
+        if state["handoff"].get("blob_sha256") != saved["blob_sha256"]:
+            die("the task already has a different handoff", 70)
+    else:
+        if state["status"] != "prepared":
+            die(f"handoff task is {state['status']}, expected prepared", 69)
+        upload = client.call(
+            "upload_handoff",
+            {
+                "task_id": task_id,
+                "packet_sha256": state["packet_sha256"],
+                "expected_seq": state["last_seq"],
+                "expected_status": state["status"],
+                "blob_sha256": saved["blob_sha256"],
+                "bundle_sha256": saved["bundle_sha256"],
+                "tree_sha256": saved["tree_sha256"],
+                "base_sha": checkpoint.base_sha,
+                "checkpoint_sha256": saved["checkpoint_sha256"],
+                "source_head_sha": checkpoint.head_sha,
+                "source_branch": checkpoint.branch,
+                "repository": checkpoint.repo,
+            },
+            body=data,
+            content_type="application/vnd.ai-link.handoff+json",
+        )
+        if not upload.ok:
+            die(upload.error or "durable handoff upload failed", 69)
+    path.unlink(missing_ok=True)
 
 
 def leave(extra: list[str]) -> int:
     """Hand the current session's work to a durable Codex task."""
+    if "--resume" in extra:
+        if len(extra) != 2 or extra[0] != "--resume":
+            die("usage: alink leave --resume TASK-ID")
+        deliver_handoff(build_owner_client(), extra[1])
+        print(f"{extra[1]}  handoff uploaded durably")
+        return 0
     file_argument = None
     if "--file" in extra:
         index = extra.index("--file")
@@ -1143,8 +1358,8 @@ def leave(extra: list[str]) -> int:
     document = read_checkpoint(file_argument)
     checkpoint = parse_checkpoint(document)
 
-    head = git("-C", str(root), "rev-parse", "HEAD").strip()
-    branch = git("-C", str(root), "rev-parse", "--abbrev-ref", "HEAD").strip()
+    head = git("rev-parse", "HEAD", cwd=root).strip()
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root).strip()
     if checkpoint.repo != repo:
         die(f"the checkpoint names {checkpoint.repo}, but this directory is {repo}")
     if checkpoint.head_sha != head:
@@ -1184,70 +1399,39 @@ def leave(extra: list[str]) -> int:
         # handoff but still cannot authorize it. Installed client identities
         # are root-configured and never take this branch.
         submit_extra += ["--actor", "codex"]
-    captured = capture(
-        [
-            "submit",
-            "--mode",
-            "implement",
-            "--repo",
-            repo,
-            "--target-agent",
-            "codex",
-            "--target-host",
-            CODEX_HOST,
-            "--source-host",
-            host,
-            "--base-sha",
-            checkpoint.base_sha,
-            "--prompt",
-            prompt,
-            "--source-path",
-            str(root),
-            "--handoff-expected-sha256",
-            archive.blob_sha256,
-            "--request-id",
-            request_id,
-            "--task-id",
-            task_id,
-            "--json",
-            *submit_extra,
-        ]
-    )
-    task = json.loads(captured)
-    if task["task_id"] != task_id:
-        die("owner authority returned a task id different from the signed request", 70)
-    if client is None:
-        # Development-only local ledger compatibility. Production owner mode
-        # always uploads the archive through the signed owner ingress below.
-        store_bundle(task_id, bundle, handoff_metadata(checkpoint, bundle))
-    else:
-        state_response = client.call("status", {"task_id": task_id})
-        if not state_response.ok:
-            die(state_response.error or "cannot read durable task before handoff upload", 69)
-        state = json.loads(state_response.body.decode("utf-8"))
-        upload = client.call(
-            "upload_handoff",
-            {
-                "task_id": task_id,
-                "packet_sha256": state["packet_sha256"],
-                "expected_seq": state["last_seq"],
-                "expected_status": state["status"],
-                "blob_sha256": archive.blob_sha256,
-                "bundle_sha256": archive.bundle_sha256,
-                "tree_sha256": archive.tree_sha256,
-                "base_sha": checkpoint.base_sha,
-                "checkpoint_sha256": archive.checkpoint_sha256,
-                "source_head_sha": checkpoint.head_sha,
-                "source_branch": checkpoint.branch,
-                "repository": repo,
-            },
-            body=archive.data,
-            content_type="application/vnd.ai-link.handoff+json",
-        )
-        if not upload.ok:
-            die(upload.error or "durable handoff upload failed", 69)
+    arguments = [
+        "submit", "--mode", "implement", "--repo", repo,
+        "--target-agent", "codex", "--target-host", CODEX_HOST,
+        "--source-host", host, "--base-sha", checkpoint.base_sha,
+        "--prompt", prompt, "--source-path", str(root), *submit_extra,
+        "--handoff-expected-sha256", archive.blob_sha256,
+        "--request-id", request_id, "--task-id", task_id, "--json",
+    ]
+    if client is not None:
+        from .owner_client import _atomic_no_replace
 
-    print(f"{task['task_id']}  {task['status']}  {task['lane']}  (semantic handoff)")
+        path = pending_handoff(client, task_id)
+        # The CLI stages the signed frame under request_id before sending.
+        # Preserve any explicit dedupe key without changing delegation policy.
+        binding = {"request_id": request_id, "blob": archive.blob_sha256,
+                   "dedupe_key": build_parser().parse_args(arguments).dedupe_key}
+        try:
+            _atomic_no_replace(path, canonical_json(binding) + b"\n" + archive.data)
+        except OSError as error:
+            raise AiLinkError(f"cannot save handoff for {task_id}: {error}") from error
+    try:
+        task = handoff_submission(capture(arguments), task_id)
+        print(f"{task_id}  {task['status']}  {task['lane']}  (semantic handoff)", flush=True)
+        if client is None:
+            # Development-only local ledger compatibility.
+            store_bundle(task_id, bundle, handoff_metadata(checkpoint, bundle))
+        else:
+            deliver_handoff(client, task_id, submitted=task)
+    except (AiLinkError, SystemExit, OSError, KeyboardInterrupt):
+        if client is not None:
+            print(f"  resume: alink leave --resume {task_id}", file=sys.stderr)
+        raise
+
     print(f"  from {branch} at {head[:12]}, base {checkpoint.base_sha[:12]}")
     if not bundle.is_empty:
         summary = bundle.summary()
@@ -1292,14 +1476,83 @@ def dispatch(argv: list[str]) -> int:
         print(USAGE)
         return 0
     verb, *rest = argv
+    if verb == "dot":
+        return send_dot(rest)
     delimiter = rest.index("--") if "--" in rest else len(rest)
-    selectors = {"--astra": "astra62", "--sol": "sol62", "--sol61": "sol61", "--astra6": "astra", "--terra": "terra61", "--luna": "luna6", "--sol6": "sol6", "--terra56": "terra"}
-    selected = [token for token in rest[:delimiter] if token in selectors]
+    selectors = {"--" + key: value for key, value in {**PINS, **FAMILY_DEFAULTS}.items()}
+    claude_selectors = {"--" + key: value for key, value in CLAUDE_MODELS.items()}
+    claude = verb == "claude" or (verb in {"consult", "delegate"} and rest[:1] == ["claude"])
+    node = None
+    review = False
+    if claude:
+        nodes = [i for i, arg in enumerate(rest[:delimiter]) if arg == "--node" or arg.startswith("--node=")]
+        if len(nodes) > 1:
+            die("--node accepts exactly one occurrence")
+        if nodes:
+            index = nodes[0]
+            count = 2 if rest[index] == "--node" else 1
+            if index + count > delimiter:
+                die("--node needs one host name")
+            node = rest[index + 1] if count == 2 else rest[index].partition("=")[2]
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", node) or node == CLAUDE_HOST:
+                die("--node requires a named Claude node")
+            rest = rest[:index] + rest[index + count:]
+            delimiter -= count
+        flags = rest[:delimiter].count("--review")
+        if flags:
+            if flags != 1 or node is None or verb != "consult":
+                die("--review requires alink consult claude --node NODE")
+            rest.remove("--review")
+            delimiter -= 1
+            review = True
+    selected = [token for token in rest[:delimiter] if token in selectors or token in claude_selectors]
+    dynamic = dynamic_models_enabled()
+    if claude:
+        selected.extend(token for token in rest[:delimiter] if token == "--model" or token.startswith("--model="))
+    if dynamic and not claude and verb in {"codex", "codex-implement", "consult", "delegate"}:
+        # Reserve the full submission vocabulary before interpreting a new
+        # family. A catalog entry cannot shadow an authorization or route flag.
+        groups = next(action for action in build_parser()._actions
+                      if isinstance(action, argparse._SubParsersAction))
+        reserved = {"--yes", "--help"}
+        for command in ("submit", "agent-submit"):
+            reserved.update(groups.choices[command]._option_string_actions)
+        selected.extend(token for token in rest[:delimiter]
+                        if token.startswith("--model=") or token == "--model"
+                        or (token not in reserved and token not in selectors and token not in claude_selectors
+                            and re.fullmatch(r"--[a-z][a-z0-9-]{0,100}", token)))
     if selected:
         if len(selected) != 1:
             die("model selector accepts exactly one occurrence")
         selector = selected[0]
-        fixed = [token for index, token in enumerate(rest) if index != rest.index(selector)]
+        index = rest.index(selector)
+        count = 1
+        operands = []
+        if selector == "--model" or selector.startswith("--model="):
+            count = 2 if selector == "--model" else 1
+            if index + count > delimiter:
+                die("--model requires an exact model ID")
+            model = rest[index + 1] if count == 2 else selector.partition("=")[2]
+            if not MODEL_ID.fullmatch(model):
+                die("--model requires an exact model ID")
+            operands = ["--model", model]
+            if not claude and valid_claude_model(model):
+                die("Claude model selectors cannot be used on Codex lanes")
+        elif selector in claude_selectors:
+            operands = ["--model", claude_selectors[selector]]
+        elif dynamic and selector[2:] not in PINS:
+            operands = ["--model", "family:" + selector[2:]]
+        fixed = rest[:index] + rest[index + count:]
+        if claude:
+            if selector in selectors or (operands and operands[1].startswith("gpt-")):
+                die("Codex model selectors cannot be used on Claude lanes")
+            if not operands or not valid_claude_model(operands[1]):
+                die("--model requires an exact Claude model ID")
+            end = fixed.index("--") if "--" in fixed else len(fixed)
+            rest = [*fixed[:end], *operands, *fixed[end:]]
+        elif selector in claude_selectors:
+            die("Claude model selectors require a Claude node lane")
+    if selected and not claude:
         option_start = 1 if verb in {"codex", "codex-implement"} else 2 if verb in {"consult", "delegate"} else -1
         if option_start < 0 or len(fixed) < option_start:
             die("model selector is available only for Codex tasks")
@@ -1315,17 +1568,19 @@ def dispatch(argv: list[str]) -> int:
             die("Модель: укажи границы задачи через --scope")
         rest = [
             *fixed[:option_start], *extra, "--execution-profile",
-            selectors[selector] + ("-apply-v1" if verb in {"delegate", "codex-implement"} else "-investigate-v1"),
-            *fixed[end:],
+            selectors.get(selector, "codex") + ("-apply-v1" if verb in {"delegate", "codex-implement"} else "-investigate-v1"),
+            *operands, *fixed[end:],
         ]
 
     if verb in ALIASES:
         if not rest or rest[0].startswith("-"):
             die(f'usage: alink {verb} "what you want done"')
-        return submit_alias(verb, rest[0], rest[1:])
+        return submit_alias(verb, rest[0], rest[1:], node=node) if node is not None else submit_alias(verb, rest[0], rest[1:])
     if verb in ("consult", "delegate"):
         if len(rest) < 2 or rest[0].startswith("-") or rest[1].startswith("-"):
             die(f'usage: alink {verb} AGENT "what you want done"')
+        if node is not None:
+            return submit_named(verb, rest[0], rest[1], rest[2:], node=node, review=review)
         return submit_named(verb, rest[0], rest[1], rest[2:])
     if verb == "children":
         if not rest or rest[0].startswith("-"):
@@ -1373,6 +1628,8 @@ def dispatch(argv: list[str]) -> int:
         if not rest:
             die("usage: alink watch TASK-ID")
         if agent_context():
+            if rest[1:] == ["--all-mine"]:
+                return watch_family(rest[0], [], all_mine=True)
             return watch_family(rest[0], rest[1:])
         return run_cli(["follow", *rest])
     if verb == "get":
@@ -1411,7 +1668,7 @@ def main(argv: list[str]) -> int:
     status_options = {"all_mine": True} if parsed and parsed.all_mine else {}
     task = read_watched_task(task_id, **status_options) if parsed else None
     result_id = (parsed.result_id or (task.get("results") or [{}])[-1].get("result_id")) if verb == "get" else None
-    if verb == "get" and result_id and not parsed.result_id:
+    if verb == "get" and result_id and not parsed.result_id and task.get("mode") != "dot":
         argv = [*argv, "--result-id", result_id]
     mark = None
     if verb == "answer" and not any(q.get("question_id") == parsed.question and q.get("answer") is not None

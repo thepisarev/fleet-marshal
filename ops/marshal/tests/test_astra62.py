@@ -19,6 +19,7 @@ from . import test_spark_apply as spark
 ASTRA_PROFILES = {
     "astra-investigate-v1": "gpt-6-astra", "astra-apply-v1": "gpt-6-astra",
     "astra62-investigate-v1": "gpt-6.2-astra", "astra62-apply-v1": "gpt-6.2-astra",
+    "astra63-investigate-v1": "gpt-6.3-astra", "astra63-apply-v1": "gpt-6.3-astra",
 }
 
 
@@ -59,6 +60,7 @@ class Astra62ReceiptTests(TempCase):
     def test_owner_labels_distinguish_generations(self):
         views = legacy._load_script("astra62_views", legacy.ROOT / "ops/marshal/telegram-owner/fleet_marshal_telegram_owner/views.py")
         models = (
+            ("gpt-6.3-astra", "Astra 6.3"),
             ("gpt-6.2-astra", "Astra 6.2"),
             ("gpt-6.2-sol", "Sol 6.2"),
             ("gpt-6-astra", "Astra"),
@@ -71,7 +73,7 @@ class Astra62ReceiptTests(TempCase):
                             task = {"target": f"codex@{host}", **fields}
                             self.assertEqual(views.executor_label(task), f"{name} на {host}")
 
-    def test_both_astra_generations_record_launch_admission(self):
+    def test_all_astra_generations_record_launch_admission(self):
         # Execute the shipped admission block with a fake helper, not a substring assertion.
         body = legacy.ENDPOINT.read_text()
         block = body.split('    # Record the launch for diagnostics; there is no model-specific quota.\n', 1)[1].split('    if [[ "$endpoint_platform" == darwin ]]; then', 1)[0]
@@ -79,13 +81,22 @@ class Astra62ReceiptTests(TempCase):
         helper.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ADMISSION_LOG"\n')
         helper.chmod(0o755)
         log = self.root / "admission.log"
-        for profile in (*ASTRA_PROFILES, "sol62-apply-v1"):
+        admitted = {**ASTRA_PROFILES, "codex-apply-v1": "gpt-7.10-astra"}
+        cases = [(profile, model, True) for profile, model in admitted.items()]
+        cases.extend([
+            ("codex-apply-v1", "gpt-7-astra-pro", True),
+            ("codex-investigate-v1", "gpt-6.4-astra-mini", True),
+            ("codex-apply-v1", "gpt-7-astral", False),
+            ("sol62-apply-v1", "gpt-6.2-sol", False),
+        ])
+        for profile, model, expected in cases:
             if log.exists():
                 log.unlink()
             script = f"""
-model={ASTRA_PROFILES.get(profile, "gpt-6.2-sol")}
+model={model}
 astra_model=gpt-6-astra
 astra62_model=gpt-6.2-astra
+astra63_model=gpt-6.3-astra
 astra_root={shlex.quote(str(self.root))}
 astra_admission={shlex.quote(str(helper))}
 execution_profile={profile}
@@ -94,12 +105,12 @@ admit_fail() {{ exit 99; }}
 """ + block
             result = subprocess.run(["bash", "-eu", "-c", script], env={**os.environ, "ADMISSION_LOG": str(log)}, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(log.exists(), profile in ASTRA_PROFILES, profile)
+            self.assertEqual(log.exists(), expected, model)
             if log.exists():
                 self.assertEqual(log.read_text().splitlines(), ["ai-link-codex-task", "b" * 64])
 
 
-class Astra62EndpointTests(spark.SparkEndpointPreflightTests):
+class LiveCatalogEndpoint(spark.SparkEndpointPreflightTests):
     test_missing_catalog_refuses_spark_while_regular_preflight_continues = None
     test_catalog_enables_only_the_fixed_mapping_and_raw_slug_is_rejected = None
     preflight = legacy.AstraEndpointPreflightTests.preflight
@@ -130,6 +141,8 @@ for line in sys.stdin:
 ''')
         (self.home / "live-models.json").write_text("[]")
 
+
+class Astra62EndpointTests(LiveCatalogEndpoint):
     def test_astra62_catalog_is_from_executable_not_shared_cache(self):
         for suffix, mode, feature in (("investigate", "review", "astra_investigate"), ("apply", "implement", "astra_apply")):
             profile = f"astra62-{suffix}-v1"

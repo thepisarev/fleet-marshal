@@ -56,8 +56,9 @@ def verify_result_commit(
     commit: str,
     claimed_diff_sha256: str | None = None,
 ) -> CommitEvidence:
-    if not git.run(["cat-file", "-e", f"{commit}^{{commit}}"], repo_path).ok:
-        raise AiLinkError(f"the reported commit does not exist in the repository: {commit}")
+    exists = git.run(["cat-file", "-e", f"{commit}^{{commit}}"], repo_path)
+    if not exists.ok:
+        raise AiLinkError(f"cannot verify reported commit {commit}: {exists.stderr.strip()[:200]}")
 
     on_branch = git.run(
         ["merge-base", "--is-ancestor", commit, f"refs/heads/{branch}"], repo_path
@@ -93,6 +94,8 @@ def verify_result_commit(
     names = git.run(
         ["diff", "--no-color", "--no-ext-diff", "--name-only", f"{base_sha}..{commit}"], repo_path
     )
+    if not names.ok:
+        raise AiLinkError(f"cannot read the task paths: {names.stderr.strip()[:200]}")
     changed_paths = tuple(sorted(names.lines()))
     changed = len(changed_paths)
     return CommitEvidence(
@@ -115,18 +118,8 @@ def scope_violations(evidence: CommitEvidence, scope: list[str], git: GitAdapter
     """
     if not scope:
         return []
-    names = git.run(
-        [
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--name-only",
-            f"{evidence.base_sha}..{evidence.commit}",
-        ],
-        repo_path,
-    ).lines()
     outside = []
-    for name in names:
+    for name in evidence.changed_paths:
         if not any(name == entry or name.startswith(entry.rstrip("/") + "/") for entry in scope):
             outside.append(name)
     return outside

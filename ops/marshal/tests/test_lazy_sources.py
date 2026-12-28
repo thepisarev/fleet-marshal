@@ -200,14 +200,10 @@ class LazyMacProjectTests(TempCase):
             token = endpoint_token(key, 'codex', CODEX_MAC, 'preflight', operands, b'')
             return subprocess.run([str(endpoint), 'preflight', token, *operands], env=env, capture_output=True)
         # Failed Git initialization must not publish a half-created destination.
-        import shutil
-        shim = self.root / 'git-shim'
-        shim.mkdir()
-        real_git = shutil.which('git')
-        (shim / 'git').write_text('#!/bin/sh\ncase " $* " in *" init "*) exit 23;; esac\nexec "' + real_git + '" "$@"\n')
-        (shim / 'git').chmod(0o700)
         original_endpoint = endpoint.read_text()
-        endpoint.write_text(original_endpoint.replace('/usr/bin/env git -C', '"' + str(shim / 'git') + '" -C'))
+        init_call = 'git_ro "$staged" init -q'
+        self.assertIn(init_call, original_endpoint)
+        endpoint.write_text(original_endpoint.replace(init_call, '(exit 23)'))
         self.assertNotEqual(preflight(project).returncode, 0)
         self.assertFalse((projects / project).exists())
         self.assertEqual(list(projects.glob('.ai-link-init.*')), [])

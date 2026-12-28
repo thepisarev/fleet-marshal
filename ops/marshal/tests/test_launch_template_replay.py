@@ -135,6 +135,8 @@ class LaunchTemplateReplayTests(unittest.TestCase):
                     self.assertEqual(accepted_codex_launch(state, b"new", capability, None)[0], b"new")
                     setattr(state, field, original)
                 self.assertEqual(accepted_codex_launch(state, b"new", b"changed-token", None)[0], b"new")
+                with self.assertRaisesRegex(AiLinkError, "reconstruct the recorded Codex launch"):
+                    accepted_codex_launch(state, b"new", b"changed-token", None, require_recorded_match=True)
 
     def test_readonly_replay_includes_original_coordinator_inputs(self):
         state, expected = self.state(b"historical+inputs")
@@ -145,7 +147,7 @@ class LaunchTemplateReplayTests(unittest.TestCase):
             self.assertEqual(accepted_codex_launch(state, b"new+inputs", None, None),
                              (b"historical+inputs", expected))
             renderer.assert_called_once_with(state.packet, state.packet_sha256,
-                                             native_subagents=True, text_questions=True)
+                                             native_subagents=True, text_questions=True, json_scope=False)
 
     def test_readonly_pre_question_prompt_replayed_only_for_bound_digest(self):
         from fleet_marshal.prompts import build_investigation_packet

@@ -22,7 +22,6 @@ class NoIndexSourceSnapshotTests(unittest.TestCase):
         (self.root / "tracked.txt").write_text("committed\n")
         self.git("add", "tracked.txt")
         self.git("commit", "-qm", "base")
-        self.base = self.git("rev-parse", "HEAD").decode().strip()
         (self.root / ".git/index").unlink()
         (self.root / "tracked.txt").unlink()
         self.session = load_public_session("source_snapshot_round2", self)
@@ -48,7 +47,7 @@ class NoIndexSourceSnapshotTests(unittest.TestCase):
 
     def snapshot(self):
         return self.session._source_export_snapshot(
-            self.checkout, "export-base", self.base, "github.com/example/demo"
+            self.checkout, "export-base", "github.com/example/demo"
         )
 
     def test_empty_no_checkout_skips_status(self):

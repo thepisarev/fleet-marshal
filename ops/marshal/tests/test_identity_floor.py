@@ -362,12 +362,40 @@ class ActivationJournalTests(TempCase):
                 self.assertFalse(journal.exists())
                 self.assertFalse(list(live.parent.glob("*.tmp")))
 
-    def test_tampering_with_either_side_is_not_recovered(self):
-        live, floor, journal = self.world("tamper")
+    def test_reformatted_floor_keeps_a_coherent_view_and_allows_activation(self):
+        live, floor, journal = self.world("reformatted")
+        floor.write_text(json.dumps(self.old_floor, indent=2), encoding="utf-8")
+        self.assertEqual(load_floor(floor, expected_uid=os.getuid()), self.old_floor)
         self.begin(live, floor, journal)
-        live.write_bytes(b"not either generation\n")
-        with self.assertRaisesRegex(AiLinkError, "differs from both"):
-            finish_activation(live, floor, journal, expected_uid=os.getuid())
+        self.assertEqual(
+            coherent_floor_for_live(live.read_bytes(), floor, journal, expected_uid=os.getuid()),
+            self.old_floor,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "injected crash"):
+            finish_activation(live, floor, journal, expected_uid=os.getuid(), fail_after="live")
+
+        floor.write_text(json.dumps(self.new_floor, indent=2), encoding="utf-8")
+        self.assertEqual(
+            coherent_floor_for_live(live.read_bytes(), floor, journal, expected_uid=os.getuid()),
+            self.new_floor,
+        )
+        finish_activation(live, floor, journal, expected_uid=os.getuid())
+        self.assertEqual(live.read_bytes(), self.new_live)
+        self.assertEqual(floor.read_bytes(), floor_bytes(self.new_floor))
+        self.assertFalse(journal.exists())
+
+    def test_tampering_with_either_side_is_not_recovered(self):
+        for changed in ("live", "floor"):
+            with self.subTest(changed=changed):
+                live, floor, journal = self.world(changed)
+                self.begin(live, floor, journal)
+                if changed == "live":
+                    live.write_bytes(b"not either generation\n")
+                else:
+                    floor.write_bytes(floor_bytes({**self.new_floor, "revision": self.new_floor["revision"] + 1}))
+                with self.assertRaisesRegex(AiLinkError, "differs from both"):
+                    finish_activation(live, floor, journal, expected_uid=os.getuid())
 
     def test_initial_activation_can_crash_before_live_exists(self):
         root = self.root / "initial"

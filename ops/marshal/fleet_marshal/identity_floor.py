@@ -614,7 +614,9 @@ def _trusted_directory(path: Path, *, expected_uid: int) -> None:
         raise AiLinkError(f"identity authority directory is group/world-writable: {path}")
 
 
-def _write_atomic(path: Path, data: bytes, *, mode: int, expected_uid: int) -> None:
+def _write_atomic(
+    path: Path, data: bytes, *, mode: int, expected_uid: int, expected_gid: int = -1
+) -> None:
     directory = path.parent
     _trusted_directory(directory, expected_uid=expected_uid)
     temporary = directory / (
@@ -624,8 +626,9 @@ def _write_atomic(path: Path, data: bytes, *, mode: int, expected_uid: int) -> N
     descriptor = os.open(temporary, flags, mode)
     try:
         os.fchmod(descriptor, mode)
-        if os.geteuid() == 0:
-            os.fchown(descriptor, expected_uid, -1)
+        uid = expected_uid if os.geteuid() == 0 else -1
+        if uid != -1 or expected_gid != -1:
+            os.fchown(descriptor, uid, expected_gid)
         written = 0
         while written < len(data):
             count = os.write(descriptor, data[written:])
@@ -721,7 +724,11 @@ def _validate_journal(value: Any) -> dict[str, Any]:
         _object(decoded["next_floor"], what="journal next floor")
     )
     assert_monotonic_floor(previous_floor, next_floor)
-    return {**value, **decoded}
+    return {
+        **value, **decoded,
+        "previous_floor_value": previous_floor,
+        "next_floor_value": next_floor,
+    }
 
 
 def load_journal(path: Path, *, expected_uid: int = 0) -> dict[str, Any] | None:
@@ -761,6 +768,7 @@ def finish_activation(
     journal_path: Path,
     *,
     expected_uid: int = 0,
+    expected_gid: int = -1,
     fail_after: str | None = None,
 ) -> None:
     """Complete or recover the journaled floor-before-live transaction."""
@@ -773,24 +781,28 @@ def finish_activation(
         live, expected_uid=expected_uid, mode=FLOOR_MODE,
         maximum=MAX_FLOOR_BYTES, optional=True,
     )
-    current_floor = _trusted_read(
+    current_floor_bytes = _trusted_read(
         floor, expected_uid=expected_uid, mode=FLOOR_MODE,
         maximum=MAX_FLOOR_BYTES, optional=True,
     )
     old_live, new_live = journal["previous_live"], journal["next_live"]
-    old_floor, new_floor = journal["previous_floor"], journal["next_floor"]
     if current_live not in (old_live, new_live):
         raise AiLinkError("live inventory differs from both sides of activation journal")
-    if current_floor not in (old_floor, new_floor):
+    current_floor = (
+        validate_floor(_object(current_floor_bytes, what="identity floor"))
+        if current_floor_bytes is not None else None
+    )
+    if current_floor not in (journal["previous_floor_value"], journal["next_floor_value"]):
         raise AiLinkError("identity floor differs from both sides of activation journal")
-    if current_floor != new_floor:
+    new_floor = journal["next_floor"]
+    if current_floor_bytes != new_floor or (expected_gid != -1 and floor.lstat().st_gid != expected_gid):
         _write_atomic(
-            floor, new_floor, mode=FLOOR_MODE, expected_uid=expected_uid
+            floor, new_floor, mode=FLOOR_MODE, expected_uid=expected_uid, expected_gid=expected_gid
         )
     if fail_after == "floor":
         raise RuntimeError("injected crash after floor replace")
-    if current_live != new_live:
-        _write_atomic(live, new_live, mode=FLOOR_MODE, expected_uid=expected_uid)
+    if current_live != new_live or (expected_gid != -1 and live.lstat().st_gid != expected_gid):
+        _write_atomic(live, new_live, mode=FLOOR_MODE, expected_uid=expected_uid, expected_gid=expected_gid)
     if fail_after == "live":
         raise RuntimeError("injected crash after live replace")
     Path(journal_path).unlink()
@@ -816,16 +828,20 @@ def coherent_floor_for_live(
         Path(floor_path), expected_uid=expected_uid, mode=FLOOR_MODE,
         maximum=MAX_FLOOR_BYTES, optional=True,
     )
-    if live_bytes == journal["previous_live"] and current_floor_bytes in (
-        journal["previous_floor"], journal["next_floor"]
+    current_floor = (
+        validate_floor(_object(current_floor_bytes, what="identity floor"))
+        if current_floor_bytes is not None else None
+    )
+    previous_floor, next_floor = journal["previous_floor_value"], journal["next_floor_value"]
+    if live_bytes == journal["previous_live"] and current_floor in (
+        previous_floor, next_floor
     ):
-        embedded = journal["previous_floor"]
-        if embedded is None:
+        if previous_floor is None:
             raise AiLinkError("journal has no previous floor for an installed inventory")
-        return validate_floor(_object(embedded, what="journal previous floor"))
+        return previous_floor
     if (
         live_bytes == journal["next_live"]
-        and current_floor_bytes == journal["next_floor"]
+        and current_floor == next_floor
     ):
-        return validate_floor(_object(journal["next_floor"], what="journal next floor"))
+        return next_floor
     raise AiLinkError("inventory activation journal and visible authority files disagree")

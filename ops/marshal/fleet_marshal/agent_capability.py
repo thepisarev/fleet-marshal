@@ -131,6 +131,8 @@ def claims_for_state(
     now: int | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
 ) -> dict[str, Any]:
+    if getattr(state, "compacted", False):
+        raise ForbiddenError("задача сжата: нельзя выдать полномочия на новую работу")
     authority = state.packet.get("delegation_authority")
     if authority is None or not inherited_authority_active(state):
         raise ForbiddenError("managed task has no active domestic delegation authority")
@@ -167,13 +169,39 @@ def claims_for_state(
     )
 
 
+def _compact_standing_reader(state: Any) -> dict[str, Any]:
+    """Read context for a root whose caller binding has already been authenticated."""
+    packet = state.packet
+    authority = packet.get("delegation_authority") or {}
+    if (
+        state.status not in {"completed", "failed", "cancelled"}
+        or packet.get("parent_task_id") is not None
+        or authority.get("origin") != "standing-policy"
+        or authority.get("root_task_id") != state.task_id
+        or packet.get("delegation_submitter_role") != "standing-root"
+        or packet.get("delegation_submitter_task_id", state.task_id) != state.task_id
+    ):
+        raise ForbiddenError("compacted task is not a standing root")
+    # Deliberately insufficient fields for mint(): summaries authorize reads only.
+    return {
+        "purpose": "standing-submitter",
+        "task_id": state.task_id,
+        "principal": f"{packet['source_agent']}@{packet['source_host']}",
+    }
+
+
 def claims_for_standing_submitter(
     state: Any,
     *,
     session_nonce: str,
     now: int | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    read_only: bool = False,
 ) -> dict[str, Any]:
+    if getattr(state, "compacted", False):
+        if read_only:
+            return _compact_standing_reader(state)
+        raise ForbiddenError("задача сжата: нельзя выдать полномочия на новую работу")
     authority = state.packet.get("delegation_authority") or {}
     authorization = state.run_authorization or {}
     if (
@@ -181,8 +209,9 @@ def claims_for_standing_submitter(
         or
         state.packet.get("parent_task_id") is not None
         or authority.get("origin") != "standing-policy"
-        or not inherited_authority_active(state)
-        or authorization.get("policy") != POLICY_ID
+        or (state.mode != "dot" and (
+            not inherited_authority_active(state) or authorization.get("policy") != POLICY_ID
+        ))
     ):
         raise ForbiddenError(
             f"standing root {state.task_id} cannot authorize this request (status={state.status}); "
@@ -234,6 +263,7 @@ def _verify(
     principal: str,
     now: int | None = None,
     allow_expired: bool = False,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     if not token or len(token) > 16 * 1024:
         raise ForbiddenError("agent capability is empty or oversized")
@@ -260,12 +290,20 @@ def _verify(
     state = states.get(claims["task_id"])
     if state is None:
         raise ForbiddenError("agent capability task is unavailable")
+    reader = None
+    if getattr(state, "compacted", False):
+        if not read_only or claims["purpose"] != "standing-submitter":
+            raise ForbiddenError("задача сжата: полномочия на новую работу недоступны")
+        reader = _compact_standing_reader(state)
+        if reader["principal"] != principal:
+            raise ForbiddenError("agent capability belongs to another standing submitter")
+    authority = state.packet.get("delegation_authority") or {}
     expected_values = {
         "root_task_id": root_id(state),
         "packet_sha256": state.packet_sha256,
         "repo": state.repo,
         "repo_identity": state.packet["repo_identity"],
-        "policy": (state.packet.get("delegation_authority") or {}).get("policy"),
+        "policy": POLICY_ID if reader else authority.get("policy"),
     }
     if claims["purpose"] == "managed-provider":
         provider, host = managed_provider_identity(state)
@@ -286,7 +324,6 @@ def _verify(
                 "attempt": 0,
             }
         )
-        authority = state.packet.get("delegation_authority") or {}
         if (
             state.packet.get("parent_task_id") is not None
             or authority.get("origin") != "standing-policy"
@@ -295,7 +332,7 @@ def _verify(
     for field, expected_value in expected_values.items():
         if claims[field] != expected_value:
             raise ForbiddenError(f"agent capability {field} is stale")
-    if not inherited_authority_active(state):
+    if reader is None and state.mode != "dot" and not inherited_authority_active(state):
         raise ForbiddenError("agent capability task authority is inactive")
     return claims
 
@@ -307,12 +344,45 @@ def verify(
     states: dict[str, Any],
     principal: str,
     now: int | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """Verify a capability for an ordinary family operation."""
-    return _verify(
+    claims = _verify(
         token, key, states=states, principal=principal, now=now,
-        allow_expired=False,
+        allow_expired=False, read_only=read_only,
     )
+    if getattr(states[claims["task_id"]], "compacted", False):
+        return {field: claims[field] for field in ("task_id", "principal", "purpose")}
+    return claims
+
+
+def renew_compact_standing_claims(
+    token: bytes,
+    key: bytes,
+    *,
+    states: dict[str, Any],
+    principal: str,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Refresh the existing relay bearer for reads after compaction.
+
+    The caller must replace the exact stored token by compare-and-swap. Every
+    operation still verifies the compact root and enforces its read-only fence.
+    """
+    issued = int(time.time() if now is None else now)
+    claims = _verify(
+        token, key, states=states, principal=principal, now=issued,
+        allow_expired=True, read_only=True,
+    )
+    state = states[claims["task_id"]]
+    if not getattr(state, "compacted", False) or state.status not in {"completed", "failed"}:
+        raise ForbiddenError("read-only renewal requires a completed or failed compacted standing root")
+    return {
+        **claims,
+        "capability_id": f"ac-{secrets.token_hex(16)}",
+        "issued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(issued)),
+        "expires_at": issued + DEFAULT_TTL_SECONDS,
+    }
 
 
 def verify_for_renewal(

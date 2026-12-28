@@ -8,7 +8,7 @@ Design rules:
   unambiguous, and never guessed across a mismatch;
 * `submit` returns immediately with an id, a lane and a queue position — the
   laptop can be closed straight afterwards;
-* `get` reads persisted bytes and never starts work.
+* `get` reads persisted bytes; agent result reads can also check for a late Dot reply.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ from .kz_capability import delegated_implement_shape
 from .lanes import LANES, lane_for
 from .ledger import Ledger, Store
 from .marshal_output import public_text
-from .registry import load_registry, registry_path
+from .registry import LiveRegistry, load_registry, registry_path
 from .gitpreflight import SubprocessGit, run_preflight
 from .implement_brief import implement_spec_path, validate_implement_prompt
 from .naming import task_branch, task_worktree
@@ -68,13 +68,23 @@ from .owner_client import (
     build_submit_request,
 )
 from .owner_protocol import OWNER_AUTHORITY, READS, build_request, new_request_id
-from .state import LANE_SLOT_STATES, RUNNING_PROGRESS_LIMIT, TaskState, lease_expired
+from .question_marks import record_question_marks
+from .question_notice import (
+    agent_question_lines,
+    open_questions,
+    scope_expansion,
+    scope_expansion_command,
+)
+from .result_transfer import TerminalManifest, TransferFile
+from .state import LANE_SLOT_STATES, RUNNING_PROGRESS_LIMIT, TaskState, has_result, lease_expired, preserved_cleanup_refusal
 from .util import (
+    TARGET_AGENTS,
     MAX_PROMPT_BYTES,
     canonical_json,
     now_iso,
     parse_iso,
     read_json_file,
+    sha256,
     sha256_text,
 )
 
@@ -111,14 +121,28 @@ def emit(value: Any, as_json: bool, human: str, *, diagnostic: bool = False) -> 
 
 
 def read_prompt(args: argparse.Namespace) -> str:
+    dot = getattr(args, "mode", None) == "dot"
     if getattr(args, "prompt", None) is not None:
+        if dot:
+            raise AiLinkError("Dot messages require --prompt-file with mode 0600")
         return args.prompt
     path = Path(args.prompt_file).expanduser()
-    if path.is_symlink():
-        raise AiLinkError(f"refusing symlink prompt file: {path}")
-    if not path.is_file():
-        raise AiLinkError(f"prompt file is not a regular file: {path}")
-    data = path.read_bytes()
+    if dot:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as error:
+            raise AiLinkError("cannot open Dot prompt file") from error
+        with os.fdopen(fd, "rb") as source:
+            mode = os.fstat(source.fileno()).st_mode
+            if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
+                raise AiLinkError("Dot messages require --prompt-file with mode 0600")
+            data = source.read(MAX_PROMPT_BYTES + 1)
+    else:
+        if path.is_symlink():
+            raise AiLinkError(f"refusing symlink prompt file: {path}")
+        if not path.is_file():
+            raise AiLinkError(f"prompt file is not a regular file: {path}")
+        data = path.read_bytes()
     if not data:
         raise AiLinkError("prompt must not be empty")
     if len(data) > MAX_PROMPT_BYTES:
@@ -185,7 +209,8 @@ def build_engine(args: argparse.Namespace) -> Engine:
     from .engine import Engine
 
     store, ledger, registry_source = _open_task_store(args, load_config())
-    registry = load_registry(registry_source)
+    # The runner serves for days on this engine.
+    registry = LiveRegistry(registry_source or registry_path())
     return Engine(store=store, ledger=ledger, registry=registry)
 
 
@@ -231,8 +256,9 @@ class _PublicDiagnostics:
     def placement(self, lane: str):
         from .placement import in_flight_by_node
 
-        occupancy = in_flight_by_node(self.snapshot().values(), lane)
-        return self.topology.live().placement(lane, occupancy)
+        topology = self.topology.live()
+        occupancy = in_flight_by_node(self.snapshot().values(), lane, topology=topology)
+        return topology.placement(lane, occupancy)
 
     def _codex_on_darwin(self, lane: str) -> bool:
         return self.topology.kind(lane).codex_on_darwin()
@@ -365,18 +391,11 @@ def build_executor(name: str, engine: Engine | None = None) -> Executor:
 
     def exact_handler(command):
         if exact_remote_acceptance is None or command.purpose not in {
-            "codex-start", "codex-status", "codex-get"
+            "codex-start", "codex-status", "codex-get", "codex-result-chunk"
         }:
             return None
         assert engine is not None
-        verb = next(
-            (item for item in ("start", "status", "get", "manifest") if item in command.argv),
-            None,
-        )
-        if verb is None:
-            raise UsageError("fake Codex command has no endpoint verb")
-        index = command.argv.index(verb)
-        project, task_id, raw_attempt, payload_sha256 = command.argv[index + 1:index + 5]
+        verb, project, task_id, raw_attempt, payload_sha256, *operands = command.argv[3:]
         attempt = int(raw_attempt)
         state = engine.task(task_id)
         session = state.session or {}
@@ -412,19 +431,29 @@ def build_executor(name: str, engine: Engine | None = None) -> Executor:
             }
             receipts[receipt_key] = receipt
         if verb == "start":
-            payload = receipt
-        elif verb == "status":
-            payload = {"state": "done", "acceptance": receipt}
-        else:  # get or the rolling-compatible manifest request
-            meta = {**dict(exact_remote_acceptance["meta"]), "acceptance": receipt}
-            payload = {
-                "meta": meta,
-                "final": str(exact_remote_acceptance.get("final", "")),
-                "stdout": "",
-                "stderr": "",
-                "patch": "",
-            }
-        return CommandOutcome(0, canonical_json(payload))
+            return CommandOutcome(0, canonical_json(receipt))
+        if verb == "status":
+            return CommandOutcome(0, canonical_json({"state": "done", "acceptance": receipt}))
+
+        meta = {**dict(exact_remote_acceptance["meta"]), "acceptance": receipt}
+        files = {
+            "meta": canonical_json(meta),
+            "final": str(exact_remote_acceptance.get("final", "")).encode("utf-8"),
+            "patch": b"",
+            "agent_result": b"",
+        }
+        if verb == "manifest":
+            manifest = TerminalManifest(
+                task_id, attempt, int(operands[0]), payload_sha256, "done",
+                tuple(TransferFile(name, len(data), sha256(data)) for name, data in files.items()),
+            )
+            return CommandOutcome(0, manifest.bytes())
+        if verb == "chunk":
+            _, name, offset, length = operands
+            start = int(offset)
+            return CommandOutcome(0, files[name][start:start + int(length)])
+        raise UsageError("fake Codex command has an unsupported endpoint verb")
+
     return FakeExecutor(
         responses=responses,
         default=CommandOutcome(
@@ -438,7 +467,11 @@ def build_executor(name: str, engine: Engine | None = None) -> Executor:
 
 def describe(state: TaskState) -> str:
     summary = state.summary()
+    if summary.get("compacted"):
+        return _describe_remote(summary)
     parts = [f"{state.task_id}  {state.status:<17} {state.lane:<12} {state.mode:<9} {state.repo}"]
+    if summary.get("requested_provider") == "claude" and summary.get("model"):
+        parts.append(f"  model {summary['model']}")
     rescue = _describe_preserved_work(summary)
     if rescue:
         parts.append(rescue)
@@ -523,15 +556,29 @@ def _describe_preserved_work(state: dict[str, Any]) -> str:
     return '  awaiting rescue; automatic deletion disabled' + age
 
 
-def _describe_remote(state: dict[str, Any], *, agent: bool = False) -> str:
+def _describe_remote(state: dict[str, Any], *, agent: bool = False, all_mine: bool = False) -> str:
+    if state.get("compacted"):
+        return f"{state['task_id']}  {state['status']}  {state['lane']}  {state['mode']} {state['repo']} (compacted)"
     # The managed shortcuts also update the session's open task markers.
     if state.get("summary_truncated"):
         command = "alink get" if agent else "marshal get"
-        return f"{state['task_id']}  {state.get('status') or 'unknown'}  summary truncated; use {command} {state['task_id']}"
+        flags = ""
+        if agent and state.get("status") == "waiting":
+            command = "marshal agent-status"
+            flags = " --all-mine" if all_mine else ""
+        line = (
+            f"{state['task_id']}  {state.get('status') or 'unknown'}  summary truncated; "
+            f"use {command} {state['task_id']}{flags}"
+        )
+        if agent:
+            line += _describe_agent_questions(state, all_mine=all_mine)
+        return line
     line = (
         f"{state['task_id']}  {state['status']:<17} {state['lane']:<12} "
         f"{state['mode']:<9} {state['repo']}"
     )
+    if state.get("requested_provider") == "claude" and state.get("model"):
+        line += f"\n  model {state['model']}"
     note = describe_authorization(state)
     line = f"{line}\n  {note}" if note else line
     if state.get("refusal"):
@@ -548,12 +595,16 @@ def _describe_remote(state: dict[str, Any], *, agent: bool = False) -> str:
         line += "\n" + _describe_preflight_delay(state)
     if notice := state.get("cancellation_notice"):
         line += f"\n  {notice}"
-    for question in state.get("questions", []) if state["status"] == "waiting" else ():
-        if question.get("answer") is None:
-            line += f"\n  {question['question_id']} ({question['kind']}): {question['text']}"
-            command = "alink answer" if agent else "marshal answer"
-            line += f"\n  {command} {state['task_id']} {question['question_id']} 'ANSWER'"
+    if agent:
+        return line + _describe_agent_questions(state, all_mine=all_mine)
+    for question in open_questions(state):
+        line += f"\n  {question['question_id']} ({question['kind']}): {question['text']}"
+        line += f"\n  marshal answer {state['task_id']} {question['question_id']} 'ANSWER'"
     return line
+
+
+def _describe_agent_questions(state: dict[str, Any], *, all_mine: bool) -> str:
+    return "".join(f"\n  {line}" for line in agent_question_lines(state, all_mine=all_mine))
 
 
 # ---------------------------------------------------------------------------
@@ -567,6 +618,7 @@ def command_submit(args: argparse.Namespace) -> int:
     args.actor = configured_source_actor(args.actor)
     if (
         args.mode == "review"
+        and args.execution_profile == "packet-review"
         and not getattr(args, "prompt_only_review", False)
         and not getattr(args, "handoff_expected_sha256", None)
         and review_prompt_expects_a_diff(prompt_text := read_prompt(args))
@@ -645,6 +697,8 @@ def command_submit(args: argparse.Namespace) -> int:
         target_agent=target_agent,
         lane=args.lane,
         execution_profile=args.execution_profile,
+        model=getattr(args, "model", None),
+        node_execution_profile=getattr(args, "node_execution_profile", None),
         test_policy=getattr(args, "test_policy", None),
         scope=args.scope or (),
         handoff_expected_sha256=getattr(args, "handoff_expected_sha256", None),
@@ -677,7 +731,7 @@ def command_submit(args: argparse.Namespace) -> int:
             if args.actor == "owner"
             and args.parent is None
             and not delegate_authorize
-            and not engine.topology.kind(args.lane or lane_for(target_agent, host)).codex_on_linux()
+            and not engine.topology.kind(args.lane or lane_for(target_agent, host)).refuses_delegation_authority()
             else None
         ),
     )
@@ -825,8 +879,11 @@ def command_submit_owner(args: argparse.Namespace, client: OwnerClient) -> int:
     draft = {
         "mode": args.mode,
         "execution_profile": args.execution_profile,
+        **({"model": args.model} if getattr(args, "model", None) is not None else {}),
         "repo": repo,
         "target_host": target_host,
+        **({"node_execution_profile": args.node_execution_profile}
+           if getattr(args, "node_execution_profile", None) is not None else {}),
         "base_sha": args.base_sha.lower(),
         "prompt": prompt,
         "source_agent": args.actor,
@@ -911,6 +968,34 @@ def command_approve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _agent_start_issue(task: dict[str, Any], now: dt.datetime) -> str:
+    status = task["status"]
+    if detail := task.get("refusal"):
+        label = "Отказ" if status == "refused" else "Запуск отложен"
+        detail = " ".join("".join(c if c.isprintable() else " " for c in str(detail)).split())
+        return f"{label}: {detail}"
+    if status in {"prepared", "queued"} and task.get("target_preflight_defer_detail"):
+        return _describe_preflight_delay(task).strip()
+    if task.get("execution_phase") == "waiting_capacity":
+        return _describe_preflight_delay({
+            "target_preflight_defer_detail": task.get("provider_start_detail"),
+        }).strip()
+    latest = (task.get("deferrals") or [{}])[-1]
+    if (status == "queued" and latest.get("detail") and latest["lane"] == task.get("lane")
+            and parse_iso(latest["cooldown_until"]) > now):
+        return _describe_preflight_delay({
+            "target_preflight_defer_detail": latest["detail"],
+            "target_preflight_retry_at": latest["cooldown_until"],
+        }).strip()
+    if status == "prepared":
+        return describe_authorization(task) or "Задача готовится к запуску, причина задержки пока не записана"
+    if status == "preflighting":
+        return "Идёт проверка исходников"
+    if status == "queued":
+        return "Задача в очереди, причина задержки пока не записана"
+    return ""
+
+
 def stuck_entries(tasks, nodes, *, now: dt.datetime, agent: bool, all_mine: bool, human: bool = False):
     import shlex
 
@@ -920,13 +1005,25 @@ def stuck_entries(tasks, nodes, *, now: dt.datetime, agent: bool, all_mine: bool
     entries = []
     for task in tasks:
         status, task_id = task["status"], task["task_id"]
-        if status in TERMINAL_STATES or status in {"refused", "cancelling"}:
+        if status in TERMINAL_STATES:
+            cleanup = task.get("terminal_cleanup") or {}
+            if cleanup.get("state") == "blocked" and preserved_cleanup_refusal(cleanup.get("detail", "")):
+                entries.append({
+                    "id": task_id,
+                    "reason": ("Pro удаляет недоделанную работу через семь дней после завершения задачи. "
+                               "Уборка ждёт, пока результат передаётся, доступен rescue или работает сессия"),
+                    "command": shlex.join([full_cli, "salvage", task_id]),
+                    "needs_owner": agent,
+                })
+            continue
+        if status == "cancelling" or (status == "refused" and not agent):
             continue
         flags = ["--all-mine"] if all_mine else []
+        status_command = shlex.join([full_cli, "agent-status" if agent else "status", task_id, *flags])
         if task.get("summary_truncated"):
             entries.append({
                 "id": task_id, "reason": "Сводка задачи слишком велика",
-                "command": shlex.join([full_cli, "agent-status" if agent else "status", task_id, *flags]),
+                "command": status_command,
                 "needs_owner": False,
             })
             continue
@@ -936,7 +1033,7 @@ def stuck_entries(tasks, nodes, *, now: dt.datetime, agent: bool, all_mine: bool
         reasons = []
         question = None
         if status == "waiting":
-            questions = [item for item in task.get("questions", []) if item["answer"] is None]
+            questions = open_questions(task)
             question = min(questions, key=lambda item: parse_iso(item["asked_at"]), default=None)
             since = question["asked_at"] if question else task["updated_at"]
             if now - parse_iso(since) >= dt.timedelta(minutes=30):
@@ -952,6 +1049,9 @@ def stuck_entries(tasks, nodes, *, now: dt.datetime, agent: bool, all_mine: bool
             if status in LANE_SLOT_STATES:
                 reasons.append(f"Занят слот {task['lane']}")
         if not reasons:
+            if agent and (reason := _agent_start_issue(task, now)):
+                entries.append({"id": task_id, "reason": reason, "command": status_command,
+                                "needs_owner": False})
             continue
         if question and question["kind"] == "clarification":
             command = shlex.join([action_cli, "answer", task_id, question["question_id"], *flags, "ТЕКСТ ОТВЕТА"])
@@ -961,7 +1061,10 @@ def stuck_entries(tasks, nodes, *, now: dt.datetime, agent: bool, all_mine: bool
         if question:
             text = " ".join("".join(char for char in question["text"] if char.isprintable() or char.isspace()).split())
             entry["reason"] += f". Вопрос: {text[:300]}"
-            if question["kind"] != "clarification":
+            if agent and scope_expansion(question):
+                entry["reason"] += ". Расширение scope возможно только новой задачей с нужным --scope"
+                entry["command"] = scope_expansion_command()
+            elif question["kind"] != "clarification":
                 entry["command"] = shlex.join([full_cli, "answer", task_id, question["question_id"], "ТЕКСТ ОТВЕТА"])
                 entry["needs_owner"] = agent
         entries.append(entry)
@@ -975,22 +1078,36 @@ def stuck_entries(tasks, nodes, *, now: dt.datetime, agent: bool, all_mine: bool
 
 
 def command_stuck(args: argparse.Namespace) -> int:
-    owner = build_owner_client()
     config = load_config()
-    agent = owner is None and config.agent is not None
-    parent_id = os.environ.get(TASK_ID_ENV) if agent else None
-    all_mine = agent and not parent_id and _agent_client().server_bound
+    agent = config.owner is None and config.agent is not None
+    all_mine = getattr(args, "all_mine", False)
     if agent:
+        parent_id = None if all_mine else os.environ.get(TASK_ID_ENV)
         family = argparse.Namespace(task_id=parent_id, recursive=True, all_mine=all_mine)
         tasks = read_agent_children(family)["children"]
-        nodes = _agent_client().call("ping", {"stuck_nodes": True}).get("stuck_nodes", [])
-    elif owner is not None:
+        nodes = []
+    elif all_mine:
+        raise UsageError("--all-mine requires a server-bound coordinator")
+    elif (owner := build_owner_client()) is not None:
         tasks = _owner_json(owner, "list", {"include_terminal": False})
         lanes = _owner_json(owner, "node_topology")["lanes"]
         nodes = [node for lane in lanes for node in lane["nodes"]]
+        page_args = {}
+        while True:
+            page = _owner_json(owner, "cleanup_blocked", page_args)
+            tasks.extend({**item, "status": item["terminal_cleanup"]["terminal_status"]}
+                         for item in page["tasks"])
+            if not page["next_after"]:
+                break
+            page_args = {"after": page["next_after"]}
     else:
         engine = build_engine(args)
-        tasks = [state.summary() for state in engine.snapshot().values() if not state.is_terminal]
+        tasks = [
+            state.summary() for state in engine.snapshot().values()
+            if not state.is_terminal or (
+                (state.terminal_cleanup or {}).get("state") == "blocked" and engine.cleanup_needs_owner(state)
+            )
+        ]
         nodes = engine.topology.drained_nodes()
     entries = stuck_entries(tasks, nodes, now=dt.datetime.now(dt.timezone.utc),
                             agent=agent, all_mine=all_mine, human=not args.json)
@@ -998,7 +1115,7 @@ def command_stuck(args: argparse.Namespace) -> int:
         f"{item['id']}  {item['reason']} → "
         f"{'нужен владелец: ' if item['needs_owner'] else ''}{item['command']}"
         for item in entries
-    ) or "Зависших задач, занятых слотов и осушенных узлов нет")
+    ) or ("Задач с задержкой нет" if agent else "Зависших задач, занятых слотов и осушенных узлов нет"))
     return 0
 
 
@@ -1090,6 +1207,17 @@ def command_queue(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_compacted_result(response: dict[str, Any], args: argparse.Namespace) -> bool:
+    task = response.get("task")
+    if not isinstance(task, dict) or not task.get("compacted"):
+        return False
+    if task.get("task_id") != args.task_id or response.get("task_id") != args.task_id:
+        raise AiLinkError("compacted result summary belongs to a different task")
+    emit(response, args.json,
+         _describe_remote(task) + "\n  task text and result are no longer available")
+    return True
+
+
 def command_get(args: argparse.Namespace) -> int:
     client = build_owner_client()
     if client is not None:
@@ -1097,16 +1225,32 @@ def command_get(args: argparse.Namespace) -> int:
         if args.attempt is not None:
             rpc_args["attempt"] = args.attempt
         value = _owner_json(client, "get", rpc_args)
+        if _emit_compacted_result(value, args):
+            return 0
+        if value.get("mode") == "dot":
+            deadline = time.monotonic() + 30
+            while value.get("dot_pending_lookup") and time.monotonic() < deadline:
+                time.sleep(1)
+                value = _owner_json(client, "get", rpc_args)
+            if args.json:
+                emit(value, True, "")
+            else:
+                sys.stdout.write(value[args.part or "final"])
+            return value["exit_code"]
         if args.part and not args.json:
             sys.stdout.write(value[args.part])
             return 0
         if args.json:
             emit(value, True, "")
         else:
+            if str(value.get("model", "")).startswith("claude-"):
+                print(f"model {value['model']}")
             print(value["final"])
         return 0
     engine = build_engine(args)
     result = engine.load_result(args.task_id, args.attempt)
+    if _emit_compacted_result(result, args):
+        return 0
     if args.part and not args.json:
         sys.stdout.write(result[args.part])
         return 0
@@ -1116,6 +1260,8 @@ def command_get(args: argparse.Namespace) -> int:
         f"  {result['started_at']} -> {result['finished_at']}",
         f"  stored in {result['directory']}",
     ]
+    if str(result.get("model", "")).startswith("claude-"):
+        human.append(f"  model {result['model']}")
     if result["truncated"]:
         human.append("  (output was truncated at the recorded limit)")
     if args.json:
@@ -1133,7 +1279,7 @@ def command_accept_result(args: argparse.Namespace) -> int:
     else:
         engine = build_engine(args)
         state = engine.task(args.task_id)
-        if args.result_id not in state.results:
+        if not has_result(state, args.result_id):
             raise UsageError("result id does not belong to this task")
         if args.result_id not in state.accepted_results:
             engine.control.append(
@@ -1367,8 +1513,16 @@ def command_agent_submit(args: argparse.Namespace) -> int:
     }
     if args.execution_profile != "packet-review":
         intent["execution_profile"] = args.execution_profile
+    if getattr(args, "model", None) is not None:
+        intent["model"] = args.model
     if args.scope is not None:
         intent["scope"] = sorted(set(args.scope))
+    for field in ("dot_wait", "dot_reply_to", "dot_category"):
+        value = getattr(args, field, None)
+        if value is not None:
+            if args.mode != "dot":
+                raise UsageError("Dot options require --mode dot")
+            intent[field] = value
     intent = {key: value for key, value in intent.items() if value is not None}
     request_id = args.request_id or new_agent_request_id()
     client = _agent_client()
@@ -1440,6 +1594,8 @@ def _agent_family_call(args: argparse.Namespace, operation: str) -> dict[str, An
         request["recursive"] = bool(args.recursive)
     if operation == "family_artifact":
         request["path"] = args.path
+    if operation == "family_result" and getattr(args, "no_dot_refresh", False):
+        request["dot_refresh"] = False
     return _agent_client().call(
         operation,
         request,
@@ -1482,10 +1638,13 @@ def read_agent_children(args: argparse.Namespace) -> dict[str, Any]:
 
 def command_agent_children(args: argparse.Namespace) -> int:
     response = read_agent_children(args)
+    all_mine = getattr(args, "all_mine", False)
+    record_question_marks(response["children"], all_mine=all_mine)
     emit(
         response,
         args.json,
-        "\n".join(_describe_remote(child, agent=True) for child in response["children"]) or "no children",
+        "\n".join(_describe_remote(child, agent=True, all_mine=all_mine)
+                  for child in response["children"]) or "no children",
     )
     return 0
 
@@ -1495,7 +1654,9 @@ def command_agent_status(args: argparse.Namespace) -> int:
     task = dict(response["task"])
     if response.get("refusal"):
         task["refusal"] = response["refusal"]
-    emit(response, args.json, _describe_remote(task, agent=True))
+    all_mine = getattr(args, "all_mine", False)
+    record_question_marks((task,), all_mine=all_mine)
+    emit(response, args.json, _describe_remote(task, agent=True, all_mine=all_mine))
     return 0
 
 
@@ -1527,6 +1688,7 @@ def command_agent_cancel(args: argparse.Namespace) -> int:
         capability=_agent_capability(args, task_id=args.task_id),
     )
     task = response["task"]
+    record_question_marks((task,), all_mine=getattr(args, "all_mine", False))
     note = (
         "already on its way out"
         if response.get("already_cancelling")
@@ -1599,13 +1761,21 @@ def command_agent_get(args: argparse.Namespace) -> int:
     if client.server_bound is True:
         capability = _agent_capability(args, task_id=args.task_id)
         result_id, response, streams = getattr(args, "result_id", None), None, {}
-        for part in ("stdout", "stderr", "final"):
+        dot_refresh = not getattr(args, "no_dot_refresh", False)
+        lookup_deadline = None
+        # JSON consumers expect the complete result even when --part is present.
+        parts = (args.part,) if args.part and not args.json else ("stdout", "stderr", "final")
+        for part in parts:
             offset, chunks = 0, []
             while True:
                 request = dict(task_id=args.task_id, part=part, offset=offset, **_all_mine(args))
                 if result_id:
                     request["result_id"] = result_id
+                if not dot_refresh:
+                    request["dot_refresh"] = False
                 page = client.call("family_result", request, capability=capability)
+                if _emit_compacted_result(page, args):
+                    return 0
                 result = page["result"]
                 text = result.get(part)
                 if (page.get("task_id") != args.task_id or page.get("offset") != offset
@@ -1613,6 +1783,13 @@ def command_agent_get(args: argparse.Namespace) -> int:
                         or len(text) > 262144 or (not text and not page["done"])
                         or not result.get("result_id") or (result_id and result_id != result["result_id"])):
                     raise AiLinkError("result stream does not match its saved generation")
+                if not result_id and page.get("dot_pending_lookup") and (dot_refresh or lookup_deadline is not None):
+                    if lookup_deadline is None:
+                        lookup_deadline = time.monotonic() + 30
+                    dot_refresh = False
+                    if time.monotonic() < lookup_deadline:
+                        time.sleep(1)
+                        continue
                 result_id, response = result["result_id"], page
                 chunks.append(text)
                 offset += len(text)
@@ -1624,7 +1801,16 @@ def command_agent_get(args: argparse.Namespace) -> int:
         response.pop("done")
     else:
         response = _agent_family_call(args, "family_result")
+        if _emit_compacted_result(response, args):
+            return 0
     result = response["result"]
+    if response.get("mode") == "dot":
+        if args.json:
+            emit(response, True, "")
+        else:
+            sys.stdout.write(result[args.part or "final"])
+            sys.stdout.flush()
+        return result["exit_code"]
     if args.part and not args.json:
         sys.stdout.write(str(result[args.part]))
         return 0
@@ -1643,15 +1829,11 @@ def command_agent_accept_result(args: argparse.Namespace) -> int:
 
 def command_agent_artifacts(args: argparse.Namespace) -> int:
     response = _agent_family_call(args, "family_artifacts")
-    emit(
-        response,
-        args.json,
-        "\n".join(
-            f"{item['path']}  {item['bytes']} bytes  {item['sha256']}"
-            for item in response["artifacts"]
-        )
-        or "no artifacts",
-    )
+    listing = "\n".join(
+        f"{item['path']}  {item['bytes']} bytes  {item['sha256']}"
+        for item in response["artifacts"]
+    ) or "no artifacts"
+    emit(response, args.json, f"result_id: {response['result_id']}\n{listing}")
     return 0
 
 
@@ -1787,7 +1969,9 @@ def command_answer(args: argparse.Namespace) -> int:
             "task_id": args.task_id, "question_id": args.question, "text": " ".join(args.text),
             **_all_mine(args)},
             capability=_agent_capability(args, task_id=args.task_id))
-        emit(value, args.json, _describe_remote(value["task"], agent=True))
+        all_mine = getattr(args, "all_mine", False)
+        record_question_marks((value["task"],), all_mine=all_mine)
+        emit(value, args.json, _describe_remote(value["task"], agent=True, all_mine=all_mine))
         return 0
     if getattr(args, "all_mine", False):
         raise UsageError("--all-mine requires a server-bound coordinator")
@@ -1825,16 +2009,20 @@ def command_cancel(args: argparse.Namespace) -> int:
 
 
 def command_cleanup_retry(args: argparse.Namespace) -> int:
+    salvage = args.group == "salvage"
     config = load_config()
     if config.agent is not None or config.control.get("backend") == "agent-only":
-        raise UsageError("cleanup-retry is an owner action; task safety checks cannot be waived by an agent")
+        raise UsageError(f"{args.group} is an owner action")
     client = build_owner_client()
     if client is not None:
         state = _owner_state(client, args.task_id)
-        value = _owner_json(client, "cleanup_retry", _owner_cas(state))
+        value = _owner_json(client, "salvage" if salvage else "cleanup_retry", _owner_cas(state))
     else:
-        value = build_engine(args).retry_terminal_cleanup(args.task_id).summary()
-    emit(value, args.json, f"cleanup queued for recheck: {args.task_id}; task not restarted")
+        engine = build_engine(args)
+        operation = engine.salvage_terminal_cleanup if salvage else engine.retry_terminal_cleanup
+        value = operation(args.task_id).summary()
+    message = "work queued for archival and cleanup" if salvage else "cleanup queued for recheck"
+    emit(value, args.json, f"{message}: {args.task_id}")
     return 0
 
 
@@ -2187,6 +2375,15 @@ def command_runner_status(args: argparse.Namespace, engine: Engine) -> int:
     """What the scheduler last reported, next to what the queue actually holds."""
     from .scheduler import RUNNER_STATUS_FRESH_SECONDS, read_status
 
+    if getattr(args, "authority_only", False):
+        # A health gate asks one question. Projecting the whole ledger for it
+        # took 80-120 s on a busy center and failed every deploy's warm-up.
+        authority = runner_status_authority(engine)
+        if getattr(args, "json", False):
+            print(json.dumps({"authority": authority}, ensure_ascii=False, sort_keys=True))
+        else:
+            print("authority available" if authority.get("available") else "authority unavailable")
+        return 0 if authority.get("available") else 1
     reported = read_status(engine.store.root)
     states = list(engine.snapshot().values())
     lanes = {
@@ -2313,6 +2510,28 @@ def command_runner_status(args: argparse.Namespace, engine: Engine) -> int:
         + terminal_transfer["automatic_redrive"]["telemetry_state"]
     )
     emit(payload, args.json, human, diagnostic=True)
+    return 0
+
+
+def command_compact_ledger(args: argparse.Namespace) -> int:
+    _, ledger, _ = _open_task_store(args, load_config())
+    if isinstance(ledger, ControlLedger):
+        raise UsageError("on the control host run controld.py --compact-ledger "
+                         "(add --execute to apply)")
+    stats = ledger.compact(execute=args.execute)
+    outcome = "disabled" if not stats["enabled"] else "applied" if stats["executed"] else "preview"
+    lines = [
+        f"{outcome}: {stats['compacted_tasks']} tasks, {stats['compacted_records']} records, "
+        f"{stats['bytes_before']} → {stats['bytes_after']} bytes"
+    ]
+    if stats["enabled"]:
+        lines.append(f"Historical nonstandard keys: {stats['legacy_idempotency_keys']}")
+        holds = stats["recovery_tasks"]
+        lines.append(f"Tasks retained for recovery: {len(holds)}")
+        for task_id, reason in holds.items():
+            detail = stats["summary_errors"].get(task_id)
+            lines.append(f"  {task_id}: {reason}" + (f" ({detail})" if detail else ""))
+    emit(stats, args.json, "\n".join(lines))
     return 0
 
 
@@ -3192,6 +3411,13 @@ def command_task(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+class IgnoredAgentOption(argparse.Action):
+    """Accept legacy invocations without forwarding owner policy to the agent."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"warning: {option_string} is ignored by agent-submit", file=sys.stderr)
+
+
 def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="stable machine-readable output")
     parser.add_argument("--state-dir", help=argparse.SUPPRESS)
@@ -3211,6 +3437,16 @@ def lane_argument(value: str) -> str:
 AGENT_NAMES = tuple(sorted({lane.target_agent for lane in LANES.values()}))
 
 
+def add_submit_model_selectors(parser: argparse.ArgumentParser) -> None:
+    from .node_contract import CLAUDE_MODELS
+
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument("--model", help="exact model ID")
+    for name, model in CLAUDE_MODELS.items():
+        models.add_argument(f"--{name}", dest="model", action="store_const", const=model,
+                            help=f"select {model} on a Claude node")
+
+
 def build_parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
         prog="marshal" if is_marshal() else "ai-link",
@@ -3220,6 +3456,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     submit = groups.add_parser("submit", help="prepare a task and accept it into a lane queue")
     submit.add_argument("--mode", required=True, choices=("ask", "review", "implement", "build"))
+    add_submit_model_selectors(submit)
     submit.add_argument(
         "--execution-profile",
         choices=PROFILES,
@@ -3232,8 +3469,9 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--repo", help="registered repository (inferred from the directory)")
     submit.add_argument("--target-host", help="registered host to run on (inferred)")
     submit.add_argument(
-        "--target-agent", choices=("claude", "codex", "grok", "worker")
+        "--target-agent", choices=TARGET_AGENTS
     )
+    submit.add_argument("--node-execution-profile", help="named isolation profile on a Linux node")
     submit.add_argument("--lane", type=lane_argument, metavar="LANE")
     submit.add_argument("--base-sha", required=True)
     prompt_group = submit.add_mutually_exclusive_group(required=True)
@@ -3325,7 +3563,11 @@ def build_parser() -> argparse.ArgumentParser:
         "agent-submit", help="managed-session exact descendant/root submission"
     )
     agent_submit.add_argument("--request-id")
-    agent_submit.add_argument("--mode", choices=("ask", "review", "implement"))
+    agent_submit.add_argument("--mode", choices=("ask", "review", "implement", "dot"))
+    agent_submit.add_argument("--dot-wait", type=int, help=argparse.SUPPRESS)
+    agent_submit.add_argument("--dot-reply-to", help=argparse.SUPPRESS)
+    agent_submit.add_argument("--dot-category", help=argparse.SUPPRESS)
+    add_submit_model_selectors(agent_submit)
     agent_submit.add_argument(
         "--execution-profile",
         choices=PROFILES,
@@ -3335,7 +3577,6 @@ def build_parser() -> argparse.ArgumentParser:
     agent_submit.add_argument("--source-host", help="registered source host (inferred from cwd)")
     agent_submit.add_argument("--target-host")
     agent_submit.add_argument("--target-agent", choices=("claude", "codex", "grok"))
-    agent_submit.add_argument("--lane", type=lane_argument, metavar="LANE")
     agent_submit.add_argument("--base-sha")
     agent_submit.add_argument("--source-branch")
     agent_prompt = agent_submit.add_mutually_exclusive_group()
@@ -3345,13 +3586,11 @@ def build_parser() -> argparse.ArgumentParser:
     agent_submit.add_argument("--parent")
     agent_submit.add_argument("--scope", action="append")
     agent_submit.add_argument("--dedupe-key")
-    agent_submit.add_argument("--memory", choices=("clean", "project_readonly"))
-    agent_submit.add_argument("--provider-policy", choices=("wait", "fallback", "ask"))
-    agent_submit.add_argument("--fallback-lane", action="append", type=lane_argument, metavar="LANE")
-    agent_submit.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
-    agent_submit.add_argument("--actor", choices=("claude", "codex", "grok"))
     agent_submit.add_argument("--task-id", help=argparse.SUPPRESS)
     agent_submit.add_argument("--capability", help=argparse.SUPPRESS)
+    for option in ("--lane", "--memory", "--provider-policy", "--fallback-lane", "--max-attempts", "--actor"):
+        agent_submit.add_argument(option, action=IgnoredAgentOption, default=argparse.SUPPRESS,
+                                  help=argparse.SUPPRESS)
     add_common(agent_submit)
 
     agent_children = groups.add_parser(
@@ -3392,6 +3631,9 @@ def build_parser() -> argparse.ArgumentParser:
         command = groups.add_parser(name, help="send or inspect task clarifications")
         command.add_argument("task_id")
         command.add_argument("--capability", help=argparse.SUPPRESS)
+        if name == "agent-messages":
+            command.add_argument("--all-mine", action="store_true",
+                                 help="read across your own coordinator sessions")
         if name.endswith("tell"):
             command.add_argument("text", nargs="?")
             command.add_argument("--file")
@@ -3403,11 +3645,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(agent_rescue)
 
     agent_get = groups.add_parser(
-        "agent-get", help="read a persisted result in this managed family"
+        "agent-get", help="read a family result or check for a late Dot reply"
     )
     agent_get.add_argument("task_id")
     agent_get.add_argument("--result-id")
     agent_get.add_argument("--part", choices=("stdout", "stderr", "final"))
+    agent_get.add_argument("--no-dot-refresh", action="store_true", help=argparse.SUPPRESS)
     agent_get.add_argument("--capability", help=argparse.SUPPRESS)
     add_common(agent_get)
 
@@ -3441,7 +3684,10 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--all-mine", action="store_true",
                              help="operate across your own coordinator sessions")
 
-    add_common(groups.add_parser("stuck", help="show stalled tasks, leases, slots and drained nodes"))
+    stuck = groups.add_parser("stuck", help="show stalled tasks, leases, slots and drained nodes")
+    stuck.add_argument("--all-mine", action="store_true",
+                       help="show your tasks across your own coordinator sessions")
+    add_common(stuck)
 
     receipt = groups.add_parser("receipt", help="inspect a durable owner request receipt")
     receipt.add_argument("request_id")
@@ -3473,6 +3719,9 @@ def build_parser() -> argparse.ArgumentParser:
     retry.add_argument("--priority", type=int, default=DEFAULT_PRIORITY)
     add_common(retry)
 
+    salvage = groups.add_parser("salvage", help="owner: archive preserved macOS work for one day before cleanup")
+    salvage.add_argument("task_id")
+    add_common(salvage)
     cleanup_retry = groups.add_parser("cleanup-retry", help="owner: recheck blocked cleanup without restarting the task")
     cleanup_retry.add_argument("task_id")
     add_common(cleanup_retry)
@@ -3484,9 +3733,12 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("task_id")
     add_common(plan)
 
-    run = groups.add_parser("run", help="claim if queued, then execute one attempt")
+    run_help = ("submit a Codex task by text or run one attempt by task ID"
+                if is_marshal() else "claim if queued, then execute one attempt")
+    run = groups.add_parser("run", help=run_help, description=run_help)
     if is_marshal():
-        run.epilog = 'To submit a Codex task, use: marshal run [--sol] "TASK" --scope PATH'
+        run.usage = '%(prog)s [--sol] "TASK" --scope PATH\n       %(prog)s task_id [--executor EXECUTOR] [--json]'
+        run.epilog = 'Submit with marshal run [--sol] "TASK" --scope PATH. Select a family with --<family> or an exact ID with --model ID.'
     run.add_argument("task_id")
     run.add_argument("--executor", choices=EXECUTORS, default="plan")
     add_common(run)
@@ -3511,6 +3763,11 @@ def build_parser() -> argparse.ArgumentParser:
     status_command = runner_commands.add_parser(
         "status", help="what the scheduler reports, next to what the queue holds"
     )
+    status_command.add_argument(
+        "--authority-only", dest="authority_only", action="store_true",
+        help="answer only whether the control authority is available; skips the "
+             "full ledger projection the queue counts need",
+    )
     add_common(status_command)
     reap = runner_commands.add_parser("reap")
     add_common(reap)
@@ -3518,6 +3775,12 @@ def build_parser() -> argparse.ArgumentParser:
         "lanes", help="check served-lanes.json and show what `serve` would serve"
     )
     add_common(runner_lanes)
+
+    compact = groups.add_parser("compact-ledger", help="compact terminal tasks older than seven days")
+    mode = compact.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="replace the local journal")
+    mode.add_argument("--dry-run", action="store_true", help="report changes only (default)")
+    add_common(compact)
 
     verify = groups.add_parser("verify", help="verify the whole ledger chain")
     add_common(verify)
@@ -3530,7 +3793,13 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(lanes)
 
     node = groups.add_parser(
-        "node", help="node lifecycle: list, drain, relocate, enroll, revoke"
+        "node", help="node lifecycle: list, drain, relocate, enroll, revoke",
+        epilog="On the coordinator, use marshal node claude-token NODE to set a credential "
+               "or marshal node claude-login NODE to sign in interactively. "
+               "Use marshal node codex-login NODE for Codex device sign-in. "
+               "Use marshal node status NAME for Linux executor sweep results. "
+               "Use marshal node allow-agents NODE or marshal node deny-agents NODE "
+               "to manage domestic standing access to an enrolled Claude node.",
     )
     node_commands = node.add_subparsers(dest="node_command", required=True)
     for name, help_text in (
@@ -3692,10 +3961,12 @@ DISPATCH = {
     "cancel": command_cancel,
     "retry": command_retry,
     "cleanup-retry": command_cleanup_retry,
+    "salvage": command_cleanup_retry,
     "plan": command_plan,
     "run": command_run,
     "runner": command_runner,
     "verify": command_verify,
+    "compact-ledger": command_compact_ledger,
     "preflight": command_preflight,
     "intent": command_intent,
     "lanes": command_lanes,

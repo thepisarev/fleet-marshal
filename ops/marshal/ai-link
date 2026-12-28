@@ -35,8 +35,20 @@ try:
     # group; owner/runner commands materialize only the fresh raw-client group.
     # A provider is assigned neither raw group by the installer.
     command = sys.argv[1] if len(sys.argv) > 1 else ""
+    family_command = command.startswith("agent-")
+    if command == "stuck":
+        from .config import load_config
+        from .errors import AiLinkError
+
+        try:
+            config = load_config()
+        except AiLinkError as error:
+            label = "ai-link" if "--json" in sys.argv[1:] else "Fleet Marshal"
+            print(f"{label}: {error}", file=sys.stderr)
+            raise SystemExit(error.exit_code) from error
+        family_command = config.owner is None and config.agent is not None
     refresh_assigned_group(
-        "ai-link-agent" if command.startswith("agent-") else "ai-link-control-client",
+        "ai-link-agent" if family_command else "ai-link-control-client",
         Path(__file__),
     )
 except (OSError, ValueError) as error:

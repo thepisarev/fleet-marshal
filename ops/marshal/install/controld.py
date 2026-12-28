@@ -100,11 +100,15 @@ _LOCK_OPERATION = threading.local()
 _CONTROL_OPERATIONS = frozenset({
     "ping", "head", "read", "refusals", "reserve", "release", "append",
     "node_mutate", "kz_begin", "kz_bind", "kz_release", "remote_mint",
-    "remote_admit", "agent_mint", "agent_admission_claim",
+    "remote_admit", "pro_service_digest", "agent_mint", "agent_admission_claim",
     "agent_admission_complete", "agent_admission_refuse", "agent_admission_defer",
 })
 
 
+_FAMILY_READ_OPERATIONS = frozenset({
+    "children", "family_status", "family_result", "family_artifacts",
+    "family_artifact", "family_messages",
+})
 # Request keys that narrow a family task listing; the last one is a flag.
 _FAMILY_LIST_FILTERS = ("search", "prefix", "dedupe_key", "request_id", "repo", "submitted_by_caller")
 
@@ -169,30 +173,38 @@ try:
         AiLinkError, ConflictError, ForbiddenError, UnavailableError,
     )
     from fleet_marshal.owner_protocol import REQUEST_ID_RE as OWNER_REQUEST_ID_RE
+    from fleet_marshal.question_notice import open_questions
     from fleet_marshal.events import EVENT_SPECS, TERMINAL_STATES
+    from fleet_marshal.ledger import validate_idempotency_key, validate_record_shape
     from fleet_marshal.broker import ControlBackend, ControlLedger, expected_state
+    from fleet_marshal.compaction import SEGMENT_EVENTS, RETAINED, original_record
+    from fleet_marshal.control_compaction import (
+        ADMISSION_SCHEMA, RETRY_SCHEMA, compact_control, retry_digest, verified_records,
+    )
     from fleet_marshal.retention import retention_enabled
-    from fleet_marshal.engine import Engine, FAILED_TASK_RETENTION, admission_failure_detail
+    from fleet_marshal.engine import Engine, admission_failure_detail
     from fleet_marshal.lanes import LANES, lane_for, resolve_lane
     from fleet_marshal.roles import authorize, load_role_map, permissive_role_map
     from fleet_marshal.resultfile import execution_result_channel, kz_result_channel
-    from fleet_marshal.registry import load_registry
+    from fleet_marshal.registry import LiveRegistry
     from fleet_marshal.kz_capability import (
         execution_paths,
         kz_result_generation,
         validate_request,
     )
     from fleet_marshal.remote_capability import mint as mint_remote_capability
+    from fleet_marshal.remote_capability import expected_remote_request, require_pro_service_replay
     from fleet_marshal.remote_capability import token_claims as remote_token_claims
     from fleet_marshal.remote_capability import validate_mint_request
+    from fleet_marshal.topology import recorded_kind
     from fleet_marshal.execution_routes import LEGACY_ENDPOINTS
     from fleet_marshal.config import load_question_ttl
-    from fleet_marshal.state import apply_event, extend_projection, lane_busy, project, terminal_cleanup_binding
+    from fleet_marshal.state import apply_event, extend_projection, has_result, lane_busy, project
     from fleet_marshal.delegation import overlapping_implementations, with_scope_diagnostics, remote_quota_full, origin_principal
     from fleet_marshal.evidence import run as run_evidence
     from fleet_marshal.investigator import profile_for
     from fleet_marshal.util import TASK_ID_RE, canonical_json, hash_object, new_event_id, new_task_id, now_iso, result_link_sha256, sha256
-    from fleet_marshal.util import check_choice, check_int, check_text, parse_iso, sha256_text
+    from fleet_marshal.util import check_choice, check_int, check_name, check_text, parse_iso, sha256_text
     from fleet_marshal.implement_brief import implement_spec_path, validate_implement_prompt
     from fleet_marshal.util import relative_path_entry
     from fleet_marshal.util import READ_ONLY_MODES, CONTROL_PROJECTION_VERSION
@@ -201,13 +213,16 @@ try:
     from fleet_marshal.gitpreflight import SubprocessGit, run_preflight
     from fleet_marshal.naming import task_branch, task_worktree
     from fleet_marshal.providers import default_provider_policy
-    from fleet_marshal.agent_protocol import parse_request as parse_agent_request
+    from fleet_marshal.agent_protocol import ATTEMPT_RESULT, ATTEMPTS_SHADOW, parse_request as parse_agent_request
+    from fleet_marshal.pushed_results import DIRECTORY as PUSHED_RESULTS, PushedResultInbox
+    from fleet_marshal.shadow_reports import ShadowReports
     from fleet_marshal.agent_capability import (
         claims_for_state as agent_claims_for_state,
         claims_for_standing_submitter as agent_claims_for_standing_submitter,
         managed_provider_identity,
         load_key as load_agent_capability_key,
         mint as mint_agent_capability,
+        renew_compact_standing_claims,
         verify as verify_agent_capability,
         verify_for_cancellation_replay as verify_agent_capability_for_cancellation_replay,
         verify_for_renewal as verify_agent_capability_for_renewal,
@@ -216,7 +231,10 @@ try:
         POLICY_ID as DELEGATION_POLICY_ID,
         MAX_DESCENDANTS,
         assert_family_access,
+        claude_effect_route,
+        delegated_claude_node,
         family_members,
+        grant_value,
         inherited_authority_active,
         normalize_scope,
         prompt_expands_authority,
@@ -380,6 +398,19 @@ CREATE TABLE IF NOT EXISTS agent_capabilities (
     PRIMARY KEY (task_id, attempt, purpose, principal)
 );
 
+-- One lost-reply receipt per relay binding. Only the current token remains
+-- stored, and only in agent_capabilities. An older writer can ignore this
+-- table safely because a different successor invalidates the receipt.
+CREATE TABLE IF NOT EXISTS agent_relay_renewals (
+    task_id           TEXT NOT NULL,
+    attempt           INTEGER NOT NULL,
+    purpose           TEXT NOT NULL,
+    principal         TEXT NOT NULL,
+    previous_sha256   TEXT NOT NULL,
+    successor_sha256  TEXT NOT NULL,
+    PRIMARY KEY (task_id, attempt, purpose, principal)
+);
+
 CREATE TABLE IF NOT EXISTS family_dedupe (
     authority_key   TEXT NOT NULL,
     parent_task_id  TEXT NOT NULL,
@@ -478,12 +509,14 @@ class ControlDeployment:
         relay_account: str = "ai-link-agent",
         linux_hosts: Iterable[str] | None = None,
         named_mac_hosts: Iterable[str] = (),
+        node_agent_keys: Iterable[str] = (),
     ) -> None:
         self.coordinator_host = coordinator_host
         self.mac_host = mac_host
         self.linux_host = linux_host
         self.linux_hosts = frozenset((linux_host,) if linux_hosts is None else linux_hosts)
         self.named_mac_hosts = frozenset(named_mac_hosts)
+        self.node_agent_keys = frozenset(node_agent_keys)
         self.hosts = self.linux_hosts | self.named_mac_hosts | {coordinator_host, mac_host}
         self.mac_lane = lane_for("codex", mac_host)
         self.standing_principal = f"claude@{coordinator_host}"
@@ -538,6 +571,7 @@ def load_deployment_profile(path: Path) -> ControlDeployment:
             raise ValueError("coordinator profile requires distinct, valid host and account IDs")
     if any(value[key] == "root" for key in account_fields):
         raise ValueError("the root UID cannot be a family account")
+    from fleet_marshal.node_contract import NODE_AGENTS
     from fleet_marshal.linux_node_catalog import LEGACY_HOST, catalog_installed, load_linux_nodes
 
     # Non-public profiles still use their configured Linux-role transport.
@@ -549,6 +583,8 @@ def load_deployment_profile(path: Path) -> ControlDeployment:
     return ControlDeployment(
         **{field: value[field] for field in host_fields | account_fields},
         linux_hosts=linux_hosts if linux_hosts or catalog_installed() else None,
+        node_agent_keys={route.lane_id for node in nodes.values() for route in node.routes.values()
+                         if route.agent != "codex" and route.agent in NODE_AGENTS and node.platform == "linux"},
         named_mac_hosts={name for name, node in nodes.items() if node.serves_macos_codex},
     )
 
@@ -658,7 +694,9 @@ class ControlStore:
         self._head_count_cache = None
         self._event_insert_generation = 0
         self._transport_report = None
-        self.connection = sqlite3.connect(str(self.path), check_same_thread=False)
+        self.shadow_reports = ShadowReports(self.path.parent / "shadow-attempts", self, LOGGER)
+        self.pushed_results = PushedResultInbox(self.path.parent / PUSHED_RESULTS, self, LOGGER)
+        self.connection = sqlite3.connect(str(self.path), timeout=30, check_same_thread=False)
         try:
             self._checked_projection_version()
         except ValueError:
@@ -680,8 +718,15 @@ class ControlStore:
                 self.connection.execute(_EVENT_LOOKUP_INDEX)
                 for statement in _SESSION_LOOKUP_INDEXES:
                     self.connection.execute(statement)
-                if version < CONTROL_PROJECTION_VERSION:
-                    self.connection.execute(f"PRAGMA user_version={CONTROL_PROJECTION_VERSION}")
+                self.connection.execute(RETRY_SCHEMA)
+                self.connection.execute(ADMISSION_SCHEMA)
+                self.connection.execute(
+                    "CREATE INDEX IF NOT EXISTS retained_admissions_actor"
+                    " ON retained_admissions(event,peer_uid,peer_role,task_id)"
+                )
+                # The compactor publishes the segment format version atomically with its rows.
+                if version < 3:
+                    self.connection.execute("PRAGMA user_version=3")
         finally:
             os.chmod(self.path, 0o600)
 
@@ -970,7 +1015,9 @@ class ControlStore:
             try:
                 anchor = next(records, None)
                 if anchor is not None and (anchor["seq"], anchor["record_sha256"]) == old_head:
-                    states = extend_projection(cached[1], records)
+                    states = extend_projection(cached[1], verified_records(
+                        records, expected=old_head[0] + 1, previous=old_head[1],
+                    ))
             finally:
                 records.close()
         if states is None:
@@ -979,7 +1026,7 @@ class ControlStore:
             cached = None
             records = self._records_unlocked(stream=True)
             try:
-                states = project(records)
+                states = project(verified_records(records))
             finally:
                 records.close()
         # A different connection may commit between the head probe and SELECT.
@@ -1052,20 +1099,23 @@ class ControlStore:
             cached = self._head_count_cache
             if cached is not None and cached[0] == key:
                 seq, head_sha256 = key[1] or (0, "0" * 64)
-                count = cached[1]
+                count, segment = cached[1:]
             else:
                 # Read count and head in the same SQLite snapshot even when
                 # a different connection can write outside self.lock.
-                count, seq, head_sha256 = self.connection.execute(
-                    "SELECT (SELECT COUNT(*) FROM events), seq, record_sha256"
+                count, seq, head_sha256, segment = self.connection.execute(
+                    "SELECT (SELECT COUNT(*) FROM events), seq, record_sha256,"
+                    " (SELECT CASE WHEN event='ledger_checkpoint' THEN record_sha256 END"
+                    "  FROM events ORDER BY seq LIMIT 1)"
                     " FROM (SELECT 1)"
                     " LEFT JOIN (SELECT seq, record_sha256 FROM events ORDER BY seq DESC LIMIT 1)"
                     " ON TRUE"
                 ).fetchone()
                 if key == self._projection_key_unlocked():
-                    self._head_count_cache = (key, count)
+                    self._head_count_cache = (key, count, segment)
         return {
             "records": count,
+            **({"segment_sha256": segment} if segment else {}),
             "seq": seq if seq is not None else 0,
             "head_sha256": head_sha256 if head_sha256 is not None else "0" * 64,
         }
@@ -1150,7 +1200,12 @@ class ControlStore:
             authority = load_authority()
             if authority is not None:
                 claims.update(authority.claims())
-            key = remote_keys.get(claims["host"])
+            key_id = claims["host"]
+            pair = f"{key_id}-{claims['provider']}"
+            if (pair in self.deployment.node_agent_keys and
+                    claims.get("endpoint") == f"{pair}-ssh"):
+                key_id = pair
+            key = remote_keys.get(key_id)
             if key is None:
                 raise ValueError("the remote host has no capability key")
             token = mint_remote_capability(claims, key)
@@ -1177,6 +1232,27 @@ class ControlStore:
                 ),
             )
             return token
+
+    def pro_service_digest(self, request: dict[str, Any], registry) -> str:
+        """Expose only the launch identity needed for a new service capability."""
+        if (set(request) != {"task_id", "attempt", "verb"}
+                or type(request["attempt"]) is not int):
+            raise ForbiddenError("malformed Pro service replay request")
+        with self.lock:
+            state = self.agent_state(str(request["task_id"]))
+            if (state is None or state.attempt != request["attempt"]
+                    or not recorded_kind(state.lane, state.route_binding).codex_on_darwin()):
+                raise ForbiddenError("Pro service replay has no exact ledger attempt")
+            verb = request["verb"]
+            require_pro_service_replay(state, verb)
+            # The stored bytes contribute to the historical launch SHA. The
+            # pending ledger operation is the authority for the new SSHSIG.
+            capability = (None if verb == "cleanup" and state.cleanup_launch_sha256
+                          else self._managed_remote_agent_capability(state))
+            expected = expected_remote_request(
+                state, registry, verb, self.topology, managed_agent_capability=capability,
+            )
+            return expected["operands"][3]
 
     def _agent_admission_remote_claims(
         self, request: dict[str, Any], registry
@@ -1289,7 +1365,15 @@ class ControlStore:
                 if not isinstance(row[4], str) or len(row[4]) != 64:
                     raise RuntimeError("remote admission receipt is corrupt")
                 self._assert_binding_current(json.loads(row[6] or "{}"))
-                if "expire_attempts" not in stored_claims:
+                # Cleanup can name an unclaimed Linux attempt number that
+                # will be reused after retry. Recheck the terminal binding.
+                service_replay = (
+                    stored_claims["verb"] == "cleanup"
+                    or (stored_claims["verb"] == "cancel"
+                        and recorded_kind(stored_claims.get("lane", ""), stored_claims).codex_on_darwin())
+                )
+                if (not service_replay and "expire_attempts" not in stored_claims
+                        and "salvage" not in stored_claims):
                     return {"ok": True, "action": "retry", "receipt": row[4]}
 
             state = self.agent_state(str(request["task_id"]))
@@ -1307,6 +1391,10 @@ class ControlStore:
                 )
             if stored_claims.get("expire_attempts") != authoritative.get("expire_attempts"):
                 raise ValueError("remote attempt expiry was revoked by authoritative state")
+            if stored_claims.get("discard_work") != authoritative.get("discard_work"):
+                raise ValueError("remote work discard was revoked by authoritative state")
+            if stored_claims.get("salvage") != authoritative.get("salvage"):
+                raise ValueError("remote salvage was revoked by authoritative state")
             for field, value in authoritative.items():
                 if stored_claims.get(field) != value:
                     raise ValueError(
@@ -1338,7 +1426,8 @@ class ControlStore:
         # attempt exists, so there cannot be a managed-family launch token yet.
         # Only execution-bound verbs hash the token-bearing macOS node payload.
         managed_capability = None
-        if request.get("verb") not in {"preflight", "import-base", "export-base"}:
+        if (state.packet.get("mode") != "dot" and request.get("verb") not in {"preflight", "import-base", "export-base"}
+                and not (request.get("verb") == "cleanup" and state.cleanup_launch_sha256)):
             managed_capability = self._managed_remote_agent_capability(state)
         if BINDING_CLAIM_KEYS is None:  # pragma: no cover - mismatched install
             claims = validate_mint_request(
@@ -1380,8 +1469,8 @@ class ControlStore:
         row = self.connection.execute(
             "SELECT token, token_sha256 FROM agent_capabilities"
             " WHERE task_id=? AND attempt=? AND purpose='managed-provider'"
-            " AND principal=?",
-            (state.task_id, state.attempt, self.deployment.relay_principal),
+            " AND principal=? AND packet_sha256=?",
+            (state.task_id, state.attempt, self.deployment.relay_principal, state.packet_sha256),
         ).fetchone()
         if row is None:
             raise ValueError("managed macOS node start has no authority-held agent capability")
@@ -2400,7 +2489,7 @@ class ControlStore:
 
     def manual_claims_for_peer(
         self, peer_pid: int, peer_uid: int, *, principal: str, recovery_read: bool = False,
-        target_task_id: str | None = None,
+        target_task_id: str | None = None, recovery_rescue: bool = False,
     ) -> dict[str, Any] | None:
         """Resolve the requested family, or the cgroup's sole repository default."""
         if target_task_id is not None and not isinstance(target_task_id, str):
@@ -2447,17 +2536,17 @@ class ControlStore:
             state = copy.deepcopy(state)
         if state is None:
             return None
-        if state.status in {"cancelled", "cancelling"}:
+        if not state.compacted and state.status in {"cancelled", "cancelling"}:
             # Server-local read context only: never mint a bearer or authorize
             # submission/answer/tell from a cancelled root. The original exact
             # cgroup may still inspect and retrieve its already preserved work.
-            return {"task_id": state.task_id} if recovery_read else None
+            return {"task_id": state.task_id} if recovery_read or recovery_rescue else None
         return agent_claims_for_standing_submitter(
             state,
             session_nonce=sha256(
                 f"manual:{peer_uid}:{principal}:{cgroup}".encode("utf-8")
             ),
-            ttl_seconds=60,
+            ttl_seconds=60, read_only=recovery_read,
         )
 
     def manual_namespace_for_peer(
@@ -2480,17 +2569,33 @@ class ControlStore:
             or f"{packet.get('source_agent')}@{packet.get('source_host')}" != principal
         ):
             return False
+        if packet.get("mode") == "dot":
+            row = self.connection.execute(
+                "SELECT peer_uid,peer_role FROM events WHERE task_id=? AND event='task_prepared'",
+                (task_id,),
+            ).fetchone()
+            if row is None or int(row[0]) != peer_uid or row[1] != "family-authority":
+                return False
+            if namespace is None:
+                return True
+            return self.connection.execute(
+                "SELECT 1 FROM family_dedupe WHERE authority_key=?"
+                " AND parent_task_id='root' AND principal=? AND task_id=?",
+                (f"standing:{principal}:{packet['repo']}:{namespace}", principal, task_id),
+            ).fetchone() is not None
         rows = self.connection.execute(
-            "SELECT idempotency_key,peer_uid,peer_role,payload FROM events"
+            "SELECT idempotency_key,peer_uid,peer_role,json_extract(payload, '$.request_id') FROM events"
+            " WHERE task_id=? AND event='task_inherited_authorized'"
+            " UNION ALL SELECT idempotency_key,peer_uid,peer_role,request_id FROM retained_admissions"
             " WHERE task_id=? AND event='task_inherited_authorized'",
-            (task_id,),
+            (task_id, task_id),
         ).fetchall()
         if len(rows) != 1:
             return False
         row = rows[0]
         if int(row[1]) != peer_uid or row[2] != "family-authority":
             return False
-        request_id = json.loads(row[3]).get("request_id")
+        request_id = row[3]
         if not isinstance(request_id, str):
             return False
         request_key = (sha256((namespace + ":" + request_id).encode("utf-8"))[:32]
@@ -2501,8 +2606,10 @@ class ControlStore:
             return False
         prepared = self.connection.execute(
             "SELECT peer_uid,peer_role FROM events WHERE task_id=? AND event='task_prepared'"
-            " AND idempotency_key=?",
-            (task_id, f"agent-prepare:{request_key}"),
+            " AND idempotency_key=?"
+            " UNION ALL SELECT peer_uid,peer_role FROM retained_admissions"
+            " WHERE task_id=? AND event='task_prepared' AND idempotency_key=?",
+            (task_id, f"agent-prepare:{request_key}", task_id, f"agent-prepare:{request_key}"),
         ).fetchone()
         return (
             prepared is not None and int(prepared[0]) == peer_uid
@@ -2512,7 +2619,9 @@ class ControlStore:
     def _inherited_tasks_for_peer_unlocked(self, peer_uid: int) -> set[str]:
         return {row[0] for row in self.connection.execute(
             "SELECT DISTINCT task_id FROM events WHERE event='task_inherited_authorized'"
-            " AND peer_uid=? AND peer_role='family-authority'", (peer_uid,),
+            " AND peer_uid=? AND peer_role='family-authority'"
+            " UNION ALL SELECT task_id FROM retained_admissions WHERE event='task_inherited_authorized'"
+            " AND peer_uid=? AND peer_role='family-authority'", (peer_uid, peer_uid),
         )}
 
     def _pending_admission_exists(self, task_id: str) -> bool:
@@ -2553,13 +2662,20 @@ class ControlStore:
                     (task_id,),
                 ).fetchone()
                 if "request_id" in filters:
-                    ids = {json.loads(row[0]).get("request_id") for row in self.connection.execute(
-                        "SELECT payload FROM events WHERE task_id=? AND event='task_inherited_authorized'",
-                        (task_id,),
+                    ids = {row[0] for row in self.connection.execute(
+                        "SELECT json_extract(payload, '$.request_id') FROM events"
+                        " WHERE task_id=? AND event='task_inherited_authorized'"
+                        " UNION ALL SELECT request_id FROM retained_admissions"
+                        " WHERE task_id=? AND event='task_inherited_authorized'",
+                        (task_id, task_id),
                     ).fetchall()}
                     if pending is not None:
                         ids.add(pending[1])
-                    if filters["request_id"] not in ids:
+                    candidate = states.get(task_id)
+                    dot_match = (candidate is not None and candidate.mode == "dot"
+                                 and candidate.packet.get("dot_request_sha256")
+                                 == sha256_text(filters["request_id"]))
+                    if filters["request_id"] not in ids and not dot_match:
                         continue
                 state = states.get(task_id)
                 packet = state.packet if state else json.loads(pending[0]) if pending else {}
@@ -2602,15 +2718,15 @@ class ControlStore:
         if not isinstance(namespace, str) or "capability" in frame:
             raise ForbiddenError("remote family request needs its gateway namespace, not a bearer")
         operation, request = frame["op"], dict(frame["request"])
-        read_operations = {"children", "family_status", "family_result", "family_artifacts",
-                           "family_artifact", "family_messages", "family_rescue"}
-        permitted = read_operations | {"ping", "submit_prepared", "family_cancel", "family_tell",
-                                       "family_interrupt", "family_answer", "family_accept_result"}
+        permitted = _FAMILY_READ_OPERATIONS | {
+            "family_rescue", "ping", "submit_prepared", "family_cancel", "family_tell",
+            "family_interrupt", "family_answer", "family_accept_result",
+        }
         if operation not in permitted:
             raise ForbiddenError("remote requester cannot act as a provider or owner")
         all_mine = request.pop("all_mine", False)
         if type(all_mine) is not bool or (
-            all_mine and operation not in (read_operations - {"family_rescue"}) | {"family_cancel", "family_answer"}
+            all_mine and operation not in _FAMILY_READ_OPERATIONS | {"family_cancel", "family_answer"}
         ):
             raise ForbiddenError("all-mine permits only explicit reads, answers and cancellation")
         ownership_namespace = None if all_mine else namespace
@@ -2685,9 +2801,18 @@ class ControlStore:
             for summary in summaries:
                 item_size = len(json.dumps(summary, ensure_ascii=True).encode())
                 if item_size > 2 * 1024 * 1024:
+                    # Keep current questions when unrelated history takes the
+                    # summary over the discovery budget.
+                    questions = open_questions(summary)
+                    last_seq = summary.get("last_seq")
                     summary = {"task_id": summary["task_id"], "status": summary.get("status"),
                                "summary_truncated": True}
                     item_size = len(json.dumps(summary).encode())
+                    if questions:
+                        with_questions = {**summary, "questions": questions, "last_seq": last_seq}
+                        question_size = len(json.dumps(with_questions).encode())
+                        if question_size <= 2 * 1024 * 1024:
+                            summary, item_size = with_questions, question_size
                 if page and (len(page) >= 100 or size + item_size > 2 * 1024 * 1024):
                     more = True
                     break
@@ -2742,10 +2867,14 @@ class ControlStore:
                 state = owned_root(state)
                 if state is None:
                     raise ForbiddenError("task is outside this remote session; use --all-mine to find tasks from other sessions")
-                if state.status in {"cancelled", "cancelling"} and operation in read_operations | {"family_cancel"}:
+                if (not state.compacted and state.status in {"cancelled", "cancelling"}
+                        and operation in _FAMILY_READ_OPERATIONS | {"family_cancel", "family_rescue"}):
                     claims = {"task_id": state.task_id, "purpose": "standing-submitter"}
                 else:
-                    claims = agent_claims_for_standing_submitter(state, session_nonce=namespace, ttl_seconds=60)
+                    claims = agent_claims_for_standing_submitter(
+                        state, session_nonce=namespace, ttl_seconds=60,
+                        read_only=operation in _FAMILY_READ_OPERATIONS,
+                    )
             if operation == "children":
                 anchor = str(request.get("task_id") or claims["task_id"])
                 if not _in_family(states, claims["task_id"], anchor):
@@ -2787,7 +2916,7 @@ class ControlStore:
             return self.agent_family_accept_result(request, claims, peer_uid=peer_uid)
         if operation == "family_rescue":
             return self.agent_family_rescue(request, claims, peer_uid=peer_uid)
-        return self.agent_family_read(operation, request, claims)
+        return self.agent_family_read(operation, request, claims, peer_uid=peer_uid)
 
     def manual_family_list(self, peer_pid, peer_uid, *, principal, request):
         """Discover this process session's roots without changing its binding."""
@@ -2879,7 +3008,7 @@ class ControlStore:
                 )
                 if operation != "family_status":
                     if response["admission_pending"]:
-                        raise ForbiddenError("task is preflighting; no persisted result")
+                        raise UnavailableError("task is preflighting; no persisted result")
                     raise ForbiddenError(
                         "task source admission was refused; no persisted result: "
                         + str(response.get("refusal") or "source admission refused")
@@ -2889,17 +3018,10 @@ class ControlStore:
                     else "server_bound_refused"
                 ] = True
                 return response
-            prepared = self.connection.execute(
-                "SELECT payload FROM events WHERE task_id=? AND event='task_prepared'",
-                (task_id,),
-            ).fetchall()
-            if len(prepared) != 1:
-                return None
-            packet = json.loads(prepared[0][0]).get("packet")
+            state = self._projection_unlocked().get(task_id)
             if (
-                not isinstance(packet, dict) or packet.get("task_id") != task_id
-                or not self._manual_root_owned_unlocked(
-                    task_id, packet, peer_uid, principal, namespace
+                state is None or not self._manual_root_owned_unlocked(
+                    state.task_id, state.packet, peer_uid, principal, namespace
                 )
             ):
                 return None
@@ -2918,7 +3040,7 @@ class ControlStore:
                 )
                 if claims is None:
                     raise ForbiddenError("attested standing root has no manual binding")
-        return self.agent_family_read(operation, request, claims)
+        return self.agent_family_read(operation, request, claims, peer_uid=peer_uid)
 
     def _manual_owns_standing_root(self, state, peer_uid, principal, namespace):
         return self.connection.execute(
@@ -3171,6 +3293,92 @@ class ControlStore:
                 )),
             )
 
+    def _named_claude_lane(self, host: str, mode: str):
+        from fleet_marshal.node_execution_profiles import linux_profile_route
+
+        lane = lane_for("claude", host)
+        if lane not in self.deployment.node_agent_keys or self.topology is None:
+            raise ForbiddenError(f"Claude node {host} must be enrolled")
+        topology = self.topology.live()
+        kind = topology.kind(lane)
+        if (not any(node.authorized for node in topology.lane_nodes(lane))
+                or not linux_profile_route(kind, "claude", mode) or not kind.remote_codex()):
+            raise ForbiddenError(f"Claude node {host} must be active and serve {mode}")
+        return resolve_lane(lane, "claude", host, topology.lanes)
+
+    def _standing_claude_nodes(self) -> dict[str, bool]:
+        from fleet_marshal.agent_node_grants import load_policy
+        from fleet_marshal.node_execution_profiles import linux_profile_route
+
+        if self.topology is None or not self.deployment.node_agent_keys:
+            return {}
+        try:
+            policy = load_policy()
+        except (AiLinkError, OSError, ValueError) as error:
+            LOGGER.warning("Agent node grants unavailable: %s", error)
+            return {}
+        allowed = {}
+        if not any(entry["allow"] for entry in policy.values()):
+            return allowed
+        topology = self.topology.live()
+        for host, entry in policy.items():
+            lane = lane_for("claude", host)
+            if (not entry["allow"] or host in {self.deployment.coordinator_host, "local"}
+                    or lane not in self.deployment.node_agent_keys):
+                continue
+            kind = topology.kind(lane)
+            active_ids = {node.node_id for node in topology.lane_nodes(lane) if node.authorized}
+            if (kind.remote_codex() and linux_profile_route(kind, "claude", "review")
+                    and active_ids == {entry["node_id"]}):
+                allowed[host] = entry["write"] and linux_profile_route(kind, "claude", "implement")
+        return allowed
+
+    def _standing_claude_profile(self, host: str) -> str:
+        """The owner-granted node execution profile for agent tasks on this node."""
+        from fleet_marshal.agent_node_grants import DEFAULT_PROFILE, grant_profile, load_policy
+
+        try:
+            entry = load_policy().get(host)
+        except (AiLinkError, OSError, ValueError):
+            return DEFAULT_PROFILE
+        return grant_profile(entry) if entry and entry["allow"] else DEFAULT_PROFILE
+
+    def _standing_claude_refusal(self, packet, states, *, standing_nodes=None):
+        """Require both the family's route grant and the current owner decision."""
+        host, mode = packet["target_host"], packet["mode"]
+        if packet["target_agent"] != "claude" or host == self.deployment.coordinator_host:
+            return None
+        if mode == "implement" and not packet["scope"]:
+            return "Claude node implementation requires a non-empty explicit --scope."
+        authority = packet["delegation_authority"]
+        if authority["origin"] != "standing-policy":
+            return None
+        root = packet
+        if packet["parent_task_id"] is not None:
+            family_root = states.get(authority["root_task_id"])
+            if family_root is None:
+                return "Claude node implementation or review requires an available authority root."
+            root = family_root.packet
+        if f"{root['source_agent']}@{root['source_host']}" != self.deployment.standing_principal:
+            return None
+        if standing_nodes is None:
+            standing_nodes = self._standing_claude_nodes()
+        write = mode == "implement"
+        effect = "scoped write access" if write else "read access"
+        command = f"marshal node allow-agents {host}" + (" --write" if write else "")
+        if host not in standing_nodes or (write and not standing_nodes[host]):
+            return f"Claude node {host} has no standing {effect}. Owner command: {command}"
+        granted = self._standing_claude_profile(host)
+        if packet.get("node_execution_profile") != granted:
+            return (f"Claude node {host} now runs agent tasks under profile {granted}; "
+                    "submit the task again.")
+        if claude_effect_route(host, mode) not in grant_value(authority, "allowed_effect_routes"):
+            return (
+                f"This standing grant has no {effect} to Claude node {host}. "
+                f"Start a new standing root after owner approval with: {command}"
+            )
+        return None
+
     # -- the one write path ----------------------------------------------
 
     def append(
@@ -3184,16 +3392,22 @@ class ControlStore:
         expected: dict[str, Any] | None = None,
         role: str = "owner",
         post_insert: Callable[[dict[str, Any]], None] | None = None,
+        queue_after_approval: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Validate, authorize, chain and commit — or refuse. Never partial."""
         if EVENT_SPECS is None:  # pragma: no cover - unimportable install
             raise RuntimeError("the fleet_marshal package is not installed for this service")
+        if event in SEGMENT_EVENTS:
+            raise ForbiddenError("ledger segment records may only be published by retention")
         if event not in EVENT_SPECS:
             raise ValueError(f"unknown event: {event}")
         # The role decides before anything is hashed or sequenced. A refusal
         # here never reaches the chain, so an unauthorised caller cannot even
         # consume a sequence number.
-        authorize(role, event)
+        validate_idempotency_key(idempotency_key)
+        authorize(role, event, idempotency_key)
+        if queue_after_approval is not None and event != "task_approved":
+            raise ValueError("queue_after_approval requires task_approved")
         if role == "agent" and event == "task_prepared":
             packet = payload.get("packet") if isinstance(payload, dict) else None
             inherited_fields = {
@@ -3218,6 +3432,30 @@ class ControlStore:
         with self._write_transaction(
             lifecycle=event in ("task_claimed", "task_reclaimed")
         ):
+            if queue_after_approval is not None:
+                # Both appends join this writer transaction with the same
+                # authenticated principal. Check the second key even when
+                # replaying a duplicate approval from an older broker.
+                approved = self.append(
+                    event=event, task_id=task_id, payload=payload,
+                    idempotency_key=idempotency_key, expected=expected,
+                    peer_uid=peer_uid, role=role, post_insert=post_insert,
+                )
+                self.append(
+                    event="task_queued", task_id=task_id,
+                    payload=queue_after_approval["payload"],
+                    idempotency_key=queue_after_approval["idempotency_key"],
+                    peer_uid=peer_uid, role=role,
+                )
+                return approved
+            receipt = self.connection.execute(
+                "SELECT event,payload_digest FROM compacted_event_keys WHERE task_id=? AND idempotency_key=?",
+                (task_id, idempotency_key),
+            ).fetchone()
+            if receipt is not None:
+                if receipt != (event, retry_digest(event, payload)):
+                    raise ValueError("idempotency key was already used for a different event or payload")
+                return self._duplicate_reply(task_id, event, role, record=None)
             existing = self.connection.execute(
                 f"SELECT {self.COLUMNS}"
                 " FROM events WHERE task_id = ? AND idempotency_key = ?",
@@ -3231,6 +3469,9 @@ class ControlStore:
                 # else would turn a legitimate retry into an error the moment a
                 # node was relocated between the two attempts.
                 stored = self._row(existing)
+                if stored["event"] == RETAINED:
+                    original = original_record(stored)
+                    stored = {**original, "peer_uid": stored["peer_uid"], "peer_role": stored["peer_role"]}
                 same_result_acceptance = (
                     event == stored["event"] == "result_accepted"
                     and stored["payload"].get("result_id") == payload["result_id"]
@@ -3241,22 +3482,26 @@ class ControlStore:
                     raise ValueError(
                         "idempotency key was already used for a different event or payload"
                     )
-                bookkeeping_gap = None
-                if event == "task_cancelled" and role == "owner":
-                    # A lost reply can leave the child terminal record durable
-                    # while its reverse completion suffix was never observed.
-                    # Replay is the safe repair point; never make the owner
-                    # retry invent a second cancellation.
-                    bookkeeping_gap = self._record_owner_cancelled_child_completion(task_id)
-                return {
-                    "ok": True,
-                    "duplicate": True,
-                    "record": stored,
-                    "bookkeeping_gap": bookkeeping_gap,
-                }
+                return self._duplicate_reply(task_id, event, role, record=stored)
 
             if event == "task_prepared":
                 packet = payload["packet"]
+                from fleet_marshal.node_execution_profiles import check_prepared_profile, linux_profile_route
+
+                if packet.get("parent_task_id") and packet.get("delegation_authority") and delegated_claude_node(packet):
+                    self._named_claude_lane(packet["target_host"], packet["mode"])
+                if self.topology is not None:
+                    kind = self.topology.kind(packet["lane"])
+                    agent = packet["target_agent"]
+                    if agent != "codex" and kind.profiles == {f"{agent}-linux"} and "node_execution_profile" not in packet:
+                        raise ForbiddenError("named Linux agent requires a bound execution profile")
+                    if "node_execution_profile" in packet and not linux_profile_route(kind, agent, packet["mode"]):
+                        raise ForbiddenError("node execution profiles require a served Linux node route")
+                elif "node_execution_profile" in packet:
+                    raise ForbiddenError("node execution profile requires installed topology")
+                if packet["mode"] == "dot" and role != "family-authority":
+                    raise ForbiddenError("Dot tasks require authenticated session admission")
+                check_prepared_profile(packet)
                 self._check_named_mac_submission(packet, owner=role == "owner", lane=packet["lane"])
                 validate_implement_prompt(
                     packet["mode"], packet["prompt"], scope=packet["scope"],
@@ -3268,24 +3513,15 @@ class ControlStore:
             # the entire historical ledger under the global writer lock.
             states = dict(self._projection_unlocked())
             current = states.get(task_id)
+            if (event == "approval_requested" and role == "family-authority"
+                    and (current is None or current.mode != "dot")):
+                raise ForbiddenError("family approval requests are limited to Dot")
             if event == "terminal_cleanup_requested" and role == "owner":
                 cleanup = current.terminal_cleanup if current is not None else None
                 retryable = bool(cleanup and cleanup.get("state") == "blocked")
                 if (cleanup and cleanup.get("state") == "completed"
                         and current.lane == self.deployment.mac_lane):
-                    # Match Engine.retry_terminal_cleanup's eligibility guard,
-                    # including retention for failed/cancelled attempts.
-                    binding = terminal_cleanup_binding(current)
-                    if binding and binding.get("session_id") and binding.get("workdir"):
-                        if current.status in {"failed", "cancelled"}:
-                            terminal_at = Engine._terminal_cleanup_time(current)
-                            retryable = (terminal_at is not None and
-                                dt.datetime.now(dt.timezone.utc) >= terminal_at + FAILED_TASK_RETENTION)
-                        elif current.status == "completed":
-                            result = current.results.get((current.result or {}).get("result_id", ""))
-                            retryable = bool(current.session and result
-                                and result.get("attempt") == current.attempt
-                                and result.get("exit_code") == 0)
+                    retryable = Engine.macos_cleanup_eligible(current, dt.datetime.now(dt.timezone.utc))
                 if current is None or not current.is_terminal or not retryable:
                     raise ForbiddenError(
                         "owner may retry only blocked cleanup or completed macOS node cleanup of a terminal task"
@@ -3307,12 +3543,21 @@ class ControlStore:
                     f"{canonical_json(expected).decode('utf-8')}, current "
                     f"{canonical_json(actual).decode('utf-8')}"
                 )
+            if (current is not None and current.mode == "dot"
+                    and event in {"task_run_authorized", "task_inherited_authorized",
+                                  "task_delegated_authorized", "task_retry_requested"}):
+                raise ForbiddenError("Dot uses its own approval and one execution attempt")
+            if event == "dot_lookup_requested" and current is not None:
+                from fleet_marshal.dot import lookup_due
+
+                if not lookup_due(current) or current.dot_lookup_seq:
+                    raise ConflictError("Dot reply lookup is already running or resolved")
             if event in ("task_claimed", "task_reclaimed"):
                 lane = str(payload.get("lane", ""))
                 candidate = states.get(task_id)
                 if candidate is not None:
                     self._check_named_mac_submission(candidate.packet, owner=True, lane=lane)
-                if remote_quota_full(states, candidate, self.agent_registry.agents if self.agent_registry else {}):
+                if candidate is not None and candidate.mode != "dot" and remote_quota_full(states, candidate, self.agent_registry.agents if self.agent_registry else {}):
                     raise ValueError("remote agent quota is already occupied")
                 overlapping = overlapping_implementations(
                     states.values(), candidate,
@@ -3349,6 +3594,11 @@ class ControlStore:
                 EVENT_SPECS[event].validate(payload)
             previous = head[1] if head else "0" * 64
             recorded_at = now_iso()
+            if event == "task_approved" and current is not None and current.mode == "dot":
+                from fleet_marshal.dot import DOT_APPROVAL_EXPIRED, approval_expired
+
+                if approval_expired(current, parse_iso(recorded_at)):
+                    raise ForbiddenError(DOT_APPROVAL_EXPIRED)
             if event == "waiting_question_expired" and (
                 current is None or any(q.kind != "clarification" for q in current.open_questions())
             ):
@@ -3369,11 +3619,20 @@ class ControlStore:
                 "previous_record_sha256": previous,
                 "payload": payload,
             }
+            validate_record_shape(unsigned)
             record = {**unsigned, "record_sha256": hash_object(unsigned)}
 
             # The transition table decides, inside the transaction. A stale or
             # illegal request is refused here, not detected later.
+            from fleet_marshal.node_execution_profiles import admission_grant
+
+            grant = admission_grant(event, current)
             apply_event(states, copy.deepcopy(record))
+            if grant:
+                self.connection.execute("CREATE TABLE IF NOT EXISTS used_profile_grants (grant_id TEXT PRIMARY KEY)")
+                consumed = self.connection.execute("INSERT OR IGNORE INTO used_profile_grants VALUES (?)", (grant,))
+                if consumed.rowcount != 1:
+                    raise ForbiddenError("packet approval was already consumed")
 
             # Mark compatibility with the first committed event from this
             # writer, in its transaction. Failed appends must not raise it.
@@ -3431,6 +3690,14 @@ class ControlStore:
                 "bookkeeping_gap": bookkeeping_gap,
             }
 
+    def _duplicate_reply(self, task_id, event, role, record):
+        # A lost owner cancellation reply can leave the reverse link missing,
+        # including when the child's events have since aged into a summary.
+        gap = None
+        if event == "task_cancelled" and role == "owner":
+            gap = self._record_owner_cancelled_child_completion(task_id)
+        return {"ok": True, "duplicate": True, "record": record, "bookkeeping_gap": gap}
+
     def _record_owner_cancelled_child_completion(self, task_id: str) -> str | None:
         """Materialise a direct terminal-child link after owner cancellation.
 
@@ -3447,6 +3714,8 @@ class ControlStore:
         parent = states.get(str(parent_id))
         if parent is None:
             return "cancelled child names a missing parent"
+        if parent.compacted and "prompt" not in parent.packet:
+            return None
         link = parent.children.get(child.task_id)
         if link is None:
             return "cancelled child has no durable parent completion link"
@@ -3560,12 +3829,12 @@ class ControlStore:
             return copy.deepcopy(state)
 
     def verify_agent_token(
-        self, token: bytes, key: bytes, *, principal: str
+        self, token: bytes, key: bytes, *, principal: str, read_only: bool = False
     ) -> dict[str, Any]:
         """Verify against the private projection without exposing its states."""
         with self.lock:
             return verify_agent_capability(
-                token, key, states=self._projection_unlocked(), principal=principal
+                token, key, states=self._projection_unlocked(), principal=principal, read_only=read_only
             )
 
     def agent_mint(
@@ -3702,23 +3971,57 @@ class ControlStore:
             raise ForbiddenError("agent renewal capability encoding is malformed") from error
         with self.lock, self.connection:
             states = self._projection_unlocked()
-            claims = verify_agent_capability_for_renewal(
-                old, key, states=states, principal=principal
-            )
-            if claims["task_id"] != request["task_id"]:
+            requested_state = states.get(request["task_id"])
+            if requested_state is not None and requested_state.compacted:
+                # The relay rotates its stored bearer before forwarding a read.
+                # Derive only from the signed old token; the CAS below also
+                # binds its exact bytes, nonce and packet to this task.
+                rotated_claims = renew_compact_standing_claims(
+                    old, key, states=states, principal=principal,
+                )
+            else:
+                claims = verify_agent_capability_for_renewal(
+                    old, key, states=states, principal=principal,
+                )
+                state = states[claims["task_id"]]
+                if state.status in {"cancelled", "cancelling"}:
+                    raise ForbiddenError("cancelled agent authority is inactive")
+                builder = (
+                    agent_claims_for_state
+                    if claims["purpose"] == "managed-provider"
+                    else agent_claims_for_standing_submitter
+                )
+                rotated_claims = builder(state, session_nonce=claims["session_nonce"])
+            if rotated_claims["task_id"] != request["task_id"]:
                 raise ForbiddenError("agent renewal names another task")
-            state = states[claims["task_id"]]
-            if state.status in {"cancelled", "cancelling"}:
-                raise ForbiddenError("cancelled agent authority is inactive")
-            builder = (
-                agent_claims_for_state
-                if claims["purpose"] == "managed-provider"
-                else agent_claims_for_standing_submitter
-            )
-            rotated_claims = builder(
-                state,
-                session_nonce=claims["session_nonce"],
-            )
+            state = states[rotated_claims["task_id"]]
+            binding = (state.task_id, rotated_claims["attempt"], rotated_claims["purpose"], principal)
+            previous = sha256(old)
+            expected = previous
+            # Only an authenticated relay can retry a lost renewal reply. The
+            # old signature and live authority were checked above, even on replay.
+            if principal == self.deployment.relay_principal:
+                replay = self.connection.execute(
+                    "SELECT c.token,c.token_sha256 FROM agent_capabilities c"
+                    " JOIN agent_relay_renewals r USING(task_id,attempt,purpose,principal)"
+                    " WHERE c.task_id=? AND c.attempt=? AND c.purpose=? AND c.principal=?"
+                    " AND r.previous_sha256=? AND r.successor_sha256=c.token_sha256"
+                    " AND c.packet_sha256=? AND c.session_nonce=?",
+                    (*binding, previous, state.packet_sha256, rotated_claims["session_nonce"]),
+                ).fetchone()
+                if replay is not None:
+                    try:
+                        stored = base64.b64decode(str(replay[0]), validate=True)
+                    except ValueError as error:
+                        raise ForbiddenError("stored agent capability is malformed") from error
+                    if sha256(stored) != replay[1]:
+                        raise ForbiddenError("stored agent capability hash is stale")
+                    if json.loads(stored)["claims"]["expires_at"] > int(time.time()):
+                        return stored
+                    # A relay offline for a full TTL cannot install an expired
+                    # managed token. CAS against that successor, retaining the
+                    # original request digest in case this reply is lost too.
+                    encoded, expected = replay
             token = mint_agent_capability(rotated_claims, key)
             cursor = self.connection.execute(
                 "UPDATE agent_capabilities SET token=?,token_sha256=?,created_at=?"
@@ -3728,17 +4031,21 @@ class ControlStore:
                     base64.b64encode(token).decode("ascii"),
                     sha256(token),
                     now_iso(),
-                    state.task_id,
-                    claims["attempt"],
-                    claims["purpose"],
-                    principal,
-                    sha256(old),
+                    *binding,
+                    expected,
                     state.packet_sha256,
-                    claims["session_nonce"],
+                    rotated_claims["session_nonce"],
                 ),
             )
             if cursor.rowcount != 1:
                 raise ForbiddenError("agent renewal lost its exact token binding")
+            if principal == self.deployment.relay_principal:
+                self.connection.execute(
+                    "INSERT OR REPLACE INTO agent_relay_renewals"
+                    " (task_id,attempt,purpose,principal,previous_sha256,successor_sha256)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (*binding, previous, sha256(token)),
+                )
             self.connection.execute(
                 "UPDATE kz_sessions SET agent_capability=?"
                 " WHERE task_id=? AND attempt=? AND agent_capability=?",
@@ -3913,9 +4220,11 @@ class ControlStore:
             )
         intent = dict(request["intent"])
         allowed_intent = {
-            "mode", "execution_profile", "target_agent", "target_host", "prompt", "scope",
+            "mode", "execution_profile", "model", "target_agent", "target_host", "prompt", "scope",
             "dedupe_key", "standing_root", "parent_task_id", "repo", "base_sha", "source_branch",
         }
+        if intent.get("mode") == "dot":
+            allowed_intent |= {"dot_wait", "dot_reply_to", "dot_category"}
         if set(intent) - allowed_intent:
             raise ForbiddenError("agent submission intent has unknown or authoritative fields")
         request_id = str(request.get("request_id", ""))
@@ -3934,37 +4243,66 @@ class ControlStore:
         remote_policy = self.agent_registry.agents.get(source_principal)
         if source_principal is None or source_principal not in (self.deployment.local_principals | {self.deployment.relay_principal}) | self.agent_registry.agents.keys():
             raise ForbiddenError("agent submission has no installed domestic principal")
-        claim_root = (self._projection_unlocked().get(claims.get("root_task_id", claims["task_id"]))
+        # Admission holds self.lock. Use the current projection even when the
+        # caller was authenticated just before compaction.
+        states = self._projection_unlocked()
+        submitter = states.get(claims["task_id"]) if claims is not None else None
+        if submitter is not None and submitter.compacted:
+            raise ForbiddenError("Задача сжата. Для новой работы создай новую задачу.")
+        claim_root = (states.get(claims.get("root_task_id", claims["task_id"]))
                       if claims is not None else None)
         remote_family = remote_policy or (claim_root is not None and
             f"{claim_root.packet['source_agent']}@{claim_root.packet['source_host']}" in self.agent_registry.agents)
         if remote_family and claims is not None:
             request_key = sha256((f"{source_principal}:{claims.get('root_task_id', claims['task_id'])}:"
                 f"{intent.get('parent_task_id') or claims['task_id']}:{claims['session_nonce']}:{request_id}").encode())[:32]
-        mode = check_choice(intent.get("mode"), "intent.mode", ("ask", "review", "implement"))
-        from fleet_marshal.investigator import validate_profile
-        execution_profile = validate_profile(
-            intent.get("execution_profile", "packet-review"), mode, "intent.execution_profile"
+        mode = check_choice(intent.get("mode"), "intent.mode", ("ask", "review", "implement", "dot"))
+        from fleet_marshal.investigator import (
+            catalog_snapshot, compatible_profile, matches_model, profile_intent, resolve_model, validate_profile,
         )
         target_agent = check_choice(
             intent.get("target_agent"), "intent.target_agent", ("claude", "codex", "grok")
         )
-        target_hosts = self.deployment.family_targets
-        target_host = target_hosts[target_agent]
+        target_host = self.deployment.family_targets[target_agent]
+        host_hint = intent.get("target_host")
         if remote_policy and target_agent != "codex":
             raise ForbiddenError("remote family policy permits only Codex on macOS node")
-        if intent.get("target_host") not in (None, target_host):
-            raise ForbiddenError("domestic target host is server-derived")
-        if mode == "implement" and (target_agent, target_host) != ("codex", self.deployment.mac_host):
-            raise ForbiddenError(
-                f"domestic inherited implementation requires the isolated Codex "
-                f"{self.deployment.mac_host.capitalize()} route"
-            )
+        coordinator_session = (
+            claims is None and source_principal == self.deployment.standing_principal and not remote_family
+        )
+        named_claude = (
+            target_agent == "claude" and host_hint not in (None, target_host)
+            and (claims is not None or coordinator_session)
+            and not remote_family and mode in {"ask", "review", "implement"}
+        )
+        execution_profile = validate_profile(
+            intent.get("execution_profile", "packet-review"), mode, "intent.execution_profile"
+        )
+        if named_claude:
+            from fleet_marshal.node_contract import CLAUDE_MODEL, CLAUDE_PROFILES, valid_claude_model
+
+            target_host = check_name(host_hint, "intent.target_host")
+            resolved_lane = self._named_claude_lane(target_host, mode)
+            model = intent.get("model", CLAUDE_MODEL)
+            if execution_profile not in CLAUDE_PROFILES or not valid_claude_model(model):
+                raise ForbiddenError("Claude node requires an exact Claude model ID and a Claude execution profile")
+            requested_profile = execution_profile
+        else:
+            if host_hint not in (None, target_host):
+                raise ForbiddenError("domestic target host is server-derived")
+            if mode == "implement" and (target_agent, target_host) != ("codex", self.deployment.mac_host):
+                raise ForbiddenError(
+                    f"domestic inherited implementation requires the isolated Codex "
+                    f"{self.deployment.mac_host.capitalize()} route"
+                )
+            requested_profile, model = profile_intent(execution_profile, intent.get("model"))
+            catalog = catalog_snapshot(states.values()) if model is not None else None
+            execution_profile = compatible_profile(requested_profile, model, catalog)
         prompt = check_text(
             intent.get("prompt"), "intent.prompt", max_bytes=512 * 1024,
             allow_newlines=True,
         )
-        marker = prompt_expands_authority(prompt)
+        marker = prompt_expands_authority(prompt) if mode != "dot" else None
         if marker is not None:
             raise ForbiddenError(
                 f"domestic policy cannot authorize material expansion ({marker})"
@@ -3975,12 +4313,11 @@ class ControlStore:
             if not isinstance(raw_scope, list):
                 raise ForbiddenError("intent.scope must be a list")
             requested_scope = normalize_scope(raw_scope)
+        if named_claude and mode == "implement" and not requested_scope:
+            raise ForbiddenError("Claude node implementation requires a non-empty explicit --scope.")
         dedupe_key = intent.get("dedupe_key")
         if dedupe_key is not None:
             dedupe_key = check_text(dedupe_key, "intent.dedupe_key", max_bytes=256)
-        # Admission holds self.lock. All validators read this snapshot; append
-        # owns its task copies. Detach the inherited grant and returned summary.
-        states = self._projection_unlocked()
         standing_root = intent.get("standing_root") is True
         requested_parent = intent.get("parent_task_id")
         if claims is None:
@@ -4003,36 +4340,32 @@ class ControlStore:
                 )
             if standing_root:
                 raise ForbiddenError("a family capability cannot escape into a new standing root")
+            if submitter is None:
+                raise ForbiddenError("task is outside this delegated task family")
+            parent_id = submitter.task_id if requested_parent is None else requested_parent
+            parent = assert_family_access(states, submitter.task_id, str(parent_id))
             if claims["purpose"] == "managed-provider":
-                submitter = assert_family_access(
-                    states, claims["task_id"], claims["task_id"]
-                )
-                parent_id = claims["task_id"] if requested_parent is None else requested_parent
-                parent = assert_family_access(states, claims["task_id"], str(parent_id))
                 submission_role = (
                     "managed-provider"
                     if parent.task_id == submitter.task_id
                     else "ancestor-coordinator"
                 )
             else:
-                submitter = assert_family_access(
-                    states, claims["task_id"], claims["task_id"]
-                )
-                parent_id = claims["task_id"] if requested_parent is None else requested_parent
-                parent = assert_family_access(states, claims["task_id"], str(parent_id))
                 submission_role = "standing-coordinator"
+            if parent.compacted:
+                raise ForbiddenError("Задача сжата. Для новой работы создай новую задачу.")
             if parent.task_id != submitter.task_id and parent.status not in {
                 "completed", "failed"
             }:
                 raise ForbiddenError(
                     "a coordinator may attach follow-up only to a completed descendant"
                 )
-            if submitter.status in {"cancelled", "cancelling"} or not inherited_authority_active(
-                submitter
-            ):
+            if (submitter.mode == "dot" or submitter.status in {"cancelled", "cancelling"}
+                    or not inherited_authority_active(submitter)):
                 raise ForbiddenError("submitting task authority is inactive")
         task_id = new_task_id()
         source_agent, source_host = source_principal.split("@", 1)
+        standing_nodes = None
         if parent is not None:
             expected_principal = (
                 "@".join(managed_provider_identity(submitter))
@@ -4063,6 +4396,8 @@ class ControlStore:
             repo_hint = intent.get("repo")
             if not isinstance(repo_hint, str) or not repo_hint:
                 raise ForbiddenError("standing root needs a registered repository name")
+            if mode == "dot" and repo_hint.isascii():
+                repo_hint = repo_hint.lower()
             repo = (self.agent_registry.remote_repository(source_principal, repo_hint)
                     if remote_policy else self.agent_registry.canonical_name(repo_hint))
             self.agent_registry.repository(repo)
@@ -4072,33 +4407,62 @@ class ControlStore:
             if not isinstance(base_hint, str) or len(base_hint) != 40:
                 raise ForbiddenError("standing root needs an exact commit SHA")
             base_sha = base_hint.lower()
+            if coordinator_session and mode != "dot":
+                standing_nodes = self._standing_claude_nodes()
             authority = root_grant(
                 task_id=task_id, origin="standing-policy", repo=repo,
                 repo_identity=self.agent_registry.identity(repo), scope=scope,
                 execution_profile=execution_profile,
                 bounded_standing=True,
                 codex_only=bool(remote_policy),
+                standing_claude_nodes=(standing_nodes or {}).items(),
             )
             if remote_policy and "profiles" in remote_policy:
                 if execution_profile not in remote_policy["profiles"]:
                     raise ForbiddenError("execution profile is outside the remote agent policy")
                 authority["allowed_execution_profiles"] = sorted(set(authority["allowed_execution_profiles"]) & set(remote_policy["profiles"]))
             depth = 0
+        if mode == "dot":
+            if ((target_agent, target_host) != ("codex", self.deployment.mac_host)
+                    or requested_scope or "dedupe_key" in intent or "execution_profile" in intent):
+                raise ForbiddenError("Dot requires the fixed macOS route without a repository scope")
+            session = claims["session_nonce"] if claims else manual_session_namespace
+            return self._submit_dot(
+                intent, prompt=prompt, repo=repo, base_sha=base_sha, source_principal=source_principal,
+                parent=parent, session=session,
+                short_session=claims["task_id"].removeprefix("task-")[:8] if claims else session[:8],
+                request_key=request_key, request_id=request_id, peer_uid=peer_uid,
+                key=key, manual_session_namespace=manual_session_namespace,
+            )
         validate_implement_prompt(mode, prompt, scope=scope, pending_source=True)
         try:
             self.agent_registry.host(repo, target_host)
         except Exception as error:
             raise ForbiddenError(
-                f"repository {repo!r} has no registered host {target_host!r}"
+                f"repository {repo!r} has no registered host {target_host!r}. "
+                f"In its checkout on the coordinator run: marshal repo add --node {target_host}"
             ) from error
-        resolved_lane = resolve_lane(
-            lane_for(target_agent, target_host), target_agent, target_host
-        )
-        content_sha = sha256(canonical_json({
-            "mode": mode, "execution_profile": execution_profile,
+        profile_binding = {}
+        if named_claude:
+            from fleet_marshal.node_execution_profiles import submission_binding
+
+            if mode in {"ask", "review"} and scope:
+                execution_profile = "investigate-readonly"
+            if execution_profile == "investigate-readonly" and not scope:
+                raise ForbiddenError("investigate-readonly requires a non-empty read scope")
+            profile_binding = submission_binding(target_host, "claude", self._standing_claude_profile(target_host), mode)
+        else:
+            resolved_lane = resolve_lane(lane_for(target_agent, target_host), target_agent, target_host)
+        # Keep the family in the durable intent. Only a new packet needs a
+        # concrete model from the current Pro snapshot.
+        content = {
+            "mode": mode, "execution_profile": requested_profile,
+            **({"model": model} if model is not None else {}),
             "target_agent": target_agent, "prompt": prompt,
             "scope": scope, "repo": repo, "base_sha": base_sha,
-        }))
+            **({"lane": resolved_lane.name, **profile_binding} if named_claude else {}),
+        }
+        content_sha = sha256(canonical_json(content))
         # A friendly manual command has no durable client outbox.  If its
         # endpoint attestation or authenticated reply outlives the caller, a
         # fresh invocation must recover the same standing root instead of
@@ -4210,7 +4574,10 @@ class ControlStore:
             "delegation_submitter_task_id": (
                 submitter.task_id if submitter is not None else task_id
             ),
+            **profile_binding,
         }
+        if named_claude:
+            packet["model"] = model
         if execution_profile != "packet-review":
             packet["execution_profile"] = execution_profile
         from fleet_marshal.investigator import validate_profile_contract
@@ -4243,9 +4610,10 @@ class ControlStore:
             )
         )
         parent_key = parent.task_id if parent is not None else "root"
+        node_refusal = self._standing_claude_refusal(packet, states, standing_nodes=standing_nodes)
         dedupe_binding = None
         if dedupe_key:
-            def changed_fields(owned_task_id):
+            def owned_packet(owned_task_id):
                 # Call only after matching this caller's authority namespace.
                 holder = states.get(str(owned_task_id))
                 old_packet = holder.packet if holder is not None else {}
@@ -4258,13 +4626,33 @@ class ControlStore:
                         try:
                             old_packet = json.loads(pending[0])
                         except (TypeError, ValueError):
-                            return "unavailable"
-                if not isinstance(old_packet, dict) or not old_packet:
+                            return {}
+                return old_packet if isinstance(old_packet, dict) else {}
+
+            def same_content(binding):
+                if binding[0] == content_sha:
+                    return True
+                # Early dynamic submissions hashed the resolved ID. Verify
+                # that original digest without relaxing any other field.
+                if not model or not model.startswith("family:"):
+                    return False
+                bound = owned_packet(binding[1]).get("model")
+                return matches_model(model, bound) and binding[0] == sha256(
+                    canonical_json({**content, "model": bound})
+                )
+
+            def changed_fields(owned_task_id):
+                old_packet = owned_packet(owned_task_id)
+                if not old_packet:
                     return "unavailable"
                 fields = ("mode", "execution_profile", "target_agent", "prompt_sha256",
                           "scope", "repo", "base_sha")
-                return ", ".join(field for field in fields
-                                 if old_packet.get(field) != packet.get(field)) or "unavailable"
+                if "node_execution_profile" in packet or "node_execution_profile" in old_packet:
+                    fields += ("lane", "node_execution_profile", "node_execution_profile_sha256")
+                changed = [field for field in fields if old_packet.get(field) != packet.get(field)]
+                if not matches_model(model, old_packet.get("model")):
+                    changed.append("model")
+                return ", ".join(changed) or "unavailable"
 
             row = None
             if parent is None and not ((source_principal == self.deployment.standing_principal or remote_policy) and manual_session_namespace):
@@ -4284,7 +4672,7 @@ class ControlStore:
                         "manual session namespace owns conflicting authority roots"
                     )
                 if bound_roots and all(
-                    bound[0] != content_sha for bound in bound_roots
+                    not same_content(bound) for bound in bound_roots
                 ):
                     raise ForbiddenError(
                         "manual session is already bound to a different standing "
@@ -4301,7 +4689,7 @@ class ControlStore:
                     (authority_key, parent_key, source_principal, dedupe_key),
                 ).fetchone()
             if row is not None:
-                if row[0] != content_sha:
+                if not same_content(row):
                     # This row already matched authority + parent + principal;
                     # reveal identity/field names, never another family's text.
                     raise ForbiddenError(
@@ -4324,7 +4712,7 @@ class ControlStore:
                     # The append-only history, not the mutable current admission
                     # row, is authoritative for lost/replayed responses.
                     if holder is not None:
-                        historical_packet = holder.packet
+                        historical_packet = {**holder.packet, "task_id": holder.task_id}
                     else:
                         historical_pending = self.connection.execute(
                             "SELECT packet_draft FROM agent_admissions WHERE task_id=?",
@@ -4351,6 +4739,8 @@ class ControlStore:
                         raise ForbiddenError("family dedupe row has no durable child")
                     draft = json.loads(str(pending[1]))
                     if str(pending[0]) == "refused" and str(pending[3]) != request_key:
+                        if node_refusal is not None:
+                            raise ForbiddenError(node_refusal)
                         # A fresh request identity with the same explicit family
                         # dedupe/content rearms the *same* admission. The prior
                         # refusal remains append-only in agent_admission_refusals.
@@ -4372,7 +4762,7 @@ class ControlStore:
                                 " AND request_key=? AND content_sha256=?",
                                 (
                                     request_key, request_id, peer_uid, now_iso(), holder_task_id,
-                                    str(pending[3]), content_sha,
+                                    str(pending[3]), row[0],
                                 ),
                             )
                             if cursor.rowcount != 1:
@@ -4415,6 +4805,12 @@ class ControlStore:
             dedupe_binding = (
                 authority_key, parent_key, source_principal, str(dedupe_key), content_sha
             )
+        if node_refusal is not None:
+            raise ForbiddenError(node_refusal)
+        if model is not None and not named_claude:
+            bound_model = resolve_model(execution_profile, model, catalog)
+            if bound_model is not None:
+                packet["model"] = bound_model
         validate_delegation_grant(authority)
         if parent is not None:
             # Binding facts are source evidence, not an authority dimension.
@@ -4497,15 +4893,18 @@ class ControlStore:
 
         digest = task_packet_sha256(packet)
 
-        self._append_agent_admission(
-            packet=packet,
-            digest=digest,
-            preflight=preflight,
-            request_id=request_id,
-            request_key=request_key,
-            peer_uid=peer_uid,
-            dedupe_binding=dedupe_binding,
-        )
+        with self._write_transaction():
+            if refusal := self._standing_claude_refusal(packet, states):
+                raise ForbiddenError(refusal)
+            self._append_agent_admission(
+                packet=packet,
+                digest=digest,
+                preflight=preflight,
+                request_id=request_id,
+                request_key=request_key,
+                peer_uid=peer_uid,
+                dedupe_binding=dedupe_binding,
+            )
         response = {
             "ok": True,
             "created": True,
@@ -4523,6 +4922,137 @@ class ControlStore:
                         )
                     ),
                 },
+                key=key,
+            )
+            response["agent_capability"] = base64.b64encode(token).decode("ascii")
+        return response
+
+    def _submit_dot(
+        self, intent, *, prompt, repo, base_sha, source_principal, parent, session,
+        short_session, request_key, request_id, peer_uid, key, manual_session_namespace,
+    ):
+        from fleet_marshal.dot import (
+            DOT_AUTO_REPLAY_TTL, DOT_AUTO_REQUEST, DOT_DEFAULT_WAIT, DOT_HOURLY_LIMIT,
+            DOT_MODE_FIELD, DOT_UNSENT, approval_expired, options, policy_categories,
+        )
+
+        fields = options(prompt, intent.get("dot_wait", DOT_DEFAULT_WAIT),
+                         intent.get("dot_reply_to"), intent.get("dot_category"))
+        source_agent, source_host = source_principal.split("@", 1)
+        parent_id = parent.task_id if parent is not None else None
+        automatic_id = DOT_AUTO_REQUEST.fullmatch(request_id) is not None
+        id_parts = [source_principal, session, request_key]
+        if automatic_id:
+            id_parts.extend([repo, parent_id])
+        task_id = "task-" + str(uuid.UUID(sha256(canonical_json(id_parts))[:32], version=4))
+        identity = self.agent_registry.identity(repo)
+        mac = self.deployment.mac_host
+        mac_path = self.agent_registry.host(repo, mac)["path"]
+        packet = {
+            "schema_version": TASK_SCHEMA_VERSION,
+            "task_id": task_id, "created_at": now_iso(), "mode": "dot",
+            "effect_class": "personal_message",
+            "repo": repo, "repo_identity": identity, "base_sha": base_sha,
+            "source_agent": source_agent, "source_host": source_host,
+            "target_agent": "codex", "target_host": mac, "lane": self.deployment.mac_lane,
+            "scope": [], "memory_policy": "clean", "prompt": prompt,
+            "prompt_sha256": sha256_text(prompt), "branch": None, "worktree": None,
+            "result_path": RESULT_PATH, "parent_task_id": parent_id,
+            "delegation_depth": parent.packet["delegation_depth"] + 1 if parent else 0,
+            "max_attempts": 1, "dedupe_key": None, "provider_policy": "wait",
+            "fallback_lanes": [], "binding_facts": {
+                "canonical_remote": identity, "repo_path": mac_path,
+                "base_sha_present": False, "worktree_dirty": False,
+            },
+            "dot_session": short_session, "dot_request_sha256": sha256_text(request_id), **fields,
+        }
+        with self._write_transaction():
+            now = parse_iso(now_iso())
+            states = self._projection_unlocked()
+            for state in states.values():
+                if approval_expired(state, now):
+                    self.append(event="dot_approval_expired", task_id=state.task_id,
+                                payload={}, idempotency_key="dot:approval-expired",
+                                role="family-authority", peer_uid=peer_uid)
+            states = self._projection_unlocked()
+            existing = states.get(task_id)
+            while automatic_id and existing is not None and existing.is_terminal:
+                finished_at = ((existing.result or {}).get("completed_at")
+                               or (existing.failure or {}).get("failed_at")
+                               or (existing.cancellation or {}).get("cancelled_at")
+                               or existing.updated_at)
+                unsent = (existing.failure or existing.result or {}).get("exit_code") == DOT_UNSENT
+                if not unsent and now - parse_iso(finished_at) < DOT_AUTO_REPLAY_TTL:
+                    break
+                # Derive a successor under the same transaction. The boundary
+                # between time buckets cannot duplicate an in-flight message.
+                task_id = "task-" + str(uuid.UUID(
+                    sha256(canonical_json([*id_parts, task_id]))[:32], version=4
+                ))
+                existing = states.get(task_id)
+            if existing is None:
+                recent = now - dt.timedelta(hours=1)
+                dots = [state for state in states.values() if state.mode == "dot"]
+                if sum(
+                    (state.packet["source_agent"], state.packet["source_host"]) == (source_agent, source_host)
+                    and parse_iso(state.created_at) > recent for state in dots
+                ) >= DOT_HOURLY_LIMIT:
+                    raise ForbiddenError(f"Лимит Dot — {DOT_HOURLY_LIMIT} задач в час")
+                if any(not state.is_terminal for state in dots):
+                    raise ForbiddenError("Комната Dot занята другой задачей")
+                bypass = fields["dot_category"] in policy_categories()
+                packet.update(task_id=task_id, created_at=now_iso(),
+                              **{DOT_MODE_FIELD: "reference" if bypass else "owner"})
+                if parent is None:
+                    packet.update(
+                        delegation_authority=root_grant(
+                            task_id=task_id, origin="standing-policy", repo=repo,
+                            repo_identity=identity, scope=[], execution_profile="packet-review",
+                            bounded_standing=True, codex_only=True,
+                        ),
+                        delegation_submitter_role="standing-root",
+                        delegation_submitter_task_id=task_id,
+                    )
+                digest = task_packet_sha256(packet)
+                self.append(
+                    event="task_prepared", task_id=task_id, role="family-authority",
+                    peer_uid=peer_uid, idempotency_key="dot:prepare",
+                    payload={"packet": packet, "packet_sha256": digest, "preflight": {
+                        "ok": True, "host": source_host, "checked_at": now_iso(),
+                        "checks": [{"name": "authenticated_session", "ok": True, "detail": ""}],
+                        "facts": {},
+                    }},
+                )
+                self.append(
+                    event="dot_policy_queued" if bypass else "approval_requested",
+                    task_id=task_id, role="family-authority", peer_uid=peer_uid,
+                    idempotency_key="dot:approval",
+                    payload={"packet_sha256": digest, **(
+                        {} if bypass else {"requested_by": source_agent, "channel": "telegram"}
+                    )},
+                )
+                if parent is None:
+                    authority_key = f"standing:{source_principal}:{repo}:{manual_session_namespace}"
+                    self.connection.execute(
+                        "INSERT INTO family_dedupe"
+                        " (authority_key,parent_task_id,principal,dedupe_key,content_sha256,task_id,created_at)"
+                        " VALUES (?,?,?,?,?,?,?)",
+                        (authority_key, "root", source_principal,
+                         "dot:" + (task_id if automatic_id else request_key),
+                         digest, task_id, now_iso()),
+                    )
+            elif (existing.mode != "dot" or existing.repo != repo
+                  or existing.packet.get("parent_task_id") != parent_id
+                  or existing.packet.get("prompt") != prompt
+                  or any(existing.packet.get(field) != value for field, value in fields.items()
+                         if not (automatic_id and field == "dot_wait"))):
+                raise ForbiddenError("Dot request id was reused for a different message")
+        state = self.agent_state(task_id, required=True)
+        response = {"ok": True, "created": existing is None, "task": state.summary()}
+        if parent is None and state.status not in {"cancelled", "cancelling"}:
+            token = self.agent_mint(
+                {"task_id": task_id, "attempt": 0, "purpose": "standing-submitter",
+                 "session_nonce": sha256(("standing:" + task_id + ":" + state.packet_sha256).encode())},
                 key=key,
             )
             response["agent_capability"] = base64.b64encode(token).decode("ascii")
@@ -4785,8 +5315,8 @@ class ControlStore:
         """Validate host evidence and atomically publish the family suffix."""
         with self._write_transaction():
             row = self.connection.execute(
-                "SELECT request_key,request_id,peer_uid,source_principal,packet_draft"
-                " FROM agent_admissions WHERE task_id=? AND state='attesting'"
+                "SELECT request_key,request_id,peer_uid,source_principal,packet_draft,state,refusal"
+                " FROM agent_admissions WHERE task_id=? AND state IN ('attesting','refused')"
                 " AND claim_nonce=?",
                 (task_id, claim_nonce),
             ).fetchone()
@@ -4796,7 +5326,7 @@ class ControlStore:
                 if state is not None:
                     return {"ok": True, "duplicate": True, "task": state.summary()}
                 raise ForbiddenError("source admission completion has a stale claim")
-            request_key, request_id, peer_uid, source_principal, raw_packet = row
+            request_key, request_id, peer_uid, source_principal, raw_packet, status, refusal = row
             packet = json.loads(str(raw_packet))
             source_agent, source_host = str(source_principal).split("@", 1)
             if (
@@ -4805,6 +5335,8 @@ class ControlStore:
                 or packet.get("source_host") != source_host
             ):
                 raise ForbiddenError("pending source admission binding is corrupt")
+            if status == "refused":
+                return self._pending_agent_response(packet, created=False, state="refused", refusal=refusal)
             source = self.agent_registry.admission_source(packet)
             preflight, binding = self._validate_agent_source_attestation(
                 attestation,
@@ -4824,10 +5356,16 @@ class ControlStore:
             validate_delegation_grant(packet["delegation_authority"])
             if parent_id is not None:
                 parent = states.get(str(parent_id))
+                submitter = states.get(packet.get("delegation_submitter_task_id"))
+                if (parent is not None and parent.compacted) or (submitter is not None and submitter.compacted):
+                    raise ForbiddenError("Задача сжата. Для новой работы создай новую задачу.")
                 if parent is None or not inherited_authority_active(parent):
                     raise ForbiddenError("pending admission parent authority became inactive")
                 validate_delegated_child(parent=parent, child_packet=packet, states=states)
             digest = task_packet_sha256(packet)
+            if refusal := self._standing_claude_refusal(packet, states):
+                self.agent_admission_refuse(task_id=task_id, claim_nonce=claim_nonce, detail=refusal)
+                return self._pending_agent_response(packet, created=False, state="refused", refusal=refusal)
             self._append_agent_admission(
                 packet=packet,
                 digest=digest,
@@ -5010,7 +5548,7 @@ class ControlStore:
             if target_id == anchor_id and not own_root:
                 raise ForbiddenError("a task cannot accept its own result")
             result_id = str(request["result_id"])
-            if result_id not in target.results:
+            if not has_result(target, result_id):
                 raise ForbiddenError("result id is not bound to this descendant")
             if result_id not in target.accepted_results:
                 self.append(
@@ -5063,6 +5601,8 @@ class ControlStore:
                 walker = states[walker.packet["parent_task_id"]]
             if target.status != "failed" or (target.failure or {}).get("stage") != "terminal-transfer":
                 return {"ok": True, "task": target.summary()}
+            if target.compacted:
+                raise ForbiddenError("This task was compacted after seven days. Submit a new task.")
             key = f"transfer-rescue:{target.attempt}"
             if key in target.idempotency_keys:
                 raise ForbiddenError("transfer rescue budget already used; remote work remains preserved")
@@ -5087,6 +5627,8 @@ class ControlStore:
         operation: str,
         request: dict[str, Any],
         claims: dict[str, Any],
+        *,
+        peer_uid: int = 0,
     ) -> dict[str, Any]:
         anchor_id = claims["task_id"]
         requested_id = str(request.get("task_id") or anchor_id)
@@ -5100,7 +5642,7 @@ class ControlStore:
                     states.values(), state, now_iso(),
                     self.agent_registry.agents if self.agent_registry else {})
                 summary = copy.deepcopy(state.summary())
-                for block in summary["scope_blocks"]:
+                for block in summary.get("scope_blocks", ()):
                     ids = block["conflicting_task_ids"]
                     block["conflicting_task_ids"] = [
                         key for key in ids if _in_family(states, anchor_id, key)
@@ -5109,6 +5651,24 @@ class ControlStore:
                     if hidden:
                         block["external_conflicts"] = hidden
                 return {"ok": True, "task": summary}
+            if operation == "family_result" and state.mode == "dot":
+                from fleet_marshal.dot import lookup_due
+
+                refresh = request.get("dot_refresh", True)
+                if not isinstance(refresh, bool):
+                    raise ForbiddenError("dot_refresh must be boolean")
+                recent = (state.dot_lookup_finished_at is not None and
+                          (dt.datetime.now(dt.timezone.utc) - parse_iso(state.dot_lookup_finished_at)).total_seconds() < 10)
+                if (refresh and "result_id" not in request and lookup_due(state)
+                        and not state.dot_lookup_seq and not recent):
+                    self.append(
+                        event="dot_lookup_requested", task_id=state.task_id, payload={},
+                        idempotency_key="dot:lookup:" + uuid.uuid4().hex, peer_uid=peer_uid,
+                        expected=broker_expected_state(state), role="family-authority",
+                    )
+                    state = self._projection_unlocked()[requested_id]
+            if operation == "family_result" and state.compacted:
+                return {"ok": True, "task_id": state.task_id, "task": state.summary(), "result": None}
             if operation == "family_messages":
                 from fleet_marshal.task_inputs import task_messages
                 return {"ok": True, **copy.deepcopy(task_messages(state))}
@@ -5126,6 +5686,8 @@ class ControlStore:
             else:
                 result = state.results.get(str(requested_result))
             if result is None:
+                if requested_result is None and state.status not in TERMINAL_STATES:
+                    raise UnavailableError(f"task has no persisted result yet: it is {state.status}")
                 raise ForbiddenError("task has no persisted result")
         if operation == "family_result":
             if self.agent_blobs is None:
@@ -5149,6 +5711,8 @@ class ControlStore:
                 "task_id": state.task_id,
                 "result": {**dict(result), **streams},
                 "completion": dict(state.result) if state.result else None,
+                **({"mode": "dot", "dot_pending_lookup": bool(state.dot_lookup_seq)}
+                   if state.mode == "dot" else {}),
                 "accepted": result["result_id"] in state.accepted_results,
             }
         if operation == "family_artifacts":
@@ -5926,10 +6490,11 @@ def _serve_connection(
                             event=event,
                             task_id=task_id,
                             payload=dict(request["payload"]),
-                            idempotency_key=str(request["idempotency_key"]),
+                            idempotency_key=request["idempotency_key"],
                             peer_uid=uid,
                             expected=dict(request["expected"]),
                             role=role,
+                            queue_after_approval=request.get("queue_after_approval"),
                         )
                     except Exception as error:
                         store.record_refusal(
@@ -5999,6 +6564,15 @@ def _serve_connection(
                     response = store.remote_admit(
                         dict(request["request"]), registry
                     )
+                elif operation == "pro_service_digest":
+                    if role != "runner":
+                        raise ForbiddenError("only the fenced scheduler may request Pro service replay")
+                    if registry is None:
+                        raise RuntimeError("the remote capability registry is unavailable")
+                    response = {
+                        "ok": True,
+                        "digest": store.pro_service_digest(dict(request["request"]), registry),
+                    }
                 elif operation == "agent_mint":
                     if role != "runner":
                         raise ForbiddenError(
@@ -6082,7 +6656,9 @@ def _agent_claims(
         json.loads(token.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, TypeError) as error:
         raise ForbiddenError("agent capability encoding is malformed") from error
-    return store.verify_agent_token(token, key, principal=principal)
+    return store.verify_agent_token(
+        token, key, principal=principal, read_only=request.get("op") in _FAMILY_READ_OPERATIONS,
+    )
 
 
 def _standing_principal(peer_uid: int, deployment: ControlDeployment | None = None) -> str:
@@ -6153,7 +6729,7 @@ def handle_agent(
             _refuse(connection, f"peer identity: {error}")
             return
         with connection.makefile("rwb") as stream:
-            for raw in stream:
+            for raw in iter(lambda: stream.readline(MAX_LINE_BYTES + 1), b""):
                 if len(raw) > MAX_LINE_BYTES:
                     stream.write(b'{"ok":false,"error":"request too large"}\n')
                     stream.flush()
@@ -6169,7 +6745,18 @@ def handle_agent(
                     if "client_session" in request:
                         raise ForbiddenError("client session nonce must pass through the forced gateway")
                     remote_principal = store.remote_principal(uid)
-                    if isinstance(remote_principal, str):
+                    if operation in {ATTEMPTS_SHADOW, ATTEMPT_RESULT}:
+                        if remote_principal is not None:
+                            raise ForbiddenError("node observations require the authenticated node relay")
+                        principal = _peer_principal(store, uid)
+                        if (principal != store.deployment.relay_principal
+                                or "capability" in request or "server_session_namespace" in request):
+                            raise ForbiddenError("node observations require the authenticated node relay")
+                        if canonical_json(request) + b"\n" != raw:
+                            raise AiLinkError("node observation request must be canonical")
+                        receiver = store.pushed_results if operation == ATTEMPT_RESULT else store.shadow_reports
+                        response = receiver.receive(principal, request["request"])
+                    elif isinstance(remote_principal, str):
                         principal = remote_principal
                         response = store.remote_request(request, peer_uid=uid, principal=remote_principal, key=key)
                     elif "all_mine" in request["request"]:
@@ -6202,6 +6789,14 @@ def handle_agent(
                                 "provider_result",
                             ],
                         }
+                        try:
+                            principal = _peer_principal(store, uid)
+                        except ForbiddenError:
+                            pass  # Ping remains available before authentication.
+                        if principal == store.deployment.relay_principal:
+                            response["operations"].append(ATTEMPTS_SHADOW)
+                            if store.pushed_results.enabled():
+                                response["operations"].append(ATTEMPT_RESULT)
                     elif operation == "renew":
                         principal = _peer_principal(store, uid)
                         if principal != store.deployment.relay_principal:
@@ -6416,10 +7011,7 @@ def handle_agent(
                             )
                         recovery_read = (
                             manual_peer and request.get("capability") is None
-                            and operation in {
-                                "family_status", "family_result", "family_artifacts",
-                                "family_artifact", "family_messages", "children",
-                            }
+                            and operation in _FAMILY_READ_OPERATIONS
                         )
                         recovered = None
                         family_request = dict(request.get("request") or {})
@@ -6438,11 +7030,8 @@ def handle_agent(
                         manual_claims = (
                             store.manual_claims_for_peer(
                                 peer_pid, uid, principal=principal,
-                                recovery_read=operation in {
-                                    "children", "family_messages", "family_status",
-                                    "family_result", "family_artifacts", "family_artifact",
-                                    "family_rescue",
-                                },
+                                recovery_read=operation in _FAMILY_READ_OPERATIONS,
+                                recovery_rescue=operation == "family_rescue",
                                 target_task_id=family_request.get("task_id"),
                             )
                             if manual_peer and recovered is None else None
@@ -6515,7 +7104,7 @@ def handle_agent(
                             )
                         else:
                             response = store.agent_family_read(
-                                str(operation), dict(request.get("request") or {}), claims
+                                str(operation), dict(request.get("request") or {}), claims, peer_uid=uid
                             )
                     else:
                         raise ForbiddenError("operation is not on the task-family surface")
@@ -6731,7 +7320,7 @@ def load_remote_keys(path: Path, deployment: ControlDeployment | None = None) ->
         raise ValueError("remote signing key directory must be private to the authority")
     result: dict[str, Path] = {}
     deployment = deployment or _legacy_deployment()
-    for host in (deployment.mac_host, *sorted(deployment.linux_hosts | deployment.named_mac_hosts)):
+    for host in (deployment.mac_host, *sorted(deployment.linux_hosts | deployment.named_mac_hosts | deployment.node_agent_keys)):
         candidate = path / f"{host}.ed25519"
         try:
             descriptor = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -6771,7 +7360,7 @@ def _inventory_present(path: str) -> bool:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="controld")
-    operator_gc = "--gc-results" in argv
+    operator_gc = "--gc-results" in argv or "--compact-ledger" in argv
     parser.add_argument("--socket", required="--check" not in argv and not operator_gc)
     parser.add_argument("--store", required="--check" not in argv and not operator_gc)
     parser.add_argument(
@@ -6816,8 +7405,28 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--check", action="store_true", help="validate and exit")
     parser.add_argument("--gc-results", action="store_true", help="root-only expired result GC (dry run)")
     parser.add_argument("--gc-execute", action="store_true", help="execute expired result GC")
+    parser.add_argument("--compact-ledger", action="store_true", help="compact the coordinator event ledger")
+    parser.add_argument("--scheduled", action="store_true", help="only compact a previously migrated control store")
+    compact_mode = parser.add_mutually_exclusive_group()
+    compact_mode.add_argument("--dry-run", action="store_true", help="preview ledger compaction (default)")
+    compact_mode.add_argument("--execute", action="store_true", help="publish the compacted ledger atomically")
     args = parser.parse_args(argv)
 
+    if args.compact_ledger:
+        if args.gc_results or args.gc_execute or args.check:
+            parser.error("--compact-ledger must run as a separate command")
+        if args.scheduled and not args.execute:
+            parser.error("--scheduled requires --compact-ledger --execute")
+        path = Path(args.store or "/var/lib/ai-link/control.sqlite3")
+        try:
+            stats = compact_control(path, execute=args.execute, scheduled=args.scheduled)
+        except (AiLinkError, OSError, ValueError, sqlite3.Error, MemoryError) as error:
+            print(f"ledger compaction failed for {path} ({type(error).__name__}): {error}", file=sys.stderr)
+            return 1
+        print(json.dumps(stats, sort_keys=True))
+        return 0
+    if args.execute or args.dry_run or args.scheduled:
+        parser.error("--execute and --dry-run require --compact-ledger")
     if args.gc_execute and not args.gc_results:
         parser.error("--gc-execute requires --gc-results")
     if args.gc_results:
@@ -6863,7 +7472,7 @@ def main(argv: list[str]) -> int:
     registry_problem = None
     if args.registry and EVENT_SPECS is not None:
         try:
-            registry = load_registry(Path(args.registry), require_authority=True)
+            registry = LiveRegistry(Path(args.registry), require_authority=True)
         except Exception as error:  # noqa: BLE001 - reported, then fatal
             registry_problem = f"registry: {error}"
     deployment = ControlDeployment() if EVENT_SPECS is not None else None

@@ -14,12 +14,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fleet_marshal.blobstore import BlobStore, blob_root_lock
+from fleet_marshal.core_profile import CODEX_MAC
 from fleet_marshal.delegation import MAC_CODEX
 from fleet_marshal.engine import Engine
 from fleet_marshal.errors import AiLinkError, ForbiddenError
 from fleet_marshal.results import Artifact, ResultStore, _GcProjection, _gc_authority_states, gc_accepted_results
 from fleet_marshal.state import apply_event
-from fleet_marshal.util import hash_object, new_task_id, sha256
+from fleet_marshal.util import hash_object, new_event_id, new_task_id, sha256
 
 from .harness import TempCase
 from .test_inherited_delegation import load_controld
@@ -68,9 +69,10 @@ class AcceptedResultGcTests(TempCase):
         self.blobs.put(content, expected_sha256=digest)
         self.blobs.bind_kind(digest, "artifact")
         self.states[task_id] = SimpleNamespace(
+            packet={"target_agent": "codex", "target_host": CODEX_MAC},
             results={payload["result_id"]: payload},
             accepted_results={payload["result_id"]: {"accepted_by": "owner", "accepted_at": stamp}} if accepted else {},
-            is_terminal=terminal, status=status, lane=MAC_CODEX, route_binding=None, last_seq=0,
+            compacted=False, mode="ask", is_terminal=terminal, status=status, lane=MAC_CODEX, route_binding=None, last_seq=0,
             session=None, attempt=1, event_count=0, idempotency_keys=set(), repo="repo", task_id=task_id, unfinished_transfers=set(),
             result={"completed_at": stamp}, failure={"failed_at": stamp},
             cancellation={"cancelled_at": stamp}, terminal_cleanup={"state": "completed"},
@@ -99,12 +101,33 @@ class AcceptedResultGcTests(TempCase):
         state = SimpleNamespace(
             results={payload["result_id"]: payload},
             accepted_results={payload["result_id"]: {"accepted_by": "owner"}},
-            latest_result=lambda: payload,
+            latest_result=lambda: payload, mode="ask",
         )
         engine = SimpleNamespace(task=lambda _task_id: state, results=reader)
         with patch.object(reader, "load_from_cas", side_effect=AssertionError("unexpected CAS fallback")):
             self.assertEqual(Engine.load_result(engine, task_id)["final"], "retained final answer")
         self.assertEqual(self.collect()["removed_objects"], 0)
+
+    def test_compacted_cleanup_protects_shared_cas_until_cleanup_completes(self):
+        from fleet_marshal.compact_task import gc_bindings
+
+        key, pending, directory = self.stage(content=b"shared cleanup artifact")
+        self.stage(content=b"shared cleanup artifact")
+        state = self.states[key]
+        state.compacted_gc = {}
+        state.compacted_gc = gc_bindings(state)
+        state.results = {}
+        state.compacted = True
+        state.cleanup_launch_sha256 = "a" * 64
+        state.session = {"session_id": key, "workdir": "repo"}
+        state.terminal_cleanup = {"state": "pending"}
+        digest = pending["artifacts"][0]["sha256"]
+        self.collect()
+        self.assertTrue(self.blobs.path(digest).is_file())
+        state.terminal_cleanup["state"] = "completed"
+        self.collect()
+        self.assertFalse(self.blobs.path(digest).exists())
+        self.assertFalse((directory / "artifacts" / "report.md").exists())
 
     def test_new_put_does_not_restore_expired_authority_for_another_kind(self):
         _, payload, _ = self.stage(accepted=True, content=b"new handoff")
@@ -184,7 +207,7 @@ class AcceptedResultGcTests(TempCase):
         payload = {"result_id": result_id, "accepted_by": "owner"}
         record = {
             "schema_version": 2, "seq": 1, "event": "result_accepted",
-            "task_id": task_id, "event_id": "event-12345678-1234567890abcdef",
+            "task_id": task_id, "event_id": new_event_id(),
             "idempotency_key": "accept:" + result_id, "recorded_at": stamp,
             "previous_record_sha256": "0" * 64, "payload": payload,
         }
@@ -369,7 +392,7 @@ class AcceptanceAuthorityTests(TempCase):
             "INSERT INTO events (event,event_id,task_id,idempotency_key,recorded_at,"
             "peer_uid,peer_role,previous_record_sha256,record_sha256,payload) "
             "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            ("result_accepted", "event-12345678-1234567890abcdef", task_id,
+            ("result_accepted", new_event_id(), task_id,
              "accept:" + result_id, "2026-10-14T10:02:00Z", 1000,
              "family-authority", "0" * 64, "1" * 64,
              json.dumps({"result_id": result_id, "accepted_by": parent_id})),
@@ -416,12 +439,46 @@ class AcceptanceAuthorityTests(TempCase):
         with self.assertRaisesRegex(AiLinkError, "ledger chain"):
             _gc_authority_states(self.root / "control.sqlite3")
 
+    def test_gc_reprojects_and_verifier_replays_new_control_segment(self):
+        import runpy
+        from fleet_marshal.control_compaction import compact_control
+
+        engine = self.engine()
+        hot = self.submit(engine).task
+        old = self.submit(engine, prompt="retired task").task
+        engine.cancel(old.task_id, "owner cancelled")
+        db_file = self.root / "rotate.sqlite3"
+        store = load_controld().ControlStore(db_file)
+        self.addCleanup(store.close)
+        for record in engine.ledger.read_verified():
+            store.connection.execute(
+                "INSERT INTO events (seq,event,event_id,task_id,idempotency_key,recorded_at,"
+                "previous_record_sha256,record_sha256,peer_uid,peer_role,payload) "
+                "VALUES (:seq,:event,:event_id,:task_id,:idempotency_key,:recorded_at,"
+                ":previous_record_sha256,:record_sha256,0,'owner',:payload)",
+                {**record, "payload": json.dumps(record["payload"])},
+            )
+        store.connection.commit()
+        snapshot = _GcProjection()
+        snapshot.advance(store.connection)
+        before = snapshot.states[hot.task_id]
+        future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8)
+        with patch("fleet_marshal.control_compaction.retention_enabled", return_value=True):
+            self.assertTrue(compact_control(db_file, execute=True, now=future)["executed"])
+        touched = snapshot.advance(store.connection)
+        self.assertEqual(touched, {old.task_id, hot.task_id})
+        self.assertEqual(snapshot.states[hot.task_id], before)
+        self.assertEqual(snapshot.states[old.task_id].status, "cancelled")
+        verifier = Path(__file__).parents[1] / "install/verify-ai-link-control.py"
+        count, tasks = runpy.run_path(str(verifier))["verify_journal"](db_file)
+        self.assertEqual((count, tasks), (len(store.records()), 2))
+
     def test_reducer_requires_strict_ancestor_and_terminal_exact_result(self):
         parent, child, foreign = new_task_id(), new_task_id(), new_task_id()
         result_id = "r-12345678-1234567890abcdef"
         def state(task_id, parent_id=None):
             return SimpleNamespace(
-                task_id=task_id, packet={"parent_task_id": parent_id}, status="completed",
+                task_id=task_id, packet={"parent_task_id": parent_id}, compacted=False, status="completed",
                 idempotency_keys=set(), results={result_id: {}}, accepted_results={},
                 updated_at="", last_seq=0, event_count=0,
             )
@@ -446,7 +503,7 @@ class AcceptanceAuthorityTests(TempCase):
         state = SimpleNamespace(
             task_id=task_id, packet={"parent_task_id": None,
                                      "delegation_authority": {"origin": "standing-policy"}},
-            status="completed", idempotency_keys=set(), results={result_id: {}},
+            compacted=False, status="completed", idempotency_keys=set(), results={result_id: {}},
             accepted_results={}, updated_at="", last_seq=0, event_count=0,
         )
         record = {"event": "result_accepted", "task_id": task_id,

@@ -38,7 +38,7 @@ from fleet_marshal.remote_capability import (
 )
 from fleet_marshal.util import hash_object, sha256
 
-from .harness import BASE_SHA, PACKAGE_ROOT, TempCase
+from .harness import BASE_SHA, CODEX_RESULT_PURPOSES, PACKAGE_ROOT, TempCase, terminal_reply
 from .test_endpoints import (
     CODEX_ENDPOINT,
     install_test_codex_endpoint,
@@ -612,7 +612,7 @@ class SparkResultIdentityTests(ProStartLifecycleCase):
                     acceptance = self.acceptance(engine, task)
                     if command.purpose == "codex-start":
                         return CommandOutcome(0, json.dumps(acceptance).encode())
-                    if command.purpose == "codex-get":
+                    if command.purpose in CODEX_RESULT_PURPOSES:
                         meta = {
                             "task_id": task.task_id,
                             "attempt": 1,
@@ -624,9 +624,10 @@ class SparkResultIdentityTests(ProStartLifecycleCase):
                             "model": SPARK_MODEL_RECEIPT,
                         }
                         meta[field] = value
-                        return CommandOutcome(
-                            0,
-                            json.dumps({"meta": meta, "final": "untrusted"}).encode(),
+                        return terminal_reply(
+                            command,
+                            meta=meta,
+                            final="untrusted",
                         )
                     return None
 

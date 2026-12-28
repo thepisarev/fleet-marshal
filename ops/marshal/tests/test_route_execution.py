@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 from .harness import REMOTE_HTTPS, TempCase
 
+from fleet_marshal.adapters.base import CommandOutcome, FakeExecutor
 from fleet_marshal.adapters.codex_pro import CodexProAdapter  # noqa: E402
 from fleet_marshal.core_profile import (  # noqa: E402
     CODEX_LINUX, CODEX_MAC, COORDINATOR, MAC_TRANSPORT_HELPER, PROFILE, TRANSPORT_PROFILES,
@@ -48,13 +49,14 @@ from fleet_marshal.inventory import (  # noqa: E402
     render,
 )
 from fleet_marshal.lanes import LANES, lane_for  # noqa: E402
-from fleet_marshal.linux_node_catalog import LINUX_HELPER, parse_linux_nodes  # noqa: E402
+from fleet_marshal.linux_node_catalog import LINUX_HELPER, LinuxNode, NodeAgentRoute, parse_linux_nodes  # noqa: E402
 from fleet_marshal.nodes import NodeAdmin, NodeLog  # noqa: E402
 from fleet_marshal.remote_capability import (  # noqa: E402
     execution_binding,
     expected_remote_request,
     validate_mint_request,
 )
+from fleet_marshal.util import canonical_json, hash_object, now_iso
 from fleet_marshal.topology import (  # noqa: E402
     RouteBinding,
     build_topology,
@@ -215,7 +217,8 @@ class RouteSelectsTheTransportTests(RouteCase):
         for command in (
             adapter.health(),
             adapter.status("demo", state.task_id, 1, "a" * 64),
-            adapter.fetch("demo", state.task_id, 1, "a" * 64),
+            adapter.fetch_manifest("demo", state.task_id, 1, "a" * 64),
+            adapter.fetch_chunk("demo", state.task_id, 1, "a" * 64, 1, "meta", 0, 1),
             adapter.cancel("demo", state.task_id, 1, "a" * 64),
         ):
             self.assertEqual(command.argv[2], self.alternate_endpoint, command.purpose)
@@ -455,6 +458,176 @@ class NamedLinuxRoutingTests(TempCase):
                         validate_mint_request(
                             {**request, field: wrong}, state, engine.registry, self.topology,
                         )
+
+    def test_terminal_cleanup_targets_import_even_before_claim(self):
+        node = self.nodes["lab-first"]
+        engine = self.engine(topology=self.topology)
+        task = self.submit(
+            engine, mode="review", target_host=node.host_id, target_agent="codex",
+            source_host=COORDINATOR, lane=node.lane_id,
+        ).task
+        engine.cancel(task.task_id, "fixture terminal before claim")
+        self.assertEqual([state.task_id for state in engine.terminal_cleanup_pending(node.lane_id)],
+                         [task.task_id])
+
+        def respond(command):
+            self.assertEqual(list(command.argv[2:4]), [node.endpoint_id, "cleanup"])
+            state = engine.task(task.task_id)
+            self.assertEqual(state.attempt, 0)
+            request = mint_request(expected_remote_request(state, engine.registry, "cleanup", self.topology))
+            self.assertEqual(request["operands"], list(command.argv[4:]))
+            self.assertEqual(request["attempt"], 1)
+            validate_mint_request(request, state, engine.registry, self.topology)
+            return CommandOutcome(0, canonical_json({
+                "state": "cleaned", "identity_retained": True, "attempts_expired": False,
+                "attempt_expiry": "unsupported",
+                "branch_kept": f"ai-link/{state.task_id.removeprefix('task-')}/attempt-1",
+            }))
+
+        outcome = engine.reconcile_terminal_cleanup(task.task_id, FakeExecutor(handler=respond))
+        self.assertEqual(outcome.exit_code, 0, engine.task(task.task_id).terminal_cleanup)
+        self.assertEqual(engine.task(task.task_id).terminal_cleanup["state"], "completed")
+        self.assertEqual(engine.terminal_cleanup_pending(node.lane_id), [])
+
+    def test_missing_base_on_named_linux_repeats_preflight_and_queues(self):
+        for support, allowed in ((True, True), (True, False), (False, True)):
+            with self.subTest(support=support, allowed=allowed):
+                self.check_missing_base(support=support, allowed=allowed)
+
+    def test_missing_base_on_named_claude_uses_its_pair(self):
+        codex = self.nodes["lab-first"]
+        claude = NodeAgentRoute(codex.host_id, "claude", codex.ssh)
+        self.nodes[codex.host_id] = LinuxNode(codex.host_id, host=codex.host, routes={"claude": claude})
+        value = document(self.inventory)
+        entry = value["nodes"][lane_node(self.inventory, codex.lane_id).node_id]
+        entry.update(profile="claude-linux", lane=claude.lane_id)
+        entry["routes"]["primary"]["endpoint"] = claude.endpoint_id
+        with patch("fleet_marshal.execution_routes.qualified_claude_route", return_value=True), \
+                patch("fleet_marshal.node_execution_profiles.require_enabled"), \
+                patch("fleet_marshal.node_execution_profiles.queue_grant", return_value=None), \
+                patch("fleet_marshal.node_execution_profiles.submission_binding", return_value={
+                    "node_execution_profile": "strict", "node_execution_profile_sha256": "a" * 64,
+                }):
+            topology = build_topology(parse_inventory(value, source="named Claude"), state_dir=self.state_dir)
+            self.check_missing_base(support=True, allowed=True, agent="claude", topology=topology)
+
+    def test_a_task_from_another_checkout_does_not_look_for_a_coordinator_source(self):
+        # `node add --allow-source-history` alone leaves the project without a coordinator entry.
+        from types import SimpleNamespace
+
+        from fleet_marshal.kz_capability import delegated_base_transfer_allowed
+
+        route = self.nodes["lab-first"].route("codex")
+        engine = self.engine(topology=self.topology)
+        hosts = engine.registry.repository("demo")["hosts"]
+        hosts[route.host_id]["source_pack_agents"] = ["codex"]
+        hosts.pop(COORDINATOR)
+        state = SimpleNamespace(
+            lane=route.lane_id, repo="demo", mode="review", delegation_authority=None, parent_task_id=None,
+            packet={"target_agent": "codex", "target_host": route.host_id, "repo": "demo"},
+            route_binding={"profile": "codex-linux", "endpoint": route.endpoint_id},
+            preflight={"ok": True, "host": "operator-src", "facts": {}}, target_preflight=None,
+        )
+        with patch("fleet_marshal.kz_capability._delegated_base_binding_allowed", return_value=False):
+            self.assertFalse(delegated_base_transfer_allowed(state, engine.registry))
+            state.preflight["host"] = COORDINATOR
+            with self.assertRaises(AiLinkError):
+                delegated_base_transfer_allowed(state, engine.registry)
+
+    def check_missing_base(self, *, support, allowed, agent="codex", topology=None):
+        from fleet_marshal.base_import import spool_path
+        from fleet_marshal.kz_capability import expected_operands
+
+        from fleet_marshal.node_contract import CLAUDE_MODEL, PROFILE_BINDING_FIELDS
+
+        route = self.nodes["lab-first"].route(agent)
+        topology = topology or self.topology
+        engine = self.engine(topology=topology)
+        location = engine.registry.host("demo", route.host_id)
+        if allowed:
+            location["source_pack_agents"] = [agent]
+        task = self.submit(
+            engine, mode="implement" if agent == "claude" else "review",
+            scope=["README.md"] if agent == "claude" else (),
+            target_host=route.host_id, target_agent=agent,
+            source_host=COORDINATOR, lane=route.lane_id, memory_policy="clean",
+        ).task
+        self.assertEqual(task.preflight["host"], COORDINATOR)
+        engine.authorize_when_ready(task.task_id, task.packet_sha256, request_id=f"run:{task.task_id}")
+        common = {
+            "task_id": task.task_id, "attempt": 1, "packet_sha256": task.packet_sha256,
+            "base_sha": task.packet["base_sha"], "repo_identity": task.packet["repo_identity"],
+        }
+        project = engine.remote_project(task)
+        task_uuid = task.task_id.removeprefix("task-")
+        feature = {"exact_base_import": 1, "incremental_base_import": 1} if support else {}
+        profile = {}
+        if agent == "claude":
+            feature["node_execution_profile"] = 1
+            profile = {field: task.packet[field] for field in PROFILE_BINDING_FIELDS}
+            profile["model"] = CLAUDE_MODEL
+        have = "b" * 40
+        pack = {"schema_version": 2, **common, "have_sha": have,
+                "pack_sha256": "c" * 64, "pack_bytes": 300}
+        imported = False
+
+        def respond(command):
+            nonlocal imported
+            if command.argv[-1] == "health":
+                return CommandOutcome(0, canonical_json({"features": feature}))
+            if command.purpose == "codex-target-preflight":
+                return CommandOutcome(0, canonical_json({
+                    **common, **profile, "protocol_version": 1, "host": route.host_id, "project": project,
+                    "mode": task.mode, "scope_sha256": hash_object(list(task.packet["scope"])),
+                    "checked_at": now_iso(), "endpoint_sha256": "c" * 64,
+                    "branch": f"ai-link/{task_uuid}/attempt-1",
+                    "worktree": f"/worktrees/{task_uuid}/attempt-1",
+                    "expected_repo_identity": common["repo_identity"],
+                    "ok": imported, "features": feature,
+                    "checks": {"base_present": imported, "branch_available": True,
+                               "worktree_available": True, "resources": True, "codex": True,
+                               "restore_helper": True, "repo_identity": True},
+                    "facts": {"incremental_base_have_sha": have},
+                }))
+            if command.purpose == "export-base":
+                self.assertEqual(command.argv[-1], have)
+                expected_operands(task, engine.registry, "export-base")
+                return CommandOutcome(0, canonical_json({
+                    **pack, "state": "ready", "source_head": common["base_sha"],
+                    "spool_path": str(spool_path(task.task_id, 1)), "source_head_unchanged": True,
+                    "source_index_unchanged": True, "source_worktree_unchanged": True,
+                }))
+            if command.purpose == "codex-import-base":
+                request = mint_request(expected_remote_request(task, engine.registry, "import-base", topology))
+                request["operands"] += [have, "300", pack["pack_sha256"]]
+                request["payload_sha256"] = pack["pack_sha256"]
+                claims = validate_mint_request(request, task, engine.registry, topology)
+                self.assertEqual(claims["endpoint"], route.endpoint_id)
+                with self.assertRaises(AiLinkError):
+                    validate_mint_request({**request, "attempt": 2}, task, engine.registry, topology)
+                imported = True
+                return CommandOutcome(0, canonical_json({
+                    **pack, "state": "imported", "project": project, "host": route.host_id,
+                    "pack_id": "d" * 40, "quarantine_ref": f"refs/ai-link/import/{task_uuid}/attempt-1",
+                    "head_unchanged": True, "index_unchanged": True, "worktree_unchanged": True,
+                    "closure_complete": True,
+                }))
+            self.assertEqual(command.purpose, "base-spool-cleanup")
+            return CommandOutcome(0, canonical_json({"state": "cleaned", "task_id": task.task_id, "attempt": 1}))
+
+        executor = FakeExecutor(handler=respond)
+        outcome = engine.target_preflight(task.task_id, executor)
+        if support and allowed:
+            self.assertEqual(outcome.status, "queued", outcome.detail)
+            self.assertEqual([call.purpose for call in executor.calls if call.argv[-1] != "health"], [
+                "codex-target-preflight", "export-base", "codex-import-base", "base-spool-cleanup",
+                "codex-target-preflight",
+            ])
+        else:
+            self.assertEqual(outcome.status, "failed")
+            self.assertIn("source pack transfer is not authorized" if support else
+                          "base not present on node, update the node", outcome.detail)
+            self.assertEqual([call.purpose for call in executor.calls], ["codex-target-preflight"])
 
     def test_unknown_and_foreign_endpoints_cannot_resolve_a_binding(self):
         first, second = self.nodes.values()

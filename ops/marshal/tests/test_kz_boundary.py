@@ -203,13 +203,38 @@ class BoundaryCase(TempCase):
                         )
                     self.assertTrue(result.ok)
                     argv = execute.call_args.args[0]
-                    safe = f"safe.directory={self.root}"
-                    self.assertEqual(safe in argv, expects_safe)
-                    self.assertEqual(
-                        execute.call_args.kwargs["drop_to_agent"], not expects_safe
-                    )
+                    identity = [] if expects_safe else ["--as-user", agent_user]
+                    self.assertEqual(argv, [
+                        sys.executable, "-IB", self.session.host_git.__file__, *identity, "--trusted", ".",
+                        "rev-parse", "--is-inside-work-tree",
+                    ])
+                    self.assertEqual(execute.call_args.kwargs["cwd_fd"], checkout.fd)
+                    self.assertIn(checkout.fd, execute.call_args.kwargs["pinned_fds"])
+                    self.assertFalse(execute.call_args.kwargs["drop_to_agent"])
         finally:
             checkout.close()
+
+    @unittest.skipUnless(os.geteuid() == 0 and sys.platform.startswith("linux"),
+                         "requires the privileged Linux session helper")
+    def test_dedicated_provider_root_rejects_foreign_filtered_checkout(self):
+        owner = pwd.getpwnam("nobody")
+        subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)
+        subprocess.run(["git", "-C", str(self.checkout), "config", "filter.w.clean", "false"],
+                       check=True)
+        (self.checkout / ".git/info/attributes").write_text("* filter=w\n")
+        (self.checkout / "file").touch()
+        os.chown(self.checkout, owner.pw_uid, owner.pw_gid)
+        self.session.AGENT_USER = self.session.REVIEW_USER
+        checkout = self.session.pin_directory(str(self.checkout), "registered checkout")
+        self.addCleanup(checkout.close)
+        result = self.session._PinnedCheckoutGit(checkout).run(["status", "--porcelain"], self.checkout)
+        self.assertFalse(result.ok)
+        self.assertIn("filter.w.clean", result.stderr)
+        with self.assertRaises(SystemExit) as refusal:
+            self.session.execute([self.session.GIT_BIN, "worktree", "list"], "preflight",
+                                 git_checkout=checkout, drop_to_agent=False)
+        self.assertEqual(refusal.exception.code, 65)
+        self.assertFalse(self.record.exists())
 
     def record_session_cli(self, output: str) -> None:
         path = self.recorder("provider-session", output)
@@ -1107,6 +1132,68 @@ class ManagedClaudeDriverTests(TempCase):
 
 
 class SessionEndpointTests(BoundaryCase):
+    def crlf_checkout_fixture(self):
+        self.session.GIT_BIN = "/usr/bin/git"
+        git = [self.session.GIT_BIN, "-C", str(self.checkout)]
+        subprocess.run(git + ["init", "-q"], check=True)
+        attributes = b"*.txt text eol=crlf\n"
+        contents = b"line\n" * 512
+        (self.checkout / ".gitattributes").write_bytes(attributes)
+        (self.checkout / "expanded.txt").write_bytes(contents)
+        subprocess.run(git + ["add", ".gitattributes", "expanded.txt"],
+                       check=True, capture_output=True)
+        subprocess.run(git + [
+            "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "--no-gpg-sign", "-qm", "base",
+        ], check=True)
+        base = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+        limit = 2 * 4096 + len(attributes) + len(contents) + contents.count(b"\n") // 2
+        limited = self.root / "limited-host-git.py"
+        limited.write_text(Path(self.session.host_git.__file__).read_text().replace(
+            "MAX_CHECKOUT_BYTES = 1024 * 1024 * 1024", f"MAX_CHECKOUT_BYTES = {limit}",
+        ))
+        self.worktree_root.mkdir()
+        if not Path("/proc/self/fd").is_dir():
+            # Darwin's /dev/fd cannot address a child of a directory fd.
+            self.session._fd_path = lambda descriptor: str(self.worktree_root.resolve())
+        return git, base, limited, contents.replace(b"\n", b"\r\n")
+
+    def test_prepare_review_rejects_materialized_checkout_over_limit(self):
+        git, base, limited, _contents = self.crlf_checkout_fixture()
+        task_id = "task-ae000000-0000-4000-8000-00000000d140"
+        review = self.worktree_root / "review"
+        self.session.REVIEW_RUNTIME_ROOT = self.root / "review-contexts"
+        request = (
+            f"prepare-review {self.checkout} {review} {base} {task_id} "
+            "1 1 broker-submit - - - - -"
+        )
+        before = subprocess.check_output(git + ["worktree", "list", "--porcelain"])
+        with patch.object(self.session.host_git, "__file__", str(limited)):
+            code, out, err = self.call(request)
+        self.assertEqual(code, 65, err)
+        self.assertIn(b"materialized checkout exceeds its byte limit", err)
+        self.assertEqual(out, b"")
+        self.assertFalse(review.exists())
+        self.assertFalse((self.session.REVIEW_RUNTIME_ROOT / task_id).exists())
+        self.assertEqual(subprocess.check_output(git + ["worktree", "list", "--porcelain"]), before)
+
+    def test_prepare_rejects_materialized_checkout_over_limit_and_can_retry(self):
+        git, base, limited, contents = self.crlf_checkout_fixture()
+        branch = "ai-link/ae000000-0000-4000-8000-00000000d140"
+        worktree = self.worktree_root / "attempt"
+        request = f"prepare {self.checkout} {worktree} {branch} {base}"
+        before = subprocess.check_output(git + ["worktree", "list", "--porcelain"])
+        with patch.object(self.session.host_git, "__file__", str(limited)):
+            code, out, err = self.call(request)
+        self.assertEqual(code, 65, err)
+        self.assertIn(b"materialized checkout exceeds its byte limit", err)
+        self.assertEqual(out, b"")
+        self.assertFalse(worktree.exists())
+        self.assertEqual(subprocess.check_output(git + ["worktree", "list", "--porcelain"]), before)
+        code, _, err = self.call(request)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((worktree / "expanded.txt").read_bytes(), contents)
+
     def test_private_preflight_receipt_matches_legacy_wire_bytes(self):
         from fleet_marshal.gitpreflight import Check, PreflightReport
 
@@ -2431,6 +2518,46 @@ class SessionEndpointTests(BoundaryCase):
         self.assertEqual(reused[2], b"")
         self.assertEqual(reused[1], first[1])
 
+    def test_exact_base_export_requires_native_registered_history(self):
+        operands, base, _status, _index = self.prepare_private_source()
+        other = self.root / "other-source"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+
+        def git(path, *args, **options):
+            return subprocess.check_output(["git", "-C", str(path), *args], **options)
+
+        git(other, "-c", "user.name=Fixture", "-c", "user.email=t@t",
+            "commit", "--allow-empty", "-qm", "unrelated")
+        outside = git(other, "rev-parse", "HEAD").decode().strip()
+        alternate = self.checkout / ".git/objects/info/alternates"
+        alternate.write_text(str(other / ".git/objects") + "\n")
+        foreign = [*operands[:4], outside, operands[5]]
+        for kind in ("alternate", "alternate-only ref", "unreachable native object"):
+            with self.subTest(kind=kind):
+                if kind == "alternate-only ref":
+                    git(self.checkout, "update-ref", "refs/heads/fixture", outside)
+                if kind == "unreachable native object":
+                    git(self.checkout, "update-ref", "-d", "refs/heads/fixture")
+                    pack = git(other, "pack-objects", "--stdout", "--revs",
+                               input=(outside + "\n").encode())
+                    git(self.checkout, "index-pack", "--stdin", input=pack)
+                self.assertEqual(git(self.checkout, "cat-file", "-t", outside).strip(), b"commit")
+                refused = self.call(
+                    "export-base " + " ".join(foreign),
+                    capability=self.exact_base_capability("export-base", foreign),
+                )
+                self.assertEqual(refused[0], 65, refused[2])
+                self.assertIn(b"source history", refused[2])
+                self.assertFalse((self.session.BASE_SPOOL_ROOT / operands[1]).exists())
+        # Native history remains usable with an alternate configured.
+        git(self.checkout, "pack-refs", "--all")
+        exported = self.call(
+            "export-base " + " ".join(operands),
+            capability=self.exact_base_capability("export-base", operands),
+        )
+        self.assertEqual(exported[0], 0, exported[2])
+        self.assertEqual(json.loads(exported[1])["base_sha"], base)
+
     def test_exact_base_export_preserves_a_preexisting_dirty_source(self):
         operands, base, _status, index = self.prepare_private_source()
         tracked = self.checkout / "private.bin"
@@ -2467,8 +2594,8 @@ class SessionEndpointTests(BoundaryCase):
         tracked.write_bytes(tracked.read_bytes() + b"dirty before pack\n")
         real_pack = self.session._write_exact_pack
 
-        def mutate_after_pack(checkout, output_fd, base_sha):
-            real_pack(checkout, output_fd, base_sha)
+        def mutate_after_pack(checkout, output_fd, base_sha, history_git, have_sha):
+            real_pack(checkout, output_fd, base_sha, history_git, have_sha)
             tracked.write_bytes(tracked.read_bytes() + b"changed during pack\n")
 
         with patch.object(self.session, "_write_exact_pack", mutate_after_pack):
@@ -3320,13 +3447,30 @@ class SessionEndpointTests(BoundaryCase):
     def test_prepare_issues_exactly_the_command_the_provision_plan_describes(self):
         """Both sides derive the same git invocation, independently."""
         repo = self.checkout
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
         worktree = self.root / "worktrees" / "new"
         branch = "ai-link/ae000000-0000-4000-8000-00000000d140"
-        base = "a" * 40
-        code, _, stderr = self.call(f"prepare {repo} {worktree} {branch} {base}")
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "commit", "--allow-empty", "--no-gpg-sign", "-qm", "base"],
+            check=True,
+        )
+        base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        execute = self.session.execute
+
+        def record_and_create(argv, verb, stdin=None, **kwargs):
+            completed = execute(argv, verb, stdin, **kwargs)
+            if argv[:3] == [self.session.GIT_BIN, "worktree", "add"] and not completed.returncode:
+                worktree.mkdir()
+            return completed
+
+        with patch.object(self.session, "execute", side_effect=record_and_create):
+            code, _, stderr = self.call(f"prepare {repo} {worktree} {branch} {base}")
         self.assertEqual(code, 0, stderr)
         plan = ProvisionPlan(repo, branch, worktree, base)
         argv = self.recorded()["argv"]
+        self.assertIn("core.hooksPath=/dev/null", argv[:argv.index("worktree")])
+        argv = argv[argv.index("worktree"):]
         self.assertEqual(argv[:5], plan.create_argv()[3:8])
         self.assertTrue(argv[5].startswith(("/proc/self/fd/", "/dev/fd/")))
         self.assertEqual(argv[6], base)

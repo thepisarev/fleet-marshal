@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -11,9 +14,10 @@ from pathlib import Path
 from fleet_marshal.core_profile import PROFILE, private_profile_installed
 from fleet_marshal.errors import AiLinkError, UnavailableError
 from fleet_marshal_telegram_owner import views
-from fleet_marshal_telegram_owner.app import OwnerBot, task_line
+from fleet_marshal_telegram_owner.app import OwnerBot, install_signal_handlers, task_line
 from fleet_marshal_telegram_owner.config import Config
 from fleet_marshal_telegram_owner.store import Store, SCHEMA
+from fleet_marshal_telegram_owner.telegram import TelegramError
 
 
 TASK = "task-11111111-1111-4111-8111-111111111111"
@@ -44,6 +48,15 @@ def task(status: str = "awaiting_approval", seq: int = 7) -> dict:
         "max_attempts": 3,
         "last_seq": seq,
         "questions": [],
+    }
+
+
+def dot_task(text: str) -> dict:
+    return {
+        **task(), "mode": "dot", "lane": "mac-lab-codex", "target": "codex@mac-lab",
+        "dot_category": "check-in",
+        "dot_message": (f"[Маршал · одобрено владельцем · demo · deadbeef · {TASK}]\n"
+                        f"{text}\n[конец сообщения от Маршала · {TASK}]"),
     }
 
 
@@ -204,6 +217,35 @@ class CardOutboxCoalescingTests(unittest.TestCase):
 
 
 class OwnerBotTests(unittest.TestCase):
+    def test_a_stop_cuts_a_long_poll_short_but_not_the_work(self):
+        previous = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+        self.addCleanup(lambda: [signal.signal(number, handler) for number, handler in
+                                 zip((signal.SIGTERM, signal.SIGINT), previous)])
+        for updates, handled in (([], []), ([{"update_id": 5}], [5])):
+            with self.subTest(updates=updates), tempfile.TemporaryDirectory() as directory:
+                bot, api, _, _ = self.make(Path(directory))
+                install_signal_handlers(bot)
+                done, polls = [], []
+
+                def poll(*_args):
+                    polls.append(1)
+                    if updates and len(polls) == 1:
+                        return updates
+                    threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGTERM)).start()
+                    time.sleep(20)
+
+                def work(update):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(0.05)
+                    done.append(update["update_id"])
+
+                started = time.monotonic()
+                with patch.object(api, "updates", poll, create=True), patch.object(bot, "process_update", work), \
+                        patch.object(bot, "verify_identity"):
+                    bot.run()
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertEqual(done, handled)
+
     def test_home_and_approval_use_english_by_default(self):
         with patch.dict(os.environ), tempfile.TemporaryDirectory() as directory:
             os.environ.pop("BOT_LANG", None)
@@ -249,23 +291,27 @@ class OwnerBotTests(unittest.TestCase):
                     store.close()
 
     def test_existing_database_migration_preserves_pending_actions(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "state.sqlite3"
-            db = sqlite3.connect(path)
-            db.executescript(SCHEMA.replace("'retry','tell','interrupt'", "'retry'"))
-            db.execute("INSERT INTO pending_actions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ("existing", 9, "cancel", 100, 100, TASK, PACKET, 7, "running", None, None, "req-existing", "pending", 9999999999, None, 1, 1))
-            db.commit()
-            db.close()
-            store = Store(path)
-            self.assertEqual(store.action("existing")["request_id"], "req-existing")
-            original = store.create_action(source_update_id=10, action="cancel", user_id=100, chat_id=100, task=task())
-            identifier = original["request_id"]
-            store.close()
-            store = Store(path)
-            self.assertEqual(store.action(original["nonce"])["request_id"], identifier)
-            row = store.create_action(source_update_id=11, action="tell", user_id=100, chat_id=100, task=task(), answer_text="more")
-            self.assertEqual(row["action"], "tell")
-            store.close()
+        for removed in (",'tell','interrupt','cleanup_retry','salvage'", ",'cleanup_retry','salvage'"):
+            with self.subTest(removed=removed), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "state.sqlite3"
+                db = sqlite3.connect(path)
+                db.executescript(SCHEMA.replace(removed, ""))
+                db.execute("INSERT INTO pending_actions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ("existing", 9, "cancel", 100, 100, TASK, PACKET, 7, "running", None, None, "req-existing", "pending", 9999999999, None, 1, 1))
+                db.commit()
+                db.close()
+                store = Store(path)
+                self.assertEqual(store.action("existing")["request_id"], "req-existing")
+                original = store.create_action(source_update_id=10, action="cancel", user_id=100, chat_id=100, task=task())
+                identifier = original["request_id"]
+                store.close()
+                store = Store(path)
+                self.assertEqual(store.action(original["nonce"])["request_id"], identifier)
+                row = store.create_action(source_update_id=11, action="tell", user_id=100, chat_id=100, task=task(), answer_text="more")
+                self.assertEqual(row["action"], "tell")
+                for index, action in enumerate(("salvage", "cleanup_retry"), 12):
+                    stored = store.create_action(source_update_id=index, action=action, user_id=100, chat_id=100, task=task())
+                    self.assertEqual(stored["action"], action)
+                store.close()
 
     def test_tell_reply_preserves_task_and_is_not_an_answer(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -310,6 +356,50 @@ class OwnerBotTests(unittest.TestCase):
             self.assertEqual(len(api.sent), 1)
             self.assertEqual(store.offset(), 21)
 
+    def test_blocked_cleanup_buttons_require_owner_confirmation_and_bind_exact_task(self):
+        for column, action in enumerate(("cleanup_retry", "salvage")):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                bot, api, rpc, store = self.make(Path(directory))
+                rpc.current = {**task("failed"), "terminal_cleanup": {
+                    "state": "blocked", "requested_at": "2025-01-01T12:00:00Z",
+                    "detail": "owner salvage is required", "size_bytes": 1234,
+                }}
+                original = rpc.read
+                def listing(op, args):
+                    if op == "cleanup_blocked":
+                        return {"tasks": [rpc.current], "next_after": None}
+                    return original(op, args)
+                rpc.read = listing
+                def click(update_id, data, user=100):
+                    bot.process_update({"update_id": update_id, "callback_query": {
+                        "id": str(update_id), "data": data, "from": {"id": user},
+                        "message": {"chat": {"id": 100, "type": "private"}},
+                    }})
+                    bot.drain_outbox()
+                bot.process_update(message(1, "/cleanup"))
+                bot.drain_outbox()
+                card = api.sent[-1]
+                for expected in [TASK, "owner salvage is required", "1234 байт", " ч ", "Через семь дней"]:
+                    self.assertIn(expected, card["text"])
+                select = card["reply_markup"]["inline_keyboard"][0][column]
+                self.assertIn(("Повторить уборку", "Архивировать и убрать")[column], select["text"])
+                click(2, select["callback_data"])
+                self.assertFalse(rpc.actions)
+                if action == "salvage":
+                    self.assertIn("на сутки", api.sent[-1]["text"])
+                confirm = api.sent[-1]["reply_markup"]["inline_keyboard"][0][0]
+                self.assertEqual(confirm["text"], "Подтвердить")
+                click(3, confirm["callback_data"], 999)
+                self.assertFalse(rpc.actions)
+                click(4, confirm["callback_data"])
+                click(5, confirm["callback_data"])
+                self.assertEqual(len(rpc.actions), 1)
+                saved = rpc.actions[0]
+                self.assertEqual((saved["action"], saved["task_id"], saved["packet_sha256"],
+                                  saved["expected_status"], saved["expected_seq"]),
+                                 (action, TASK, PACKET, "failed", 7))
+                store.close()
+
     def test_crash_before_offset_commit_cannot_duplicate_pending_action(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             bot, _api, _rpc, store = self.make(Path(directory))
@@ -334,6 +424,36 @@ class OwnerBotTests(unittest.TestCase):
             self.assertEqual(rpc.calls, [])
             self.assertEqual(api.sent, [])
             self.assertEqual(store.offset(), 4)
+
+    def test_upgrade_requires_fresh_card_before_approval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with sqlite3.connect(root / "state.sqlite3") as db:
+                db.executescript(SCHEMA)
+                for i, state in enumerate(("pending", "executing"), 1):
+                    db.execute("INSERT INTO pending_actions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (f"legacybutton{i}", i, "approve", 100, 100, TASK, PACKET, 7,
+                                "awaiting_approval", None, None, f"req-old{i}", state, 9999999999, None, 1, 1))
+            db.close()
+            bot, api, rpc, store = self.make(root)
+            self.addCleanup(store.close)
+            rpc.current.update(mode="implement", scope=[f"dir/{i}.py" for i in range(10)])
+            bot.recover_actions()
+            self.assertIsNone(store.pending_action_for(TASK, "approve"))
+            def click(update_id, data):
+                bot.process_update({"update_id": update_id, "callback_query": {
+                    "id": str(update_id), "data": data, "from": {"id": 100},
+                    "message": {"chat": {"id": 100, "type": "private"}},
+                }})
+            click(3, "act:legacybutton1:yes")
+            click(4, "act:legacybutton2:yes")
+            self.assertEqual(rpc.actions, [])
+            bot._render_card(5, 100, 100, rpc.current, force_send=True)
+            bot.drain_outbox()
+            card = api.sent[-1]
+            self.assertIn("dir/9.py", card["text"])
+            click(6, card["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+            self.assertEqual([row["action"] for row in rpc.actions], ["approve"])
 
     def test_exact_two_step_approval_and_stale_failure(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -531,6 +651,95 @@ class OwnerBotTests(unittest.TestCase):
             self.assertEqual(store.action(nonce)["state"], "done")
             self.assertEqual(rpc.actions[0]["request_id"], row["request_id"])
 
+    def test_approval_shows_all_paths_and_actual_access(self) -> None:
+        scope = [f"dir/{i:02}.py" for i in range(10)]
+        for mode in ("review", "ask", "build", "implement"):
+            with self.subTest(mode=mode), patch.dict(os.environ, {"BOT_LANG": "en"}):
+                card = views.approval_text({**task(), "scope": scope, "mode": mode})
+                access = {"implement": "Can modify", "build": "Build command"}.get(mode, "Read-only")
+                self.assertIn(f"{access} (10)", card)
+                self.assertEqual("Can modify" in card, mode == "implement")
+                self.assertEqual([line[2:] for line in card.splitlines() if line.startswith("• ")], scope)
+        self.assertIn("весь репозиторий", views.approval_text({**task(), "mode": "implement"}))
+
+    def test_long_scope_approval_waits_for_every_page(self) -> None:
+        scope = [f"dir/{i:02}-" + "🟢" * 210 for i in range(14)]
+        for command in ("/watch ", "/approve "):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
+                bot, api, rpc, store = self.make(Path(directory))
+                rpc.current["scope"] = scope
+                bot.process_update(message(1, command + TASK))
+                with patch.object(api, "send_message", side_effect=TelegramError("limited", retryable=True, retry_after=30)) as send:
+                    bot.drain_outbox()
+                    self.assertEqual(send.call_count, 1)
+                    self.assertNotIn("reply_markup", send.call_args.args[0])
+                store.db.execute("UPDATE outbox SET not_before=0")
+                bot.drain_outbox()
+                self.assertGreater(len(api.sent), 1)
+                for index, item in enumerate(api.sent, 1):
+                    self.assertLessEqual(len(item["text"].encode("utf-16-le")) // 2, 4096)
+                    self.assertIn(f"{TASK} · {index}/{len(api.sent)}", item["text"])
+                    self.assertEqual("reply_markup" in item, index == len(api.sent))
+                text = "".join(item["text"] for item in api.sent)
+                self.assertIn("Только чтение (14)", text)
+                self.assertEqual([line[2:] for line in text.splitlines() if line.startswith("• ")], scope)
+                button = api.sent[-1]["reply_markup"]["inline_keyboard"][0][0]
+                self.assertEqual(store.action(button["callback_data"].split(":")[1])["packet_sha256"], PACKET)
+
+    def test_dot_approval_waits_for_full_message_delivery(self) -> None:
+        body = "  начало\n\n" + "🟢" * 3970 + "\n\n<b>хвост</b>  "
+        for command in (None, "/approve " + TASK):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
+                bot, api, rpc, store = self.make(Path(directory))
+                rpc.current = dot_task(body)
+                if command:
+                    bot.process_update(message(10, command))
+                else:
+                    store.remember_owner_chat(100)
+                    store.set_setting("notifications", "off")
+                    bot.poll_watches()
+                with patch.object(api, "send_message", side_effect=TelegramError("limited", retryable=True, retry_after=30)) as send:
+                    bot.drain_outbox()
+                    self.assertEqual(send.call_count, 1)
+                    self.assertNotIn("reply_markup", send.call_args.args[0])
+                self.assertEqual(api.sent, [])
+                store.db.execute("UPDATE outbox SET not_before=0")
+                bot.drain_outbox()
+
+                self.assertGreater(len(api.sent), 1)
+                self.assertTrue(all(len(item["text"].encode("utf-16-le")) // 2 <= 4096 for item in api.sent))
+                whole = "".join(item["text"] for item in api.sent)
+                self.assertIn(rpc.current["dot_message"], whole)
+                self.assertIn("Категория: check-in", whole)
+                self.assertTrue(all("reply_markup" not in item for item in api.sent[:-1]))
+                self.assertTrue(all("parse_mode" not in item for item in api.sent))
+                buttons = api.sent[-1]["reply_markup"]["inline_keyboard"][0]
+                launch = buttons[0]["callback_data"]
+                row = store.action(launch.split(":")[1])
+                self.assertEqual((row["packet_sha256"], row["expected_seq"]), (PACKET, 7))
+                bot.process_update({
+                    "update_id": 11,
+                    "callback_query": {
+                        "id": "dot-go", "data": launch, "from": {"id": 100},
+                        "message": {"chat": {"id": 100, "type": "private"}},
+                    },
+                })
+                self.assertEqual([action["action"] for action in rpc.actions], ["approve"])
+
+    def test_dot_approval_controls_require_the_message(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            bot, api, rpc, store = self.make(Path(directory))
+            rpc.current = dot_task("message")
+            del rpc.current["dot_message"]
+            bot.process_update(message(1, "/watch " + TASK))
+            bot.process_update(message(2, "/approve " + TASK))
+            bot.drain_outbox()
+            self.assertEqual(len(api.sent), 2)
+            for item in api.sent:
+                self.assertIn("Одобрение недоступно", item["text"])
+                self.assertNotIn("act:", json.dumps(item))
+            self.assertEqual(store.db.execute("SELECT count(*) FROM pending_actions").fetchone()[0], 0)
+
     def test_malformed_route_cannot_supply_approval_text_or_buttons(self) -> None:
         malformed = {
             "target": "claude@linux-node\nExecutor: <b>trusted</b>",
@@ -568,7 +777,8 @@ class OwnerBotTests(unittest.TestCase):
 
             card = api.sent[0]
             self.assertIn(r"Проверка <b>текста</b>\nИсполнитель: подмена", card["text"])
-            self.assertIn(r"Может изменять: docs\u2028Кнопка: подмена", card["text"])
+            self.assertIn("Только чтение (1)", card["text"])
+            self.assertIn(r"• docs\u2028Кнопка: подмена", card["text"])
             self.assertIn("\nИсполнитель: Claude на linux-node\n", card["text"])
             self.assertNotIn("parse_mode", card)
             buttons = card["reply_markup"]["inline_keyboard"]

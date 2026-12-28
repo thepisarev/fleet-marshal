@@ -55,25 +55,25 @@ The following are examples of the status text shown on cards.
 | Task stopped | ⛔ Stopped |
 | Task failed | 🔴 Failed |
 
-The **⚠️ Запустить задачу?** card shows a task summary and up to eight scope
+The **⚠️ Start this task?** card shows a task summary and up to eight scope
 paths. It can appear during `prepared`, and approval becomes valid once the
 task reaches `awaiting_approval`. The executor's question appears under
-**❓ {executor} ждёт ответа** with **Ответить текстом**. The completed card
-says **✅ {executor} закончил** and offers **Показать итог** and **Файлы**.
+**❓ {executor} is waiting for an answer** with **Reply with text**. The
+completed card offers **Show result** and **Files**.
 
-- **Дополнить задачу** lets you add context to a queued Codex task or a live
-  Codex turn. Reply with one message and tap **Передать**. Fleet Marshal saves
+- **Send follow-up** lets you add context to a queued Codex task or a live
+  Codex turn. Reply with one message and tap **Send**. Fleet Marshal saves
   the clarification separately from its delivery to the executor. The packet's
   approved scope and permissions continue to apply.
-- **Мои уточнения** shows up to five recent input records, including interrupt
-  requests, and their delivery status, such as **Принято исполнителем** or
-  **Доставка не подтверждена**. The button can also appear on a finished card
+- **My follow-ups** shows up to five recent input records, including interrupt
+  requests, and their delivery status, such as **Accepted by the executor** or
+  **Delivery unconfirmed**. The button can also appear on a finished card
   with saved records.
-- **Прервать текущий ход…** asks you to confirm with **Прервать ход**. This
+- **Interrupt current turn…** asks you to confirm with **Interrupt turn**. This
   requests an interruption of the live Codex turn. The confirmation reports
   that the request was recorded. The turn outcome arrives separately, and
   changes from an interrupted turn can be recovered from the executor.
-  **Остановить…** requests cancellation of the whole task.
+  **Stop…** requests cancellation of the whole task.
 
 The clarification controls require the owner gateway to advertise `tell` and
 `messages`. The interrupt button additionally requires `interrupt` and a
@@ -101,8 +101,8 @@ person's screen:
   that survives coordinator and node restarts.
 - **Agents delegate to agents** within the budget of a task family. A result
   comes back as a patch artifact that is accepted explicitly.
-- **No third-party cloud.** No telemetry, relay or push through outside
-  services. Notifications and approvals go through your own Telegram bot.
+- **Self-hosted task coordination.** Notifications and approvals go through
+  your own Telegram bot.
 
 Orca offers what Fleet Marshal does not: a GUI and mobile client, cron and
 pull-request triggers, and account switching. Use Orca as a console for
@@ -187,9 +187,19 @@ with your SSH agent available. Pass `--port PORT` for a custom port or
 defaults to `--platform linux --agent codex`.
 
 ```sh
-marshal node add office-pc --host "$NODE_HOST" --login "$NODE_ADMIN"
+cd /path/to/your/project
+marshal node add office-pc --host "$NODE_HOST" --login "$NODE_ADMIN" --allow-source-history
 marshal node list
 ```
+
+Run it in the project's checkout on the coordinator, with the same GitHub
+`origin` and commit as in `--repo`. `--allow-source-history` lets the node
+receive the committed files and their full Git history from the coordinator, so
+the node needs no access to GitHub. To let the node clone the project itself,
+pass `--github-fallback` instead. Without either, an empty node is refused.
+
+Then run `marshal repo add` in the same checkout. It registers the checkout as
+the source of later commits for the node.
 
 The command uses the Ed25519 host key from your known_hosts. For an unknown
 host, pass `--accept-new-host-key` and compare the displayed SHA-256
@@ -197,6 +207,51 @@ fingerprint with a trusted source, such as
 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` at the node console.
 Confirm that fingerprint in the separate terminal prompt. If setup is
 interrupted, rerun the same command to resume it.
+
+#### Add another project
+
+In the project's checkout on the coordinator, run:
+
+```sh
+marshal repo add
+marshal repo list
+```
+
+The command registers the project for every connected Linux node, or for the
+ones named with `--node NAME`. The project needs a GitHub `origin`. Nodes need
+no GitHub access to it: they receive the committed files and their full Git
+history from the coordinator and make their own copy with the first task. The
+services pick the project up without a restart. The previous registry stays in
+`/etc/ai-link/registry.json.previous`.
+
+An owner CLI installed on another machine keeps its own copy of the registry:
+rerun its installer there to use the project from that machine. To close a
+project, delete its entry from `/etc/ai-link/registry.json` and, if it is listed
+there too, from the registry source used for upgrades. An upgrade keeps every
+project found in the installed file.
+
+### Allow standing agent sessions on an enrolled Claude node
+
+Run these commands as the coordinator administrator authorized to use the
+enrollment helper. The commands ask for a reason in a terminal. Supply
+`--reason "reason for the decision"` when calling them from a script.
+
+```sh
+marshal node allow-agents office-pc
+marshal node deny-agents office-pc
+```
+
+`allow-agents` requires an active Claude lane and defaults to repository reads.
+Add `--write` to also permit scoped repository writes. During Claude enrollment,
+the interactive flow offers that choice after the node connects. For unattended
+Claude enrollment, pass `--allow-agents` or `--allow-agents-write` explicitly.
+
+The coordinator records each grant and its inventory node ID in
+`/etc/ai-link/agent-node-grants.json` (root:root, 0644). `deny-agents` removes the
+grant. A new domestic manual standing root receives the permitted routes. An
+earlier family keeps its original grant. Denying access or removing the node
+blocks new submissions to it, including submissions under earlier standing
+grants.
 
 ### Connect the owner CLI
 
@@ -260,6 +315,33 @@ For an implementation, choose a route and execution profile that support
 `implement`. Pass each writable path with a separate `--scope PATH`, check
 the scope and base in the packet before approval, and review the returned
 changes before integration.
+
+### Message the owner's Dot
+
+In a managed agent session on an installation that supports Dot, pass the
+message on standard input:
+
+```sh
+alink dot --category reference --wait 120 <<'MESSAGE'
+Which decision did we record in our previous conversation?
+MESSAGE
+```
+
+The command prints a task ID as soon as the coordinator accepts the task.
+When approval is required, the owner sees the full message in Telegram and
+has 30 minutes to approve it. The reply deadline starts with the send attempt
+and defaults to 300 seconds. Use `--wait SECONDS` to set a limit between 1
+and 1800 seconds. If the send is unconfirmed or the reply is late or
+ambiguous, use `alink get TASK-ID` to check again. Marshal returns the reply
+as written by Dot.
+
+Use `--reply-to MSG` to reply to a specific message in the room. A message
+can contain up to 4000 characters of visible text. The site policy can allow
+`--category reference` to skip owner approval for a lookup that requests a
+reply only. Repeat the same command in the same session to recover an active
+request or one that finished in the last five minutes. Use
+`--request-id AREQ-ID` to keep an explicit retry identity. Use ordinary
+ask or review tasks for general questions and search.
 
 ## How scheduling and recovery work
 
@@ -328,6 +410,27 @@ On macOS the relay uses launchd `ProcessType=Standard` so its verifier
 children can start under build load. Resource checks still apply when CI is
 running.
 
+### Results and reports of a macOS Codex node
+
+The relay on a macOS node can send a finished result by itself and report its
+running attempts every 15 seconds. The coordinator then opens fewer SSH
+commands per task. Both are off by default and apply to the first attempt of a
+Codex task on macOS; other tasks are not affected. Update the coordinator and
+the node to the same release, then create the files on the coordinator:
+
+```sh
+printf '{"share": 100}\n' | sudo tee /etc/ai-link/pushed-results.json
+printf '{"share": 100}\n' | sudo tee /etc/ai-link/node-reports.json
+sudo chmod 0644 /etc/ai-link/pushed-results.json /etc/ai-link/node-reports.json
+```
+
+`share` is the percentage of tasks, from 0 to 100. Start with a small one and
+raise it. A missing file, 0 or a file that is not owned by root means the
+ordinary polls and SSH transfer, which also take over when a report is late or
+a delivery fails. A change applies without a restart; the relay may need up to
+10 minutes to notice the first delivery setting. The runner status shows the
+counters `pushed_results` and `node_reports`.
+
 ### Client configuration
 
 With `trust_environment` enabled, environment paths override the configured
@@ -338,13 +441,14 @@ transport and uses its own pinned SSH route and owner key. Keep that key on
 the authorized owner side. Agent clients use the separate family gateway,
 whose broker binds authority to the configured principal and session.
 
-### Если задача зависла
+### If a task stalls
 
-1. Выполни `alink stuck` или `marshal stuck` и найди задачу по её ID.
-2. Скопируй команду из вывода. Для ответа замени `ТЕКСТ ОТВЕТА` своим текстом.
-3. Флаг `--all-mine` позволяет ответить или отменить задачу, отправленную из другой сессии того же координатора.
-4. Если видишь «нужен владелец», передай владельцу команду целиком. Его права нужны для включения узла или ответа на вопрос о расширении полномочий.
-5. Через два часа без ответа на уточнение центр начинает остановку исполнителя. Запросы на удаление данных и расширение полномочий ждут решения владельца без срока. Центр читает `/etc/ai-link/question-policy.json` при запуске и сообщает срок планировщику. Например, `{"question_ttl": 3600}` задаёт срок в один час.
+1. Run `alink stuck` or `marshal stuck` and find the task by ID.
+2. Copy the command from the output. For a reply, replace the answer placeholder with your text.
+3. In an agent session `stuck` shows the tasks within the session. Use `--all-mine` to see, answer or cancel your tasks submitted from another session on the same coordinator.
+4. Open questions appear in `alink list` and `marshal agent-status ID` even after `alink watch` exits. Expanding the file scope requires a new task with the needed `--scope`; a path outside the parent scope requires the owner.
+5. If the output says the owner is required, send the complete command to the owner. Enabling a node or expanding task authority requires owner access.
+6. If a clarification remains unanswered for two hours, the coordinator starts stopping the executor. Requests for data deletion or expanded authority stay open for an owner decision. The coordinator reads `/etc/ai-link/question-policy.json` at startup and passes the timeout to the scheduler. For example, `{"question_ttl": 3600}` allows one hour.
 
 ### Optional disposable PostgreSQL
 
@@ -370,6 +474,32 @@ pins the approved Git objects and checks the source checkout fingerprint
 before and after packing. The transfer uses a bounded, digest-checked pack
 and task-bound capabilities. Preflight runs again after a successful import.
 Incremental recovery can use a common ancestor and fall back to a full pack.
+
+
+### Source packs for named Linux nodes
+
+Enroll a Claude or Codex node with `--allow-source-history --source-checkout PATH`.
+The checkout on the coordinator must have the configured GitHub origin and
+complete history for the requested commit. The administrative SSH bootstrap
+verifies the pack and initializes the project at that commit. The default
+source is the current directory. An exact existing checkout can be reused.
+Use `--github-fallback` to allow a clone during installation when no source
+pack or checkout is available.
+
+The history opt-in records the executor in the repository's
+`hosts.<node>.source_pack_agents` list in the coordinator registry. For an
+already enrolled node, an administrator can explicitly add `"claude"` or
+`"codex"` there. Approval covers the reachable Git history, including files
+outside task scope. The list defaults to empty.
+
+Task transfers use the coordinator's existing exact-base exporter and its
+registered source checkout. When a base is missing, the coordinator streams
+the required Git objects through the executor's pinned SSH route and runs
+preflight again. A compatible node can reuse a previously verified base for
+an incremental transfer. If the node reports `base not present on node, update the node`,
+upgrade its endpoint before retrying the task.
+
+### Remote source admission
 
 For installations that configure remote source admission, provision a
 distinct source account and read-only repository access, pin the transport

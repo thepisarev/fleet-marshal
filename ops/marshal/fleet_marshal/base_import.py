@@ -3,14 +3,20 @@
 The privileged source boundary creates the pack in a root-controlled spool.  The
 runner receives only this bounded receipt and a read-only file descriptor; it
 never reads the pack into Python memory and cannot select an arbitrary source
-path or Git ref.
+path or Git ref. Named Linux enrollment also uses this module to stream a
+verified pack before the executor checkout exists.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import select
+import signal
+import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +27,7 @@ from .util import SHA_RE, TASK_ID_RE, canonical_json
 
 
 MAX_IMPORT_BYTES = 768 * 1024 * 1024
+PACK_TIMEOUT = 1800
 BASE_SPOOL_ROOT = Path("/var/lib/ai-link-base-spool")
 PACK_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 REPO_IDENTITY_RE = re.compile(
@@ -174,6 +181,7 @@ def validate_import_receipt(
     *,
     source: BasePackReceipt,
     project: str,
+    host: str | None = None,
 ) -> dict[str, Any]:
     value = _document(raw, "target exact-base import receipt")
     expected_keys = {
@@ -224,6 +232,8 @@ def validate_import_receipt(
             raise ConflictError(f"target exact-base import receipt changed {field}")
     if not isinstance(value.get("host"), str) or not value["host"]:
         raise AiLinkError("target exact-base import receipt has no host")
+    if host is not None and value["host"] != host:
+        raise ConflictError("exact-base import receipt names a different host")
     if not isinstance(value.get("pack_id"), str) or not SHA_RE.fullmatch(value["pack_id"]):
         raise AiLinkError("target exact-base import receipt has no pack id")
     expected_ref = (
@@ -244,3 +254,82 @@ def validate_cleanup_receipt(raw: bytes, *, task_id: str, attempt: int) -> dict[
     if value.get("state") not in {"cleaned", "absent"}:
         raise AiLinkError("source exact-base cleanup did not finish")
     return value
+
+
+def build_initial_pack(checkout, repo, output):
+    """Write the closure of the selected enrollment commit to a transient file."""
+    from .host_git import UnsafeRepository, prove_source_ancestry, source_history, trusted_git_env
+    from .registry import canonical_remote
+
+    _, remote, base = repo
+    env = trusted_git_env()
+    git = ["git", "-C", str(checkout), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+
+    def query(*args):
+        return subprocess.check_output([*git, *args], env=env, stderr=subprocess.DEVNULL, timeout=30).strip()
+
+    try:
+        if (not SHA_RE.fullmatch(base)
+                or canonical_remote(query("config", "--local", "--get", "remote.origin.url").decode(), "source checkout")
+                != canonical_remote(remote, "enrollment")):
+            raise AiLinkError("Enrollment source identity differs from the selected repository.")
+        with source_history(checkout, env=env) as (history_git, history_env):
+            prove_source_ancestry(history_git, history_env, base, timeout=30)
+            return _pack_initial_history(history_git, history_env, base, output)
+    except (UnsafeRepository, OSError, subprocess.SubprocessError) as error:
+        raise AiLinkError(f"Cannot prove enrollment source history or export its base: {error}") from error
+
+
+def _pack_initial_history(git, env, base, output):
+    deadline = time.monotonic() + PACK_TIMEOUT
+    with subprocess.Popen(
+        [*git, "pack-objects", "--stdout", "--revs"], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+    ) as process:
+        try:
+            process.stdin.write(base.encode() + b"\n")
+            process.stdin.close()
+
+            def read(size):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                    raise AiLinkError("Enrollment source pack creation timed out.")
+                return os.read(process.stdout.fileno(), size)
+
+            size, digest = _copy_pack(read, output, MAX_IMPORT_BYTES)
+            if not size or process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise AiLinkError("Could not create the enrollment source pack.")
+            return size, digest
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def _copy_pack(read, output, limit):
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := read(min(1024 * 1024, limit - size + 1)):
+        size += len(chunk)
+        if size > limit:
+            raise AiLinkError("Enrollment source pack exceeds its byte bound.")
+        digest.update(chunk)
+        output.write(chunk)
+    return size, digest.hexdigest()
+
+
+def receive_initial_pack(stream, output, size, digest):
+    if not 0 < size <= MAX_IMPORT_BYTES or not PACK_SHA_RE.fullmatch(digest):
+        raise AiLinkError("Invalid enrollment source pack receipt.")
+
+    def timed_out(*_):
+        raise AiLinkError("Enrollment source pack receive timed out.")
+
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(PACK_TIMEOUT)
+    try:
+        if _copy_pack(stream.read1, output, size) != (size, digest):
+            raise AiLinkError("Enrollment source pack size or SHA-256 mismatch.")
+        output.seek(0)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)

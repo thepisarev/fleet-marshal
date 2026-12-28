@@ -22,6 +22,8 @@ from pathlib import Path
 for candidate in (str(Path(__file__).resolve().parent.parent), '/usr/local/lib/ai-link'):
     if candidate not in sys.path:
         sys.path.append(candidate)
+from fleet_marshal.compaction import retained_payload
+from fleet_marshal.errors import AiLinkError
 from fleet_marshal.util import CONTROL_PROJECTION_VERSION
 
 ROOT = Path(os.environ.get("AI_LINK_STATE_ROOT", "/var/lib/ai-link"))
@@ -63,12 +65,17 @@ def collect(connection: sqlite3.Connection, since: dt.datetime):
     durations: defaultdict[str, list[float]] = defaultdict(list)
     total = 0
     rows = connection.execute(
-        "SELECT payload FROM events WHERE event = ? ORDER BY seq", (EVENT,)
+        "SELECT event,payload FROM events WHERE event IN (?,?) ORDER BY seq", (EVENT, "ledger_retained")
     )
-    for (payload,) in rows:
+    for event, payload in rows:
         try:
             record = json.loads(payload)
-        except ValueError:
+            if event == "ledger_retained":
+                retained = record.get("record", record)
+                if retained["event"] != EVENT:
+                    continue
+                record = retained_payload(record)
+        except (AiLinkError, KeyError, TypeError, ValueError, AttributeError):
             continue
         if not isinstance(record, dict):
             continue
@@ -175,12 +182,16 @@ def incident_report(connection: sqlite3.Connection, since: dt.datetime) -> str:
     for seq, task_id, event, timestamp, raw in connection.execute(
         "SELECT seq,task_id,event,recorded_at,payload FROM events ORDER BY seq"
     ):
-        when = parse_time(timestamp)
-        if when is None or when < since:
-            continue
         try:
             payload = json.loads(raw)
-        except (ValueError, TypeError):
+            if event == "ledger_retained":
+                retained = payload.get("record", payload)
+                seq, task_id, event = retained["seq"], retained.get("task_id", task_id), retained["event"]
+                timestamp, payload = retained.get("recorded_at", timestamp), retained_payload(payload)
+        except (AiLinkError, KeyError, TypeError, ValueError, AttributeError):
+            continue
+        when = parse_time(timestamp)
+        if when is None or when < since:
             continue
         if not isinstance(payload, dict):
             continue

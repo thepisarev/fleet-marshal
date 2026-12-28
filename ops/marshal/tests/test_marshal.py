@@ -119,11 +119,22 @@ class MarshalTests(IsolatedHome):
         script.chmod(0o755)
         return marshal
 
+    def test_node_agent_enrollment_and_source_editor_dispatch(self):
+        marshal = self.installed_marshal("ai-link", "print('inventory editor')\n")
+        pair = self.invoke(marshal, "node", "add", "forge", "--agent", "claude", "--help")
+        self.assertEqual(pair.returncode, 0, pair.stderr)
+        self.assertIn("--accept-new-host-key", pair.stdout)
+        editor = self.invoke(marshal, "node", "add", "inventory.json", "forge", "--platform", "linux",
+                             "--agent", "claude", "--transport", "ssh", "--endpoint", "forge-claude-ssh",
+                             "--description", "executor")
+        self.assertEqual(editor.returncode, 0, editor.stderr)
+        self.assertEqual(editor.stdout.strip(), "inventory editor")
+
     def test_public_help_lists_commands_without_internal_names(self):
         expected = {
-            (): ("Fleet Marshal", "agent-db", "intent", "run", "node", "plan"),
+            (): ("Fleet Marshal", "agent-db", "intent", "submit a Codex task", "node", "plan"),
             ("node",): ("add", "stage", "coordinator"),
-            ("run",): ("task_id", "marshal run [--sol]"),
+            ("run",): ("marshal run task_id", 'marshal run [--sol] "TASK" --scope PATH'),
         }
         with patch.dict(os.environ, AI_LINK_CLI_NAME="marshal"):
             commands = list(parser_commands(cli.build_parser()))
@@ -222,7 +233,9 @@ class MarshalTests(IsolatedHome):
         marshal = self.installed_marshal(
             "alink", "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
         )
-        for selector in ("--sol", "--astra", "--terra", "--luna"):
+        for selector in ("--sol", "--astra", "--astra62", "--terra", "--luna", "--nova", "--model=gpt-7.1-nova"):
+            if selector in ("--nova", "--model=gpt-7.1-nova"):
+                self.env["AI_LINK_DYNAMIC_MODELS"] = "1"
             for prompt in ("Доработай тесты; $HOME", TASK_ID):
                 for leading in ([prompt, selector], [selector, prompt]):
                     with self.subTest(leading=leading):

@@ -6,9 +6,10 @@ import json
 import logging
 import re
 import signal
+import sqlite3
 import time
-from contextlib import nullcontext
-from typing import Any
+from contextlib import contextmanager, nullcontext
+from typing import Any, Iterator
 
 from fleet_marshal.errors import AiLinkError, UnavailableError
 from fleet_marshal.util import QUESTION_ID_RE, TASK_ID_RE
@@ -39,6 +40,39 @@ def split_text(text: str, limit: int = MAX_TEXT) -> list[str]:
         text = text[cut:].lstrip("\n")
     result.append(text)
     return result
+
+
+def split_approval(text: str, limit: int = MAX_TEXT) -> list[str]:
+    """Keep whitespace intact, including at a Telegram message boundary."""
+    chunks: list[str] = []
+    start, used = 0, 0
+    for index, char in enumerate(text):
+        units = 2 if ord(char) > 0xFFFF else 1
+        if used + units > limit:
+            chunks.append(text[start:index])
+            start, used = index, 0
+        used += units
+    chunks.append(text[start:])
+    return chunks
+
+
+def approval_pages(task: dict[str, Any], text: str) -> list[str]:
+    """Keep paths together and identify each page if other cards interleave."""
+    if task.get("mode") == "dot":
+        return split_approval(text)
+    if len(text.encode("utf-16-le")) // 2 <= MAX_TEXT:
+        return [text]
+    # Reserve room for the task UUID and page numbers. A path normally fits
+    # intact, but escaping control characters can expand it past one page.
+    limit = MAX_TEXT - 80
+    pages = [""]
+    for line in text.splitlines(keepends=True):
+        for piece in split_approval(line, limit):
+            if len((pages[-1] + piece).encode("utf-16-le")) // 2 > limit:
+                pages.append("")
+            pages[-1] += piece
+    return [f"{task['task_id']} · {index}/{len(pages)}\n{page}"
+            for index, page in enumerate(pages, 1)]
 
 
 def task_line(task: dict[str, Any]) -> str:
@@ -78,6 +112,10 @@ def task_detail(task: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+class _Stopped(BaseException):
+    """A stop arrived while the bot was only waiting."""
+
+
 class OwnerBot:
     def __init__(self, config: Config, *, api: TelegramAPI | None = None, rpc: RPC | None = None, store: Store | None = None) -> None:
         self.config = config
@@ -90,6 +128,7 @@ class OwnerBot:
         )
         self.store = store or Store(config.state_path)
         self.stop = False
+        self._waiting = False
         self._watch_due = 0.0
         self._watch_baseline_pending = True
         self._watch_recovery_after: str | None = None
@@ -136,7 +175,7 @@ class OwnerBot:
 
     def process_update(self, update: dict[str, Any]) -> None:
         update_id = update.get("update_id")
-        if not isinstance(update_id, int) or update_id < 0:
+        if type(update_id) is not int or not 0 <= update_id < 2**63:
             return
         if self.store.update_seen(update_id):
             self.store.finish_update(update_id)
@@ -146,10 +185,26 @@ class OwnerBot:
             user_id, chat_id = actor
             self.store.remember_owner_chat(chat_id)
             callback = update.get("callback_query")
-            if isinstance(callback, dict):
-                self._callback(update_id, user_id, chat_id, callback)
-            else:
-                self._message(update_id, user_id, chat_id, update.get("message") or {})
+            message = update.get("message") or {}
+            try:
+                if isinstance(callback, dict):
+                    self._callback(update_id, user_id, chat_id, callback)
+                else:
+                    text = message.get("text")
+                    pending = self.store.reply_pending()
+                    if (isinstance(text, str) and not text.startswith("/") and pending
+                            and pending.get("chat_id", chat_id) == chat_id
+                            and pending.get("user_id", user_id) == user_id):
+                        self._accept_reply_text(update_id, user_id, chat_id, text, pending)
+                        return  # Offset saved atomically with the reply.
+                    self._message(update_id, user_id, chat_id, message)
+            except sqlite3.Error:
+                raise  # Never acknowledge an update if local persistence failed.
+            except Exception as error:
+                LOG.warning("owner update failed: %s", type(error).__name__)
+                self.queue(f"update:{update_id}", chat_id, tr(
+                    "Could not process this message.", "Не удалось обработать сообщение.",
+                ))
         self.store.finish_update(update_id)
 
     def _message(self, update_id: int, user_id: int, chat_id: int, message: dict[str, Any]) -> None:
@@ -157,12 +212,6 @@ class OwnerBot:
         if not isinstance(text, str):
             self._show_home(update_id, user_id, chat_id)
             return
-        pending = self.store.reply_pending()
-        if pending and not text.startswith("/"):
-            if int(pending.get("chat_id") or chat_id) == chat_id and int(pending.get("user_id") or user_id) == user_id:
-                self._accept_reply_text(update_id, user_id, chat_id, text)
-                return
-            self.store.set_reply_pending(None)
         if not text.startswith("/"):
             self._show_home(update_id, user_id, chat_id)
             return
@@ -176,6 +225,8 @@ class OwnerBot:
                     self._show_home(update_id, user_id, chat_id)
                 else:
                     self.queue(f"update:{update_id}", chat_id, self.help_text())
+            elif command == "/cleanup":
+                self._show_cleanup(update_id, user_id, chat_id)
             elif command == "/tasks":
                 tasks = self._list_tasks(include_terminal=False)
                 body = tr("Active Fleet Marshal tasks:\n\n", "Активные задачи Маршала:\n\n") + (
@@ -238,9 +289,11 @@ class OwnerBot:
         tallies = views.counts(tasks)
         decision = tr("Needs a decision", "Нужно решить")
         working = tr("In progress", "В работе")
+        queued = tr("Queued", "В очереди")
         buttons = [
             [self._ui_button(user_id, chat_id, f"{decision} · {tallies['decision']}", "list", {"filter": "decision"})],
             [self._ui_button(user_id, chat_id, f"{working} · {tallies['working']}", "list", {"filter": "working"})],
+            [self._ui_button(user_id, chat_id, f"{queued} · {tallies['queued']}", "list", {"filter": "queued"})],
             [
                 self._ui_button(user_id, chat_id, tr("Finished", "Готовые"), "list", {"filter": "done"}),
                 self._ui_button(user_id, chat_id, tr("Notifications", "Уведомления"), "notify", {}),
@@ -269,23 +322,67 @@ class OwnerBot:
         nonce = self.store.create_ui(user_id=user_id, chat_id=chat_id, kind=kind, payload=payload)
         return {"text": label[:64], "callback_data": f"ui:{nonce}"}
 
-    def _accept_reply_text(self, update_id: int, user_id: int, chat_id: int, text: str) -> None:
-        pending = self.store.reply_pending() or {}
+    def _accept_reply_text(
+        self, update_id: int, user_id: int, chat_id: int, text: str, pending: dict[str, Any] | None = None,
+    ) -> None:
+        pending = pending or self.store.reply_pending() or {}
         answer = text.strip()
         if not answer or len(answer.encode("utf-8")) > 64 * 1024:
             self.queue(f"update:{update_id}", chat_id, tr("The reply is empty or too long.", "Пустой или слишком длинный ответ."))
+            self.store.finish_update(update_id)
             return
-        task = self.rpc.read("status", {"task_id": pending["task_id"]})
+        draft = {
+            "update_id": update_id, "user_id": user_id, "chat_id": chat_id,
+            "task_id": pending["task_id"], "kind": pending.get("kind", "reply"),
+            "question_id": pending.get("question_id"), "answer_text": answer,
+        }
+        self.store.finish_update(update_id, draft=draft)
+        self._process_reply(draft, initial=True)
+
+    def _process_reply(self, draft: dict[str, Any], *, initial: bool = False) -> None:
+        update_id, user_id, chat_id = draft["update_id"], draft["user_id"], draft["chat_id"]
+        if user_id not in self.config.allowed_user_ids or chat_id not in self.config.allowed_chat_ids:
+            self.store.finish_reply(update_id)
+            return
+        try:
+            task = self.rpc.read("status", {"task_id": draft["task_id"]})
+            if task["task_id"] != draft["task_id"]:
+                raise ValueError("unexpected reply task")
+            with self.store.tx():
+                if task["status"] in TERMINAL or (
+                    draft["kind"] == "reply"
+                    and not any(q.get("question_id") == draft["question_id"] for q in views.open_questions(task))
+                ):
+                    self.queue(f"update:{update_id}", chat_id, tr(
+                        "The task or question has closed. Reply not sent.",
+                        "Задача или вопрос закрыты. Ответ не отправлен.",
+                    ))
+                else:
+                    self._confirm_reply(draft, task)
+                self.store.finish_reply(update_id)
+        except Exception as error:
+            LOG.warning("owner reply deferred: %s", type(error).__name__)
+            if initial:
+                self.queue(f"reply-deferred:{update_id}", chat_id, tr(
+                    "Reply saved. I'll retry and ask for confirmation before sending.",
+                    "Ответ сохранён. Повторю попытку и запрошу подтверждение перед отправкой.",
+                ))
+            else:
+                self.store.defer_reply(update_id)
+
+    def _confirm_reply(self, draft: dict[str, Any], task: dict[str, Any]) -> None:
+        update_id, user_id, chat_id = draft["update_id"], draft["user_id"], draft["chat_id"]
+        answer = draft["answer_text"]
         row = self.store.create_action(
             source_update_id=update_id,
-            action="tell" if pending.get("kind") == "tell" else "answer",
+            action="tell" if draft["kind"] == "tell" else "answer",
             user_id=user_id,
             chat_id=chat_id,
             task=task,
-            question_id=pending.get("question_id"),
+            question_id=draft["question_id"],
             answer_text=answer,
         )
-        self.store.set_reply_pending(None)
+        edit = self._ui_button(user_id, chat_id, tr("Edit", "Изменить"), draft["kind"], {"task_id": task["task_id"]})
         self.queue(
             f"update:{update_id}",
             chat_id,
@@ -295,7 +392,7 @@ class OwnerBot:
             [
                 [
                     {"text": tr("Send", "Передать"), "callback_data": f"act:{row['nonce']}:yes"},
-                    {"text": tr("Edit", "Изменить"), "callback_data": f"ui:{self.store.create_ui(user_id=user_id, chat_id=chat_id, kind=pending.get('kind', 'reply'), payload={'task_id': task['task_id']})}"},
+                    edit,
                 ]
             ],
         )
@@ -326,30 +423,49 @@ class OwnerBot:
             ))
         if action == "cancel" and task.get("status") in TERMINAL:
             raise ValueError(tr("a finished task cannot be cancelled", "завершённую задачу нельзя отменить"))
+        if action == "retry" and task.get("mode") == "dot":
+            raise ValueError(tr("A Dot task cannot be retried.", "Повторный запуск задачи Dot недоступен."))
         if action == "approve" and (error := views.approval_route_error(task)):
             raise ValueError(error)
+        if action in {"cleanup_retry", "salvage"} and (
+            task.get("status") not in TERMINAL or (task.get("terminal_cleanup") or {}).get("state") != "blocked"
+        ):
+            raise ValueError(tr("cleanup is no longer blocked", "уборка уже вышла из блокировки"))
         row = self.store.create_action(source_update_id=update_id, action=action, user_id=user_id, chat_id=chat_id, task=task)
-        title = {
-            "approve": tr("Approve this exact run?", "Одобрить точный запуск?"),
-            "cancel": tr("Cancel the task?", "Отменить задачу?"),
-            "retry": tr("Retry the task?", "Повторить задачу?"),
-        }[action]
-        scope = ", ".join(task.get("scope") or []) or tr("(no writes)", "(без записи)")
-        target = views.target_identity(task)
-        expected = tr("Expected", "Ожидается")
-        text = (
-            f"{title}\n\n{task_line(task)}\n"
-            f"target {'@'.join(target) if target else '—'}\nbase {task.get('base_sha')}\n"
-            f"scope {views.inline_text(scope)}\n"
-            f"memory {task.get('memory_policy')}\nprompt {task.get('prompt_sha256')}\n"
-            f"packet {task.get('packet_sha256')}\n"
-            f"{expected}: {task.get('status')}@{task.get('last_seq')}"
-        )
         buttons = [[
             {"text": tr("Confirm", "Подтвердить"), "callback_data": f"act:{row['nonce']}:yes"},
             {"text": tr("Cancel", "Отмена"), "callback_data": f"act:{row['nonce']}:no"},
         ]]
-        self.queue(f"update:{update_id}", chat_id, text, buttons)
+        title = {
+            "approve": tr("Approve this exact run?", "Одобрить точный запуск?"),
+            "cancel": tr("Cancel the task?", "Отменить задачу?"),
+            "retry": tr("Retry the task?", "Повторить задачу?"),
+            "cleanup_retry": tr("Retry cleanup?", "Повторить уборку?"),
+            "salvage": tr("Archive the work for one day and clean up this attempt?",
+                          "Сохранить работу в архиве на сутки и убрать эту попытку?"),
+        }[action]
+        if action == "approve" and task.get("mode") == "dot":
+            text = views.approval_text(task)
+        elif action in {"cleanup_retry", "salvage"}:
+            detail = views.inline_text(str(task["terminal_cleanup"].get("detail") or ""))[:800]
+            text = f"{title}\n\n{task_line(task)}\n{detail}"
+        else:
+            target = views.target_identity(task)
+            expected = tr("Expected", "Ожидается")
+            text = (
+                f"{title}\n\n{task_line(task)}\n"
+                f"target {'@'.join(target) if target else '—'}\nbase {task.get('base_sha')}\n"
+                f"{views.scope_line(task)}\n"
+                f"memory {task.get('memory_policy')}\nprompt {task.get('prompt_sha256')}\n"
+                f"packet {task.get('packet_sha256')}\n"
+                f"{expected}: {task.get('status')}@{task.get('last_seq')}"
+            )
+        if action == "approve":
+            self.store.queue_ordered_messages(
+                f"update:{update_id}", chat_id, approval_pages(task, text), {"inline_keyboard": buttons},
+            )
+        else:
+            self.queue(f"update:{update_id}", chat_id, text, buttons)
 
     def _prepare_answer(self, update_id: int, user_id: int, chat_id: int, args: str) -> None:
         parts = args.split(maxsplit=2)
@@ -532,8 +648,14 @@ class OwnerBot:
             self.store.set_setting("notifications", "off" if payload.get("value") == "off" else "on")
             self._show_home(update_id, user_id, chat_id)
             return
+        if kind == "cleanup_page":
+            self._show_cleanup(update_id, user_id, chat_id, payload.get("after"))
+            return
+        if kind in {"cleanup_retry", "salvage"}:
+            self._prepare_action(update_id, user_id, chat_id, kind, payload["task_id"])
+            return
         if kind == "list":
-            self._show_list(update_id, user_id, chat_id, str(payload.get("filter") or "working"))
+            self._show_list(update_id, user_id, chat_id, str(payload.get("filter") or "working"), payload.get("cursor"))
             return
         if kind == "open":
             task = self.rpc.read("status", {"task_id": payload["task_id"]})
@@ -634,33 +756,82 @@ class OwnerBot:
             return
         raise StoreError(tr("unknown owner button", "неизвестная кнопка"))
 
-    def _show_list(self, update_id: int, user_id: int, chat_id: int, filt: str) -> None:
+    def _show_cleanup(self, update_id: int, user_id: int, chat_id: int, after: str | None = None) -> None:
+        page = self.rpc.read("cleanup_blocked", {"after": after} if after else {})
+        tasks = views.visible_tasks(page["tasks"])
+        buttons = []
+        lines = [
+            tr("Blocked cleanups", "Заблокированные уборки"),
+            tr("Pro removes unfinished work seven days after the task ends. "
+               "Unfinished transfers, available transfer recovery and live sessions postpone cleanup.",
+               "Через семь дней после завершения задачи Pro удаляет недоделанную работу. "
+               "Уборка ждёт, если результат ещё передаётся, его можно восстановить через rescue "
+               "или сессия ещё работает."),
+        ]
+        for number, task in enumerate(tasks, start=1):
+            cleanup = task["terminal_cleanup"]
+            detail = views.inline_text(str(cleanup.get("detail") or "—"))[:420]
+            age = views.elapsed_phrase(cleanup.get("requested_at")) or "—"
+            age_text = tr("Since cleanup request: {age}", "С запроса уборки: {age}", age=age)
+            size = cleanup.get("size_bytes")
+            size_text = tr(" · {size} bytes", " · {size} байт", size=size) if isinstance(size, int) else ""
+            lines.append(f"{number}. {task['repo']} · {task['task_id']}\n{age_text}{size_text}\n{detail}")
+            payload = {"task_id": task["task_id"]}
+            buttons.append([
+                self._ui_button(user_id, chat_id, f"{number}. " + tr("Retry cleanup", "Повторить уборку"),
+                                "cleanup_retry", payload),
+                self._ui_button(user_id, chat_id, f"{number}. " + tr("Archive and clean up", "Архивировать и убрать"),
+                                "salvage", payload),
+            ])
+        if not tasks:
+            lines.append(tr("No blocked cleanups on this page.", "На этой странице нет заблокированных уборок."))
+        if page["next_after"]:
+            buttons.append([self._ui_button(user_id, chat_id, tr("Next", "Дальше"), "cleanup_page",
+                                            {"after": page["next_after"]})])
+        self.queue(f"update:{update_id}", chat_id, "\n\n".join(lines), buttons)
+
+    def _show_list(
+        self, update_id: int, user_id: int, chat_id: int, filt: str, cursor: list[str] | None = None,
+    ) -> None:
+        title = {
+            "decision": tr("Needs a decision", "Нужно решить"),
+            "working": tr("In progress", "В работе"),
+            "queued": tr("Queued", "В очереди"),
+            "done": tr("Finished", "Готовые"),
+        }[filt]
         tasks = self._list_tasks(include_terminal=True)
-        if filt == "decision":
-            picked = [
-                item
-                for item in tasks
-                if views.needs_decision(item)
-                or item.get("status") == "waiting"
-                or views.open_questions(item)
-            ]
-            title = tr("Needs a decision", "Нужно решить")
-        elif filt == "done":
-            picked = [item for item in tasks if item.get("status") in TERMINAL][-8:]
-            title = tr("Finished", "Готовые")
-        else:
-            picked = [item for item in tasks if item.get("status") in views.WORKING | {"queued"}]
-            title = tr("In progress", "В работе")
-        if not picked:
-            text = title + "\n\n" + tr("Nothing here yet.", "Пока пусто.")
-            buttons = [[self._ui_button(user_id, chat_id, tr("Back", "Назад"), "home", {})]]
-        else:
-            text = title
-            buttons = [
-                [self._ui_button(user_id, chat_id, views.display_title(item)[:64], "open", {"task_id": item["task_id"]})]
-                for item in picked[:8]
-            ]
-            buttons.append([self._ui_button(user_id, chat_id, tr("Back", "Назад"), "home", {})])
+        picked = [item for item in tasks if views.matches_filter(item, filt)]
+
+        # An inclusive key survives removals on earlier pages and equal timestamps.
+        def key(item):
+            return [item.get("created_at") or "", item["task_id"]]
+
+        newest_first = filt == "done"
+        picked.sort(key=key, reverse=newest_first)
+        total = len(picked)
+        size = 8
+        start = 0
+        if cursor:
+            start = next((i for i, item in enumerate(picked)
+                          if (key(item) <= cursor if newest_first else key(item) >= cursor)),
+                         max(0, total - size))
+        end = min(start + size, total)
+        text = (f"{title} · {start + 1}–{end} / {total}" if total else
+                title + "\n\n" + tr("Nothing here yet.", "Пока пусто."))
+        buttons = [
+            [self._ui_button(user_id, chat_id, views.display_title(item)[:64], "open", {"task_id": item["task_id"]})]
+            for item in picked[start:end]
+        ]
+        nav = []
+        if start:
+            nav.append(self._ui_button(user_id, chat_id, tr("Previous", "Назад"), "list",
+                                       {"filter": filt, "cursor": key(picked[max(0, start - size)])}))
+        if end < total:
+            nav.append(self._ui_button(user_id, chat_id, tr("Next", "Дальше"), "list",
+                                       {"filter": filt, "cursor": key(picked[end])}))
+        if nav:
+            buttons.append(nav)
+        buttons.append([self._ui_button(user_id, chat_id, tr("Home", "Главная"), "home", {})])
         self._upsert_home(f"home:{chat_id}:list:{update_id}", chat_id, text, buttons)
 
     def _ensure_action(self, user_id: int, chat_id: int, action: str, task: dict[str, Any]):
@@ -682,6 +853,17 @@ class OwnerBot:
 
     @staticmethod
     def _action_result(row, value) -> str:
+        if row["action"] in {"cleanup_retry", "salvage"}:
+            cleanup = value.get("terminal_cleanup") or {}
+            state = cleanup.get("state") or "—"
+            state_label = {
+                "pending": tr("requested", "запрошена"),
+                "completed": tr("completed", "завершена"),
+                "blocked": tr("blocked", "заблокирована"),
+            }.get(state, state)
+            detail = views.inline_text(str(cleanup.get("detail") or "")) if state == "blocked" else ""
+            return tr("Cleanup of {task_id}: {state}", "Уборка {task_id}: {state}",
+                      task_id=row["task_id"], state=state_label) + ("\n" + detail if detail else "")
         if row["action"] == "interrupt":
             return tr(
                 "Interrupt request for {task_id} saved. The executor has yet to confirm the interruption. "
@@ -702,6 +884,7 @@ class OwnerBot:
 
     def _card_buttons(self, user_id: int, chat_id: int, task: dict[str, Any]) -> list[list[dict[str, str]]]:
         status = str(task.get("status") or "")
+        dot = task.get("mode") == "dot"
         watched = any(row["task_id"] == task["task_id"] for row in self.store.watches())
         details = self._ui_button(user_id, chat_id, tr("Technical details", "Технические детали"), "details", {"task_id": task["task_id"]})
         if views.needs_decision(task):
@@ -711,8 +894,10 @@ class OwnerBot:
             deny = self._ensure_action(user_id, chat_id, "cancel", task)
             return [
                 [
-                    {"text": tr("Start task", "Запустить задачу"), "callback_data": f"act:{row['nonce']}:yes"},
-                    {"text": tr("Do not start", "Не запускать"), "callback_data": f"act:{deny['nonce']}:yes"},
+                    {"text": tr("Send to Dot", "Отправить Dot") if dot else tr("Start task", "Запустить задачу"),
+                     "callback_data": f"act:{row['nonce']}:yes"},
+                    {"text": tr("Do not send", "Не отправлять") if dot else tr("Do not start", "Не запускать"),
+                     "callback_data": f"act:{deny['nonce']}:yes"},
                 ],
                 [details],
             ]
@@ -729,13 +914,14 @@ class OwnerBot:
         if status in views.WORKING or status == "queued":
             follow = tr("Watching ✓", "Следить ✓") if watched else tr("Watch", "Следить")
             additions = []
-            if str(task.get("target", "")).startswith("codex@") and time.monotonic() >= self._input_operations_due:
+            codex_turn = not dot and str(task.get("target", "")).startswith("codex@")
+            if codex_turn and time.monotonic() >= self._input_operations_due:
                 try:
                     self._input_operations = set(self.rpc.read("ping", {}).get("operations", []))
                 except Exception:
                     self._input_operations = set()
                 self._input_operations_due = time.monotonic() + 60
-            if {"tell", "messages"} <= self._input_operations and str(task.get("target", "")).startswith("codex@") and (status == "queued" or (task.get("live") or {}).get("phase") == "running"):
+            if codex_turn and {"tell", "messages"} <= self._input_operations and (status == "queued" or (task.get("live") or {}).get("phase") == "running"):
                 additions = [[self._ui_button(user_id, chat_id, tr("Send follow-up", "Дополнить задачу"), "tell", {"task_id": task["task_id"]}), self._ui_button(user_id, chat_id, tr("My follow-ups", "Мои уточнения"), "messages", {"task_id": task["task_id"]})]]
                 if "interrupt" in self._input_operations and status == "running" and (task.get("live") or {}).get("phase") == "running":
                     additions.append([self._ui_button(user_id, chat_id, tr("Interrupt current turn…", "Прервать текущий ход…"), "interrupt_ask", {"task_id": task["task_id"]})])
@@ -747,14 +933,11 @@ class OwnerBot:
                 [details],
             ] + additions
         if status == "completed":
-            return [
-                [
-                    self._ui_button(user_id, chat_id, tr("Show result", "Показать итог"), "result", {"task_id": task["task_id"]}),
-                    self._ui_button(user_id, chat_id, tr("Files", "Файлы"), "files", {"task_id": task["task_id"]}),
-                ],
-                [details],
-            ]
-        if status == "failed":
+            result = [self._ui_button(user_id, chat_id, tr("Show result", "Показать итог"), "result", {"task_id": task["task_id"]})]
+            if not dot:
+                result.append(self._ui_button(user_id, chat_id, tr("Files", "Файлы"), "files", {"task_id": task["task_id"]}))
+            return [result, [details]]
+        if status == "failed" and not dot:
             return [
                 [self._ui_button(user_id, chat_id, tr("Retry…", "Повторить…"), "retry_ask", {"task_id": task["task_id"]})],
                 [details],
@@ -788,12 +971,25 @@ class OwnerBot:
     ) -> None:
         if views.is_grok(task):
             return
-        message_id = self._card_message_id(task["task_id"])
         seq = int(task.get("last_seq") or 0)
+        text = self._card_body(task, snapshot)
+        if views.needs_decision(task):
+            pages = approval_pages(task, text)
+            dot = task.get("mode") == "dot"
+            if dot or len(pages) > 1:
+                delivery = f"open:{update_id}" if force_send else "watch"
+                prefix = "dot-approval" if dot else "scope-approval"
+                key = f"{prefix}:{task['task_id']}:{seq}:{delivery}"
+                if not self.store.outbox_exists(f"{key}:0"):
+                    self.store.queue_ordered_messages(
+                        key, chat_id, pages,
+                        {"inline_keyboard": self._card_buttons(user_id, chat_id, task)},
+                    )
+                return
+        message_id = self.store.card_message_id(task["task_id"])
         edit_key = f"card:{task['task_id']}:edit:{seq}:{kind}"
         if message_id and not force_send and self.store.outbox_exists(edit_key):
             return
-        text = self._card_body(task, snapshot)
         buttons = self._card_buttons(user_id, chat_id, task)
         if sum((task.get("input_counts") or {}).values()) and task.get("status") in TERMINAL:
             buttons.append([self._ui_button(user_id, chat_id, tr("My follow-ups", "Мои уточнения"), "messages", {"task_id": task["task_id"]})])
@@ -805,20 +1001,15 @@ class OwnerBot:
             self.store.queue_edit(f"card:{task['task_id']}:open:{update_id}", chat_id, message_id, text, markup)
             return
         new_key = f"card:{task['task_id']}:new"
-        if self.store.replace_queued(new_key, chat_id, text, markup):
+        pending = self.store.db.execute(
+            "SELECT logical_key FROM outbox WHERE state='queued' AND method='sendMessage' "
+            "AND chat_id=? AND logical_key GLOB ? ORDER BY id DESC LIMIT 1",
+            (chat_id, f"card:{task['task_id']}:*"),
+        ).fetchone()
+        if pending and self.store.replace_queued(pending["logical_key"], chat_id, text, markup):
             return
         send_key = new_key if not self.store.outbox_exists(new_key) else f"card:{task['task_id']}:send:{seq}:{kind or 'update'}"
         self.store.queue_message(send_key, chat_id, text, markup)
-
-    def _card_message_id(self, task_id: str) -> int | None:
-        for row in self.store.watches():
-            if row["task_id"] == task_id and row["message_id"]:
-                return int(row["message_id"])
-        sent = self.store.db.execute(
-            "SELECT message_id FROM outbox WHERE logical_key=? AND state='sent' AND message_id IS NOT NULL",
-            (f"card:{task_id}:new",),
-        ).fetchone()
-        return int(sent["message_id"]) if sent else None
 
     def _show_files(self, update_id: int, chat_id: int, task_id: str) -> None:
         task = self.rpc.read("status", {"task_id": task_id})
@@ -833,17 +1024,26 @@ class OwnerBot:
         if not result_id:
             self.queue(f"update:{update_id}", chat_id, tr("No files.", "Файлов нет."))
             return
+        command = f"ai-link artifacts {task_id} {result_id}"
         try:
             artifacts = self.rpc.read("artifacts", {"task_id": task_id, "result_id": result_id})
+            if not isinstance(artifacts, list) or not all(isinstance(item, dict) for item in artifacts):
+                raise ValueError("invalid artifact manifest")
         except Exception:
-            artifacts = []
+            self.queue(f"update:{update_id}", chat_id,
+                       tr("Could not list files.", "Не удалось получить список файлов.") + "\n" + command)
+            return
         if not artifacts:
             self.queue(f"update:{update_id}", chat_id, tr("No files.", "Файлов нет."))
             return
-        lines = [tr("Files:", "Файлы:")]
-        for item in artifacts[:20]:
-            if isinstance(item, dict):
-                lines.append(str(item.get("path") or item.get("name") or tr("file", "файл")))
+        shown = artifacts[:20]
+        lines = [tr("Files: {count}", "Файлов: {count}", count=len(artifacts))]
+        if len(shown) < len(artifacts):
+            lines.append(tr("Showing the first 20.", "Показаны первые 20."))
+        lines.append(command)
+        lines.append(f'ai-link artifact {task_id} {result_id} "PATH" --output LOCAL_PATH')
+        for item in shown:
+            lines.append(views.inline_text(str(item.get("path") or item.get("name") or tr("file", "файл"))))
         self.queue(f"update:{update_id}", chat_id, "\n".join(lines))
 
     def recover_actions(self) -> None:
@@ -1003,7 +1203,7 @@ class OwnerBot:
                 # an existing card. Keep it current even when status remains
                 # running or notifications are quiet. One elapsed-time refresh
                 # per minute; the existing outbox key deduplicates repeats.
-                refresh = status not in TERMINAL and self._card_message_id(task["task_id"]) is not None
+                refresh = status not in TERMINAL and self.store.card_message_id(task["task_id"]) is not None
                 # Terminal outbox and cursor must commit together. Active
                 # cards may create actions with their own transaction or ping RPC.
                 with self.store.tx() if status in TERMINAL else nullcontext():
@@ -1024,7 +1224,16 @@ class OwnerBot:
                 LOG.warning("watch poll deferred: %s", type(error).__name__)
 
     def drain_outbox(self) -> None:
-        for row in self.store.next_messages(self.config.max_outbound_per_tick):
+        remaining = self.config.max_outbound_per_tick
+        while remaining:
+            rows = self.store.next_messages(remaining)
+            if not rows:
+                return
+            remaining -= len(rows)
+            self._send_queued_messages(rows)
+
+    def _send_queued_messages(self, rows: list[sqlite3.Row]) -> None:
+        for row in rows:
             if not self.store.mark_attempting(row["id"]):
                 continue
             try:
@@ -1036,22 +1245,33 @@ class OwnerBot:
             except TelegramError as error:
                 if error.retryable and error.retry_after > 0:
                     self.store.mark_retry(row["id"], min(max(error.retry_after, 1), 300))
+                elif error.missing_message and row["method"] == "editMessageText":
+                    with self.store.tx():
+                        self.store.mark_uncertain(row["id"])
+                        self._replace_missing(row, payload)
                 else:
                     self.store.mark_uncertain(row["id"])
-                    if row["method"] == "editMessageText":
-                        self._invalidate_outbound(row)
                 continue
-            self.store.mark_sent(row["id"], message_id)
-            self._remember_outbound(row["logical_key"], row["chat_id"], message_id)
+            with self.store.tx():
+                self.store.mark_sent(row["id"], message_id)
+                self._remember_outbound(row["logical_key"], row["chat_id"], message_id)
 
-    def _invalidate_outbound(self, row: Any) -> None:
-        key = str(row["logical_key"])
+    def _replace_missing(self, row: sqlite3.Row, payload: dict[str, Any]) -> None:
+        key, chat = row["logical_key"], row["chat_id"]
         if key.startswith("home:"):
-            self.store.set_home_message_id(int(row["chat_id"]), None)
-        if key.startswith("card:"):
-            parts = key.split(":")
-            if len(parts) >= 2:
-                self.store.remember_card(parts[1], None)
+            if self.store.home_message_id(chat) != payload["message_id"]:
+                return
+            self.store.set_home_message_id(chat, None)
+        elif key.startswith("card:"):
+            task_id = key.split(":")[1]
+            if self.store.card_message_id(task_id) != payload["message_id"]:
+                return
+            self.store.remember_card(task_id, None)
+            # Startup quarantines old :edit: keys. This is a new send.
+            key = f"card:{task_id}"
+        else:
+            return
+        self.store.queue_message(f"{key}:replace:{row['id']}", chat, payload["text"], payload.get("reply_markup"))
 
     def _remember_outbound(self, logical_key: str, chat_id: int, message_id: int | None) -> None:
         if not message_id:
@@ -1067,10 +1287,16 @@ class OwnerBot:
     def run_once(self) -> None:
         self.recover_actions()
         self.store.prune_expired_ui()
-        updates = self.api.updates(self.store.offset(), self.config.max_updates_per_poll, self.config.poll_timeout)
-        for update in sorted(updates, key=lambda item: item.get("update_id", -1)):
+        with self._idle():
+            updates = self.api.updates(
+                self.store.offset(), self.config.max_updates_per_poll, self.config.poll_timeout)
+        retry = self.store.next_reply()
+        valid = (item for item in updates if isinstance(item, dict) and type(item.get("update_id")) is int)
+        for update in sorted(valid, key=lambda item: item["update_id"]):
             self.process_update(update)
             self.drain_outbox()
+        if retry is not None:
+            self._process_reply(dict(retry))
         self.poll_watches()
         self.drain_outbox()
 
@@ -1085,6 +1311,12 @@ class OwnerBot:
                 removed,
             )
         self.drain_outbox()
+        try:
+            self._serve()
+        except _Stopped:
+            pass
+
+    def _serve(self) -> None:
         while not self.stop:
             try:
                 self.run_once()
@@ -1092,11 +1324,26 @@ class OwnerBot:
             except TelegramError as error:
                 if error.conflict:
                     raise RuntimeError("another getUpdates consumer is active; refusing split-brain") from error
-                time.sleep(min(max(error.retry_after, self._backoff), 60))
+                with self._idle():
+                    time.sleep(min(max(error.retry_after, self._backoff), 60))
                 self._backoff = min(self._backoff * 2, 60)
+
+    @contextmanager
+    def _idle(self) -> Iterator[None]:
+        """Waiting only: a stop may cut it short. Updates not read yet come again after the restart."""
+        self._waiting = True
+        try:
+            if self.stop:
+                raise _Stopped
+            yield
+        finally:
+            self._waiting = False
 
     def request_stop(self, *_args: Any) -> None:
         self.stop = True
+        if self._waiting:
+            # The coordinator waits for this process at every restart: 70 s for one long poll.
+            raise _Stopped
 
     @staticmethod
     def _public_error(error: Exception) -> str:
@@ -1111,6 +1358,7 @@ class OwnerBot:
             "One screen and task cards with buttons. "
             "Confirm starts, stops, and replies directly on the card.\n\n"
             "/start — home screen\n"
+            "/cleanup — blocked cleanups\n"
             "/off · /on — quiet mode (questions, approval requests, errors, and results still arrive)\n\n"
             "Commands that take a task ID are available for debugging. "
             "The console hides Grok tasks. Task creation is available through the CLI.",
@@ -1118,6 +1366,7 @@ class OwnerBot:
             "Один экран и карточки с кнопками. "
             "Запуск, остановка и ответы подтверждаются на месте — копировать номера не нужно.\n\n"
             "/start — главный экран\n"
+            "/cleanup — заблокированные уборки\n"
             "/off · /on — тихий режим (вопросы, одобрение, ошибки и итог всё равно придут)\n\n"
             "Служебные команды с номером задачи остаются для отладки. "
             "Grok здесь не показывается. Новую задачу с телефона пока поставить нельзя.",

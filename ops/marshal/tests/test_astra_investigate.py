@@ -230,7 +230,7 @@ class AstraInvestigateTests(TempCase):
             (["codex", "--astra", "read", "--scope", "P", "--execution-profile", "packet-review"],
              "cannot be combined"),
             (["consult", "claude", "--astra", "read", "--scope", "P"],
-             "available only for Codex tasks"),
+             "Codex model selectors cannot be used on Claude lanes"),
         )
         for arguments, detail in cases:
             with self.subTest(arguments=arguments):
@@ -488,18 +488,25 @@ class ModelReportTests(unittest.TestCase):
         self.store([
             ("run_result_recorded", {"lane": MAC_CODEX, "model": "gpt-5.6-sol", "exit_code": 0,
                                      "started_at": stamp(now - dt.timedelta(minutes=5)), "finished_at": stamp(now)}),
-            ("run_result_recorded", {"lane": MAC_CODEX, "model": "gpt-6-astra", "exit_code": 70,
-                                     "started_at": stamp(now - dt.timedelta(minutes=9)), "finished_at": stamp(now)}),
+            ("ledger_retained", {"record": {"event": "run_result_recorded", "payload": {
+                "lane": MAC_CODEX, "model": "gpt-6-astra", "exit_code": 70,
+                "started_at": stamp(now - dt.timedelta(minutes=9)), "finished_at": stamp(now),
+            }}}),
             ("run_result_recorded", {"lane": MAC_CODEX, "model": "gpt-5.6-sol", "exit_code": 0,
                                      "started_at": stamp(now - dt.timedelta(days=30)),
                                      "finished_at": stamp(now - dt.timedelta(days=29))}),
+            ("ledger_retained", {"event": "run_result_recorded", "seq": 123, "payload": {
+                "lane": MAC_CODEX, "model": "compact-envelope", "exit_code": 0,
+                "started_at": stamp(now), "finished_at": stamp(now),
+            }}),
             ("task_completed", {"model": "ignored"}),
         ])
         self.assertEqual(self.report.main(), 0)
         files = sorted((self.root / "reports").glob("models-*.txt"))
         self.assertEqual(len(files), 1)
         body = files[0].read_text(encoding="utf-8")
-        self.assertIn("всего запусков: 2", body)
+        self.assertIn("всего запусков: 3", body)
+        self.assertIn("compact-envelope: 1", body)
         self.assertIn("gpt-5.6-sol: 1 / 0 / 300 / 300", body)
         self.assertIn("gpt-6-astra: 1 / 1 / 540 / 540", body)
         self.assertIn(f"{MAC_CODEX} · gpt-6-astra: 1", body)

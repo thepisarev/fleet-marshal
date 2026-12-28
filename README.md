@@ -6,9 +6,9 @@
 
 https://github.com/user-attachments/assets/e92d62e5-2bd4-4200-aeb6-127d4cbbdb06
 
-> **The video shows where Fleet Marshal is heading.** In v0.2 the executor is
-> Codex on Linux hosts, any Linux VPS and Macs; the coordinator runs on a
-> separate Linux host. See the [roadmap](#roadmap) for the rest.
+> **The video shows where Fleet Marshal is heading.** In v0.3 the executors
+> are Codex on Linux hosts, any Linux VPS and Macs, and Claude Code on Linux; the
+> coordinator runs on a separate Linux host. See the [roadmap](#roadmap) for the rest.
 
 Fleet Marshal is a self-hosted coordinator for coding agents running on several
 machines. An agent (or you) submits a task once; Fleet Marshal queues it within
@@ -34,12 +34,17 @@ sudo ops/marshal/bin/marshal install coordinator --repo NAME=https://github.com/
 Then join machines to the fleet, one command each:
 
 ```sh
-marshal node add office-pc --host NODE_HOST --login NODE_ADMIN
-marshal node add build-vps --host VPS_HOST --login VPS_ADMIN
+cd /path/to/your/project
+marshal node add office-pc --host NODE_HOST --login NODE_ADMIN --allow-source-history
+marshal node add build-vps --host VPS_HOST --login VPS_ADMIN --allow-source-history
 marshal node add studio-mac --host MAC_HOST --login MAC_ADMIN --platform macos
+marshal repo add
 marshal node list
 ```
 
+`--allow-source-history` sends the project and its Git history from the
+coordinator to a Linux node, so the node needs no access to GitHub.
+`marshal repo add` registers the checkout as the source of later commits.
 `node add` checks the host key you trust, prepares the node over SSH and
 resumes if it is interrupted. Every install command prints its plan first;
 `--dry-run` shows it without changes. Prerequisites, values and the owner
@@ -54,19 +59,28 @@ release with an automatic migration.
 
 ## Roadmap
 
+Done in v0.3:
+
+- **Claude Code on Linux nodes**, with a shared login, a token or a key — see
+  [Claude nodes](ops/marshal/install/CLAUDE-NODE.md).
+- **`marshal repo add`** — open another project to your nodes with one command.
+- **No GitHub access on a node**: the coordinator sends the project.
+- **Faster tasks on Mac nodes**, with fewer SSH commands per task.
+
 Done in v0.2:
 
 - **`marshal node add`** — join a machine with one command.
 - **Any Linux VPS and Macs as nodes**, not only Linux hosts at home.
-- **Upgrade from v0.1.0 in place**, with rollback (v0.2.1) — see
+- **Upgrade from v0.1.0 in place**, with rollback — see
   [upgrade and rollback](ops/marshal/install/INSTALLATION.md#upgrade-and-rollback).
 
 Next:
 
-1. **More agents** beside Codex: Claude Code, Gemini, Grok, Kimi, DeepSeek.
+1. **More agents** beside Codex and Claude Code: Gemini, Grok, Kimi, DeepSeek.
 2. **A node on your laptop** for quick tasks next to you.
 3. **Implementation tasks on Mac nodes.**
-4. **Upgrades between any later releases** (today upgrades start from v0.1.0).
+4. **Upgrades between any later releases.** Today an upgrade starts from
+   v0.1.0 only; v0.2.x needs a clean installation of v0.3.
 
 ## License
 

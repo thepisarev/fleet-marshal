@@ -19,7 +19,7 @@ from typing import Any, Sequence
 from .agent_protocol import MAX_RESPONSE_BYTES, build_request, parse_response
 from .core_profile import PROFILE
 from .delegation import MAX_DESCENDANTS
-from .errors import AiLinkError
+from .errors import AiLinkError, UnavailableError
 from .util import TASK_ID_RE
 
 
@@ -475,7 +475,8 @@ class AgentClient:
         raw = self._unix(frame) if self.socket_path is not None else self._command(frame)
         response = parse_response(raw)
         if not response["ok"]:
-            raise AiLinkError(str(response.get("error") or "agent broker refused request"))
+            error = str(response.get("error") or "agent broker refused request")
+            raise (UnavailableError if error.startswith("UnavailableError:") else AiLinkError)(error)
         return response
 
     def _unix(self, frame: bytes) -> bytes:
@@ -494,7 +495,7 @@ class AgentClient:
                     raise
             return _readline(connection)
         except (OSError, socket.timeout) as error:
-            raise AiLinkError(f"agent broker is unavailable: {error}") from error
+            raise UnavailableError(f"agent broker is unavailable: {error}") from error
         finally:
             connection.close()
 
@@ -510,13 +511,13 @@ class AgentClient:
                 env={"PATH": "/usr/bin:/bin"},
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise AiLinkError(f"agent gateway is unavailable: {error}") from error
+            raise UnavailableError(f"agent gateway is unavailable: {error}") from error
         if completed.returncode != 0:
             detail = " ".join(completed.stderr.decode("utf-8", "replace").split())
             if transport_unavailable(detail, returncode=completed.returncode):
                 if completed.returncode == 255:
-                    raise AiLinkError(f"agent gateway is unavailable: SSH transport exited 255: {detail[:240]}")
-                raise AiLinkError(detail.removeprefix("ai-link: ").removeprefix("ai-link-agent-gateway: "))
+                    raise UnavailableError(f"agent gateway is unavailable: SSH transport exited 255: {detail[:240]}")
+                raise UnavailableError(detail.removeprefix("ai-link: ").removeprefix("ai-link-agent-gateway: "))
             raise AiLinkError(
                 f"agent gateway failed with {completed.returncode}"
                 + (f": {detail[:240]}" if detail else "")

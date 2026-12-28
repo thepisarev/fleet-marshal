@@ -20,10 +20,17 @@ if PACKAGE_NAME not in ("ai_link", "fleet_marshal"):
 __package__ = PACKAGE_NAME
 __spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
 
-MODEL_SELECTORS = {
-    "--astra", "--sol", "--sol61", "--astra6", "--terra",
-    "--luna", "--sol6", "--terra56",
-}
+def model_option(token):
+    from .investigator import FAMILY_DEFAULTS, PINS, dynamic_models_enabled
+
+    if not dynamic_models_enabled():
+        return token.startswith("--") and token[2:] in (FAMILY_DEFAULTS.keys() | PINS.keys())
+    # Keep scheduler options available in front of an existing task ID.
+    return (token not in {"--executor", "--state-dir", "--registry", "--help", "--json",
+                          "--scope", "--parent", "--yes", "--approve", "--dedupe-key"}
+            and re.fullmatch(r"--[a-z][a-z0-9-]{0,100}|--model=.+", token))
+
+
 TASK_ID = re.compile(r"task-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -73,17 +80,41 @@ def main(args):
     sys.dont_write_bytecode = True
     from .marshal_output import public_text
 
+    if args and args[0] == "repo":
+        from .repo_add import main as repo
+
+        return repo(args[1:])
     if len(args) >= 2 and args[0] == "node":
+        if args[1] in ("claude-token", "claude-login", "codex-login"):
+            from .claude_onboarding import main as claude_onboarding
+
+            return claude_onboarding(args[1:])
+        if args[1] == "profile":
+            from .node_execution_profiles import main as node_profile
+
+            return node_profile(args[2:])
+        if args[1] in ("allow-agents", "deny-agents", "abandon"):
+            from .node_add import main as node_add
+
+            return node_add(args[1:])
         options = {
             token.partition("=")[0]
             for token in takewhile(lambda token: token != "--", args[2:])
         }
         if args[1] == "add" and (
-            "--host" in options or (len(args) == 4 and args[-1] in ("--help", "-h"))
+            "--host" in options or ("--agent" in options and "--transport" not in options)
+            or (len(args) == 4 and args[-1] in ("--help", "-h"))
         ):
             from .node_add import main as node_add
 
             return node_add(args[1:])
+        if args[1] == "status" and len(args) >= 3:
+            from .linux_node_catalog import catalog_installed, load_linux_nodes
+
+            if catalog_installed() and args[2] in load_linux_nodes():
+                from .node_add import main as node_add
+
+                return node_add(args[1:])
         if args[1] == "list" and args[2:] in ([], ["--json"]):
             from .config import OWNER_WORKSTATION_MARKER
             from .linux_node_catalog import catalog_installed
@@ -105,9 +136,9 @@ def main(args):
         task = args[1]
         # Keep the scheduler's run-by-ID spelling and its option-first form.
         options = takewhile(lambda token: token != "--", args[2:])
-        if task in MODEL_SELECTORS or (
+        if model_option(task) or (
             not task.startswith("-")
-            and (not TASK_ID.fullmatch(task) or any(token in MODEL_SELECTORS for token in options))
+            and (not TASK_ID.fullmatch(task) or any(model_option(token) for token in options))
         ):
             command = [str(alink), "delegate", "codex", *args[1:]]
 

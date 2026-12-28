@@ -1,0 +1,20 @@
+[Unit]
+Description=Compact Fleet Marshal ledger after manual format activation
+After=ai-link-control-backup.service
+
+[Service]
+Type=oneshot
+User=ai-link-control
+Group=ai-link-control
+UMask=0077
+ExecStart=/usr/bin/python3 /usr/local/lib/ai-link/controld.py --compact-ledger --scheduled --execute --store /var/lib/ai-link/control.sqlite3
+MemoryMax=512M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ai-link-control-compaction
+NoNewPrivileges=true
+# Keep disk-backed staging off tmpfs and inside the writable state filesystem.
+Environment=TMPDIR=/var/lib/ai-link SQLITE_TMPDIR=/var/lib/ai-link
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ai-link

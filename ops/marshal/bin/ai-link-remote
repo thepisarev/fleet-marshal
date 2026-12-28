@@ -5,12 +5,12 @@ This exists so that `LiveExecutor` has exactly one remote-capable binary in its
 allowlist, and so that binary can only express a bounded vocabulary:
 
     ai-link-remote codex ENDPOINT health
-    ai-link-remote codex ENDPOINT preflight PROJECT TASK-ID ATTEMPT PAYLOAD-SHA BASE-SHA MODE SCOPE-SHA REPO-IDENTITY [investigate-readonly|spark-apply-v1|astra-investigate-v1]
+    ai-link-remote codex ENDPOINT preflight PROJECT TASK-ID ATTEMPT PAYLOAD-SHA BASE-SHA MODE SCOPE-SHA REPO-IDENTITY [PROFILE [MODEL]]
     ai-link-remote codex ENDPOINT prepare PROJECT TASK-ID ATTEMPT PAYLOAD-SHA BASE-SHA
     ai-link-remote codex ENDPOINT restore PROJECT TASK-ID ATTEMPT PAYLOAD-SHA ARCHIVE-SHA BUNDLE-SHA DOCUMENT-SHA < bundle
     ai-link-remote codex ENDPOINT import-base PROJECT TASK-ID ATTEMPT PACKET-SHA BASE-SHA REPO-IDENTITY [HAVE-SHA] PACK-BYTES PACK-SHA < pack
     ai-link-remote codex ENDPOINT export-base PROJECT TASK-ID ATTEMPT PACKET-SHA BASE-SHA REPO-IDENTITY > pack
-    ai-link-remote codex ENDPOINT start   PROJECT TASK-ID ATTEMPT PAYLOAD-SHA [--write [spark-apply-v1] | --read-only-base BASE [investigate-readonly|astra-investigate-v1]] < packet
+    ai-link-remote codex ENDPOINT start   PROJECT TASK-ID ATTEMPT PAYLOAD-SHA [--write | --read-only-base BASE] [PROFILE [MODEL]] < packet
     ai-link-remote codex ENDPOINT status|get|cancel|cleanup PROJECT TASK-ID ATTEMPT PAYLOAD-SHA
     ai-link-remote codex ENDPOINT manifest PROJECT TASK-ID ATTEMPT PAYLOAD-SHA GENERATION
     ai-link-remote codex ENDPOINT chunk PROJECT TASK-ID ATTEMPT PAYLOAD-SHA GENERATION NAME OFFSET LENGTH
@@ -59,7 +59,10 @@ for package_root in (local_prefix, local_prefix / "lib/ai-link", Path("/usr/loca
 else:
     raise SystemExit("ai-link-remote: installed transport library is missing")
 
+from .execution_routes import NODE_AGENTS, node_protocol
+from .host_git import PRO_IMPORT_TIMEOUT
 from .errors import AiLinkError  # noqa: E402
+from .investigator import READ_PROFILES, WRITE_PROFILES, validate_model
 from .inventory import installation_visible  # noqa: E402
 from .linux_node_catalog import (  # noqa: E402
     LEGACY_ENDPOINT,
@@ -136,6 +139,8 @@ def installed_endpoints(directory):
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}", value):
                 raise ValueError("invalid endpoint identity")
         entry = {"provider": provider, "host": row["host"]}
+        if read_agent:
+            entry["protocol"] = READ_AGENT_PROTOCOL
         if provider == "codex" or read_agent:
             if not re.fullmatch(r"ai-link-[a-z0-9-]+-transport", row["helper"]):
                 raise ValueError("invalid transport helper")
@@ -152,13 +157,16 @@ def installed_endpoints(directory):
     if legacy is not None and installation_visible():
         result.pop(LEGACY_ENDPOINT)
     for node in nodes.values():
-        if "codex" not in node.routes:
-            continue
-        result[node.endpoint_id] = {
-            "provider": "codex",
-            "host": node.host_id,
-            "gate": ("/usr/bin/sudo", "/usr/local/libexec/ai-link/" + LINUX_HELPER),
-        }
+        for agent, pair in node.routes.items():
+            if agent not in NODE_AGENTS or (agent != "codex" and node.platform != "linux"):
+                continue
+            result[pair.endpoint_id] = {
+                "provider": agent,
+                "host": node.host_id,
+                "gate": ("/usr/bin/sudo", "/usr/local/libexec/ai-link/" + LINUX_HELPER),
+            }
+            if agent != "codex":
+                result[pair.endpoint_id]["protocol"] = f"{agent}-linux-v1"
     return result
 
 
@@ -171,12 +179,14 @@ except (AiLinkError, OSError, KeyError, TypeError, ValueError, AttributeError) a
 VERBS = {
     "codex": {
         "health": 0,
-        "preflight": (8, 9),
+        "preflight": (8, 9, 10),
         "prepare": 5,
         "restore": 7,
     "import-base": (8, 9),
         "export-base": 6,
-        "start": (4, 5, 6, 7),
+        "start": (4, 5, 6, 7, 8),
+        "dot-send": 4,
+        "dot-poll": 4,
         "status": 4,
         "get": 4,
         "manifest": 5,
@@ -231,18 +241,31 @@ def fail(message: str, code: int = 64) -> "None":
     raise SystemExit(code)
 
 
-def verbs_for(provider: str) -> dict:
-    return VERBS["codex" if provider == "codex" else READ_AGENT_PROTOCOL]
+def verbs_for(provider: str, protocol: str = "") -> dict:
+    return VERBS["codex" if node_protocol(provider, protocol) else READ_AGENT_PROTOCOL]
 
 
-def validate(provider: str, verb: str, operands: list[str]) -> None:
+def validate_profile_tail(provider: str, tail: list[str], allowed: frozenset[str]) -> None:
+    if not tail:
+        return
+    if tail[0] not in allowed or len(tail) > 2:
+        fail("unknown Codex execution profile")
+    if len(tail) == 2 and provider != "codex":
+        fail("model selection requires a Codex endpoint")
+    try:
+        validate_model(tail[0], tail[1] if len(tail) == 2 else None)
+    except AiLinkError as error:
+        fail(str(error))
+
+
+def validate(provider: str, verb: str, operands: list[str], protocol: str = "") -> None:
     """Each operand must match its kind exactly; nothing is passed through."""
-    expected = verbs_for(provider)[verb]
+    expected = verbs_for(provider, protocol)[verb]
     allowed = expected if isinstance(expected, tuple) else (expected,)
     if len(operands) not in allowed:
         fail(f"{provider} {verb} takes {' or '.join(str(n) for n in allowed)} operand(s)")
 
-    if provider == "codex":
+    if node_protocol(provider, protocol):
         if verb == "health":
             return
         if not PROJECT_RE.fullmatch(operands[0]):
@@ -272,14 +295,7 @@ def validate(provider: str, verb: str, operands: list[str]) -> None:
                 fail("scope sha must be exactly 64 lowercase hex characters")
             if not REPO_IDENTITY_RE.fullmatch(operands[7]):
                 fail("repository identity must be canonical github.com/owner/repo")
-            if len(operands) == 9 and operands[8] not in {
-                "investigate-readonly", "spark-apply-v1", "astra-investigate-v1", "astra-apply-v1",
-                "sol6-investigate-v1", "sol6-apply-v1", "terra-investigate-v1", "terra-apply-v1",
-                "luna6-investigate-v1", "luna6-apply-v1",
-                "sol61-investigate-v1", "sol61-apply-v1", "terra61-investigate-v1", "terra61-apply-v1",
-                "sol62-investigate-v1", "sol62-apply-v1", "astra62-investigate-v1", "astra62-apply-v1",
-            }:
-                fail("unknown Codex execution profile")
+            validate_profile_tail(provider, operands[8:], READ_PROFILES | WRITE_PROFILES)
         if verb == "restore":
             for field, value in zip(
                 ("archive sha", "bundle sha", "bundle document sha"), operands[4:7]
@@ -303,29 +319,16 @@ def validate(provider: str, verb: str, operands: list[str]) -> None:
             fail("repository identity must be canonical github.com/owner/repo")
         if verb == "start":
             if len(operands) == 4:
-                pass  # legacy self-contained read-only packet
-            elif len(operands) == 5:
-                if operands[4] != "--write":
-                    fail("the only flag accepted as a one-operand start mode is --write")
-            elif (
-                len(operands) == 6
-                and operands[4] == "--write"
-            ):
-                if operands[5] not in {"spark-apply-v1", "astra-apply-v1", "sol6-apply-v1", "terra-apply-v1", "luna6-apply-v1", "sol61-apply-v1", "terra61-apply-v1", "sol62-apply-v1", "astra62-apply-v1"}:
-                    fail("unknown Codex execution profile")
-            elif (
-                len(operands) == 7
-                and operands[4] == "--read-only-base"
-                and SHA_RE.fullmatch(operands[5])
-                and operands[6] in {"investigate-readonly", "astra-investigate-v1", "sol6-investigate-v1", "terra-investigate-v1", "luna6-investigate-v1", "sol61-investigate-v1", "terra61-investigate-v1", "sol62-investigate-v1", "astra62-investigate-v1"}
-            ):
-                pass
-            elif (
-                len(operands) != 6
-                or operands[4] != "--read-only-base"
-                or not SHA_RE.fullmatch(operands[5])
-            ):
-                fail("read-only start needs an exact base, or Spark needs its fixed profile")
+                return  # legacy self-contained read-only packet
+            if len(operands) == 5 and operands[4] != "--write":
+                fail("the only flag accepted as a one-operand start mode is --write")
+            if operands[4] == "--write":
+                validate_profile_tail(provider, operands[5:], WRITE_PROFILES)
+            elif (len(operands) >= 6 and operands[4] == "--read-only-base"
+                  and SHA_RE.fullmatch(operands[5])):
+                validate_profile_tail(provider, operands[6:], READ_PROFILES)
+            else:
+                fail("read-only start needs an exact base, or use --write")
     else:
         if verb == "health":
             return
@@ -351,7 +354,7 @@ def remote_capability(
     payload_sha256: str,
 ) -> str:
     """Ask the authority; the caller's proposed fields are not trusted there."""
-    task_index = 1 if provider == "codex" else 0
+    task_index = 1 if node_protocol(provider, ENDPOINT_TRANSPORTS[endpoint].get("protocol", "")) else 0
     attempt_index = task_index + 1
     task_id = operands[task_index]
     attempt = int(operands[attempt_index])
@@ -395,7 +398,8 @@ def remote_capability(
 def run_transport(command, verb, blocks, stdout_limit, *, source=None):
     try:
         return relay_transport(
-            command, verb, DEFAULT_TIMEOUT, stdout_limit, blocks, source=source,
+            command, verb, PRO_IMPORT_TIMEOUT + 60 if verb == "import-base" else DEFAULT_TIMEOUT,
+            stdout_limit, blocks, source=source,
             via_sudo=command[0] == "/usr/bin/sudo", reject_helper_overflow=True,
         )
     except FileNotFoundError:
@@ -432,9 +436,16 @@ def main(argv: list[str]) -> int:
     if transport["provider"] != provider:
         fail(f"endpoint {endpoint} reaches {transport['provider']}, not {provider}")
     host = transport["host"]
-    if verb not in verbs_for(provider):
+    protocol = transport.get("protocol", "")
+    project_operands = node_protocol(provider, protocol)
+    if verb.startswith("dot-"):
+        from .core_profile import CODEX_MAC
+
+        if host != CODEX_MAC or provider != "codex":
+            fail("Dot is served only by the primary macOS route")
+    if verb not in verbs_for(provider, protocol):
         fail(f"{provider} has no verb {verb!r}")
-    validate(provider, verb, operands)
+    validate(provider, verb, operands, protocol)
     if provider == "grok" and verb == "health":
         # Health must not imply that an unserved privileged endpoint exists.
         # In this release Grok is a known lane which is administratively off;
@@ -447,9 +458,9 @@ def main(argv: list[str]) -> int:
     # machine happens to have no gate installed — otherwise the argument
     # contract is only enforced where the gate exists.
     payload = b""
-    needs_stdin = verb in ("start", "restore", "import-base")
-    streaming_import = provider == "codex" and verb == "import-base"
-    streaming_export = provider == "codex" and verb == "export-base"
+    needs_stdin = verb in ("start", "restore", "import-base", "dot-send")
+    streaming_import = project_operands and verb == "import-base"
+    streaming_export = project_operands and verb == "export-base"
     import_size_index = 7 if streaming_import and len(operands) == 9 else 6
     import_sha_index = import_size_index + 1
     if needs_stdin and not streaming_import:
@@ -458,8 +469,8 @@ def main(argv: list[str]) -> int:
             fail(f"{verb} reads its payload from stdin")
         if len(payload) > limit_for(verb):
             fail(f"the {verb} payload exceeds {limit_for(verb) // 1024} KiB")
-        if verb == "start":
-            claimed_sha = operands[3] if provider == "codex" else operands[2]
+        if verb in {"start", "dot-send"}:
+            claimed_sha = operands[3] if project_operands else operands[2]
             if hashlib.sha256(payload).hexdigest() != claimed_sha:
                 fail("payload sha does not match stdin", 65)
         elif verb == "restore":

@@ -402,8 +402,8 @@ def verify_journal(path: Path, *, idle_lanes=(), require_idle_kz: bool = False, 
     This checks hashes and transitions without changing or logging task data.
     """
     sys.path.insert(0, str(HERE.parent))
-    from .ledger import validate_record_shape
-    from .state import apply_event
+    from .ledger import segment_start, validate_record_shape
+    from .state import project
     from .util import ZERO_HASH, hash_object, CONTROL_PROJECTION_VERSION
 
     path = path.absolute()
@@ -419,19 +419,27 @@ def verify_journal(path: Path, *, idle_lanes=(), require_idle_kz: bool = False, 
                              f'this code supports {CONTROL_PROJECTION_VERSION}')
         columns = ('seq', 'event', 'event_id', 'task_id', 'idempotency_key',
                    'recorded_at', 'previous_record_sha256', 'record_sha256', 'payload')
-        states, previous, count = {}, ZERO_HASH, 0
-        for row in connection.execute('SELECT ' + ','.join(columns) + ' FROM events ORDER BY seq'):
-            record = dict(zip(columns, row))
-            record['payload'] = json.loads(record['payload'])
-            record['schema_version'] = 2  # Current SQLite event envelope, not packet schema.
-            count += 1
-            unsigned = {key: value for key, value in record.items() if key != 'record_sha256'}
-            validate_record_shape(unsigned)
-            if (record['seq'] != count or record['previous_record_sha256'] != previous
-                    or record['record_sha256'] != hash_object(unsigned)):
-                raise ValueError(f'journal chain/hash mismatch at record {count}')
-            apply_event(states, record)
-            previous = record['record_sha256']
+        count = 0
+
+        def verified():
+            nonlocal count
+            previous, start = ZERO_HASH, 1
+            for row in connection.execute('SELECT ' + ','.join(columns) + ' FROM events ORDER BY seq'):
+                record = dict(zip(columns, row))
+                record['payload'] = json.loads(record['payload'])
+                record['schema_version'] = 2  # Current SQLite event envelope, not packet schema.
+                count += 1
+                if count == 1:
+                    start = segment_start(record)
+                unsigned = {key: value for key, value in record.items() if key != 'record_sha256'}
+                validate_record_shape(unsigned, historical=True)
+                if (record['seq'] != start + count - 1 or record['previous_record_sha256'] != previous
+                        or record['record_sha256'] != hash_object(unsigned)):
+                    raise ValueError(f'journal chain/hash mismatch at record {count}')
+                yield record
+                previous = record['record_sha256']
+
+        states = project(verified())
         # The old read-only API is used by existing upgrade tests. Production
         # callers pass their exact configured lane list.
         if require_idle_kz:

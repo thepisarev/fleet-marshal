@@ -18,9 +18,14 @@ from typing import Any, Iterable
 from .core_profile import CODEX_LINUX, CODEX_MAC, COORDINATOR, PROFILE
 from .lanes import lane_for
 from .errors import AiLinkError, ConflictError, ForbiddenError
-from .investigator import MODEL_PROFILES, PROFILES, READ_PROFILES, WRITE_PROFILES
+from .investigator import (
+    CODEX_PROFILES, INVESTIGATE_READONLY, PACKET_REVIEW, SELECTABLE_PROFILES, PROFILES,
+    READ_PROFILES, WRITE_PROFILES, profile_for,
+)
+from .node_contract import CLAUDE_PROFILES, valid_claude_model
 from .topology import recorded_kind
 from .util import (
+    NAME_RE,
     SOURCE_AGENTS,
     TASK_ID_RE,
     check_choice,
@@ -148,6 +153,10 @@ def effect_class(mode: str) -> str:
     return "repo_write_scoped" if mode == "implement" else "repo_read_only"
 
 
+def claude_effect_route(host: str, mode: str) -> str:
+    return f"{effect_class(mode)}:claude@{host}:{lane_for('claude', host)}"
+
+
 def effect_route(packet: dict[str, Any]) -> str:
     return (
         f"{effect_class(str(packet['mode']))}:"
@@ -155,11 +164,28 @@ def effect_route(packet: dict[str, Any]) -> str:
     )
 
 
+def delegated_claude_node(packet: dict[str, Any]) -> bool:
+    """Check the immutable route shape. Admission verifies the live enrollment."""
+    host = packet["target_host"]
+    return (
+        packet["target_agent"] == "claude"
+        and host != COORDINATOR
+        and packet["lane"] == lane_for("claude", host)
+        and packet["mode"] in ALLOWED_MODES
+        and isinstance(packet.get("node_execution_profile"), str)
+        and bool(packet.get("node_execution_profile_sha256"))
+        and profile_for(packet) in CLAUDE_PROFILES
+        and valid_claude_model(packet.get("model"))
+        and packet["memory_policy"] == "clean"
+        and packet["provider_policy"] == "wait"
+        and not packet["fallback_lanes"]
+    )
+
+
 def normalize_scope(scope: Iterable[str]) -> list[str]:
-    value = sorted(set(scope))
-    for index, entry in enumerate(value):
-        relative_path_entry(entry, f"scope[{index}]")
-    return value
+    return sorted({
+        relative_path_entry(entry, f"scope[{index}]") for index, entry in enumerate(scope)
+    })
 
 
 def validate_grant(value: Any, field: str = "delegation_authority") -> dict[str, Any]:
@@ -194,23 +220,35 @@ def validate_grant(value: Any, field: str = "delegation_authority") -> dict[str,
     )
     if profiles != sorted(set(profiles)) or not set(profiles).issubset(DOMESTIC_EXECUTION_PROFILES):
         raise AiLinkError(f"{field}.allowed_execution_profiles is outside domestic delegation")
+    checked_routes = check_string_list(
+        grant_value(value, "allowed_effect_routes"), f"{field}.allowed_effect_routes",
+    )
+    named_hosts = set()
+    named_lanes = set()
+    if checked_routes != sorted(set(checked_routes)):
+        raise AiLinkError(f"{field}.allowed_effect_routes must be sorted and unique")
+    # New node authority must appear in the grant itself. The route determines
+    # which additional host and lane names the grant can explicitly include.
+    for route in checked_routes:
+        if route in DOMESTIC_EFFECT_ROUTES:
+            continue
+        effect, _, target = route.partition(":claude@")
+        host, _, lane = target.partition(":")
+        if (effect not in {"repo_read_only", "repo_write_scoped"}
+                or host in {COORDINATOR, "local"} or not NAME_RE.fullmatch(host)
+                or not NAME_RE.fullmatch(lane) or lane != lane_for("claude", host)):
+            raise AiLinkError(f"{field}.allowed_effect_routes is outside domestic delegation")
+        named_hosts.add(host)
+        named_lanes.add(lane)
     for key, allowed in (
         ("allowed_target_agents", DOMESTIC_TARGET_AGENTS),
-        ("allowed_target_hosts", DOMESTIC_TARGET_HOSTS),
-        ("allowed_lanes", DOMESTIC_LANES),
+        ("allowed_target_hosts", set(DOMESTIC_TARGET_HOSTS) | named_hosts),
+        ("allowed_lanes", set(DOMESTIC_LANES) | named_lanes),
     ):
         values = grant_value(value, key)
         checked = check_string_list(values, f"{field}.{key}", max_items=len(allowed))
         if checked != sorted(set(checked)) or not set(checked).issubset(allowed):
             raise AiLinkError(f"{field}.{key} is outside domestic delegation")
-    routes = grant_value(value, "allowed_effect_routes")
-    checked_routes = check_string_list(
-        routes, f"{field}.allowed_effect_routes", max_items=len(DOMESTIC_EFFECT_ROUTES)
-    )
-    if checked_routes != sorted(set(checked_routes)) or not set(checked_routes).issubset(
-        DOMESTIC_EFFECT_ROUTES
-    ):
-        raise AiLinkError(f"{field}.allowed_effect_routes is outside domestic delegation")
     for key, allowed in (
         ("allowed_memory_policies", DOMESTIC_MEMORY_POLICIES),
         ("allowed_provider_policies", DOMESTIC_PROVIDER_POLICIES),
@@ -247,6 +285,7 @@ def root_grant(
     execution_profile: str = "packet-review",
     bounded_standing: bool = False,
     codex_only: bool = False,
+    standing_claude_nodes: Iterable[tuple[str, bool]] = (),
 ) -> dict[str, Any]:
     from .investigator import ASTRA_APPLY, ASTRA_INVESTIGATE, INVESTIGATE_READONLY, SPARK_APPLY, validate_profile
     validation_mode = (
@@ -255,6 +294,8 @@ def root_grant(
         else "ask"
     )
     validate_profile(execution_profile, validation_mode)
+    # Grants are hashed into the packet. Keep the original list for legacy roots.
+    excluded = set() if execution_profile in CODEX_PROFILES else set(CODEX_PROFILES)
     grant = {
         "schema_version": SCHEMA_VERSION,
         "policy": POLICY_ID,
@@ -264,14 +305,14 @@ def root_grant(
         "repo_identity": repo_identity,
         "scope": normalize_scope(scope),
         "allowed_modes": sorted(
-            {"ask", "review"} if execution_profile in MODEL_PROFILES and execution_profile in READ_PROFILES
+            {"ask", "review"} if execution_profile in SELECTABLE_PROFILES and execution_profile in READ_PROFILES
             else ALLOWED_MODES
         ),
         "allowed_execution_profiles": (
-            sorted({"packet-review", *READ_PROFILES, *WRITE_PROFILES})
-            if execution_profile in MODEL_PROFILES and execution_profile in WRITE_PROFILES else
-            sorted({"packet-review", *READ_PROFILES})
-            if execution_profile in MODEL_PROFILES else
+            sorted({"packet-review", *READ_PROFILES, *WRITE_PROFILES} - excluded)
+            if execution_profile in SELECTABLE_PROFILES and execution_profile in WRITE_PROFILES else
+            sorted({"packet-review", *READ_PROFILES} - excluded)
+            if execution_profile in SELECTABLE_PROFILES else
             [ASTRA_APPLY, ASTRA_INVESTIGATE, "packet-review"]
             if execution_profile == ASTRA_APPLY else
             [ASTRA_INVESTIGATE, "packet-review"]
@@ -302,6 +343,15 @@ def root_grant(
             allowed_effect_routes=sorted(route for route in DOMESTIC_EFFECT_ROUTES
                                          if f":codex@{CODEX_MAC}:{MAC_CODEX}" in route),
         )
+    elif bounded_standing and origin == "standing-policy":
+        for host, write in standing_claude_nodes:
+            grant["allowed_target_hosts"].append(host)
+            grant["allowed_lanes"].append(lane_for("claude", host))
+            grant["allowed_effect_routes"].append(claude_effect_route(host, "review"))
+            if write:
+                grant["allowed_effect_routes"].append(claude_effect_route(host, "implement"))
+        for field in ("allowed_target_hosts", "allowed_lanes", "allowed_effect_routes"):
+            grant[field] = sorted(set(grant[field]))
     return validate_grant(grant)
 
 
@@ -464,11 +514,13 @@ def wait_would_deadlock(
     )
 
 
-def changed_paths_within_scope(scope: Iterable[str], changed_paths: Iterable[str]) -> bool:
+def changed_paths_within_scope(
+    scope: Iterable[str], changed_paths: Iterable[str], *, allow_unscoped: bool = False,
+) -> bool:
     """Whether every actual changed file is covered; no changes is always safe."""
     roots = normalize_scope(scope)
     paths = normalize_scope(changed_paths)
-    if not paths or not roots:
+    if not paths or (allow_unscoped and not roots):
         return True
     return all(any(_path_covers(root, path) for root in roots) for path in paths)
 
@@ -622,8 +674,9 @@ def validate_child(
         raise ForbiddenError("delegation cannot change the canonical repository")
     if child_packet["mode"] not in grant["allowed_modes"]:
         raise ForbiddenError("delegation cannot expand to this task mode")
-    from .investigator import ASTRA_APPLY, ASTRA_INVESTIGATE, profile_for, profile_contains
+    from .investigator import ASTRA_APPLY, ASTRA_INVESTIGATE, profile_contains
     child_profile = profile_for(child_packet)
+    named_claude = delegated_claude_node(child_packet)
     if child_packet["mode"] == "implement":
         required_test_policy = inherited_test_policy(parent, states)
         if required_test_policy is not None and child_packet.get("test_policy") != required_test_policy:
@@ -639,32 +692,50 @@ def validate_child(
             current = states.get(current.packet.get("parent_task_id"))
         # Preserve legacy-only replay, but a new-model lineage cannot launder
         # its read-only boundary through Astra or an old packet profile.
-        if (child_profile in MODEL_PROFILES or ancestry_profiles & MODEL_PROFILES.keys()) and ancestry_profiles & READ_PROFILES:
+        if ancestry_profiles & READ_PROFILES and (
+            named_claude or child_profile in SELECTABLE_PROFILES or ancestry_profiles & SELECTABLE_PROFILES
+        ):
             raise ForbiddenError("a read-only model task cannot delegate implementation")
     profiles = grant_value(grant, "allowed_execution_profiles")
     # Owner-authorized model parity for legacy full Sol roots, not for roots
     # originally issued a read-only profile, even through a packet descendant.
-    legacy_model_choice = (child_profile in {ASTRA_APPLY, ASTRA_INVESTIGATE, *MODEL_PROFILES}
+    legacy_model_choice = (child_profile in {ASTRA_APPLY, ASTRA_INVESTIGATE, *SELECTABLE_PROFILES}
                            and "packet-review" in profiles
                            and profile_for(authority_root.packet) == "packet-review")
-    if child_profile in MODEL_PROFILES:
+    if child_profile in SELECTABLE_PROFILES:
         legacy_model_choice = legacy_model_choice or (
             ASTRA_APPLY in profiles
             or (child_profile in READ_PROFILES and bool(set(profiles) & READ_PROFILES))
         )
-    if child_profile not in profiles and not legacy_model_choice:
+    # An explicitly granted scoped read can narrow a legacy packet parent.
+    scoped_claude_read = (
+        named_claude and child_profile == INVESTIGATE_READONLY and bool(child_packet["scope"])
+    )
+    # A standing route grants this profile only on its named Claude lane.
+    standing_node_read = (
+        scoped_claude_read and grant["origin"] == "standing-policy"
+        and effect_route(child_packet) in grant_value(grant, "allowed_effect_routes")
+    )
+    if child_profile not in profiles and not (legacy_model_choice or standing_node_read):
         raise ForbiddenError("delegation cannot expand to this execution profile")
-    if not profile_contains(profile_for(parent.packet), child_profile):
+    if not profile_contains(profile_for(parent.packet), child_profile) and not (
+        scoped_claude_read and profile_for(parent.packet) == PACKET_REVIEW
+    ):
         raise ForbiddenError("descendant cannot elevate or change its execution profile")
     if child_packet["target_agent"] not in grant_value(grant, "allowed_target_agents"):
         raise ForbiddenError("delegation cannot target this provider")
+    expected_effect = effect_class(str(child_packet["mode"]))
+    if child_packet.get("effect_class", expected_effect) != expected_effect:
+        raise ForbiddenError("delegation effect class differs from its task mode")
+    if child_packet["target_agent"] == "claude" and child_packet["target_host"] != COORDINATOR:
+        if not named_claude:
+            raise ForbiddenError("delegation requires a strict named Claude node packet")
+        if child_profile == INVESTIGATE_READONLY and not child_packet["scope"]:
+            raise ForbiddenError("investigate-readonly requires a non-empty read scope")
     if child_packet["target_host"] not in grant_value(grant, "allowed_target_hosts"):
         raise ForbiddenError("delegation cannot target this host")
     if child_packet["lane"] not in grant_value(grant, "allowed_lanes"):
         raise ForbiddenError("delegation cannot target this execution lane")
-    expected_effect = effect_class(str(child_packet["mode"]))
-    if child_packet.get("effect_class", expected_effect) != expected_effect:
-        raise ForbiddenError("delegation effect class differs from its task mode")
     if effect_route(child_packet) not in grant_value(grant, "allowed_effect_routes"):
         raise ForbiddenError("delegation route does not technically contain this effect class")
     if child_packet["memory_policy"] not in grant_value(grant, "allowed_memory_policies"):

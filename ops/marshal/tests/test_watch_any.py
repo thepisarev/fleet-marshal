@@ -108,6 +108,18 @@ class WatchAnyTests(unittest.TestCase):
                 self.module.watch_any_family(["task-a"])
             self.assertEqual(error.exception.code, 69)
 
+    def test_single_watch_reports_transitions_and_five_minute_heartbeats(self):
+        replies = [self.response("task-a", status) for status in
+                   ("queued", "queued", "running", "running", "running", "completed")]
+        output = StringIO()
+        with patch.dict(self.module.os.environ, {}, clear=True), \
+             patch.object(self.module, "capture", side_effect=replies), \
+             patch.object(self.module.time, "perf_counter", side_effect=[0, 5, 10, 305, 310, 315]), \
+             patch.object(self.module.time, "sleep"), redirect_stdout(output):
+            self.assertEqual(self.module.watch_family("task-a", []), 0)
+        self.assertEqual([line.split()[1] for line in output.getvalue().splitlines()],
+                         ["queued", "running", "running", "completed"])
+
     def test_single_watch_completion_is_unchanged(self):
         with patch.dict(self.module.os.environ, {}, clear=True), \
              patch.object(self.module, "capture", return_value=self.response("task-a", "completed")), redirect_stdout(StringIO()):

@@ -39,6 +39,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -46,20 +47,38 @@ from typing import Any, Callable, Sequence
 from .adapters import Executor, LiveExecutor, PlanExecutor
 from .broker import BrokerBackend
 from .core_profile import CODEX_LINUX, CODEX_MAC, CODEX_MAC_LABEL, COORDINATOR
+from .dot import approval_expired
 from .engine import DEFAULT_LEASE_SECONDS, Engine, ExecutionOutcome
 from .errors import AiLinkError, ConflictError, NotEnabledError
 from .lanes import LANES, lane_for
+from .ledger import Ledger
+from .node_reports import DIRECTORY as NODE_REPORTS, NodeReportTick
+from .pushed_results import RESULT_WAIT_SECONDS, reported_end
+from .retention import retention_enabled
 from .state import TaskState, lane_busy, queue_order
 from .util import now_iso, parse_iso
 
 
 DEFAULT_INTERVAL = 5.0
 DEFAULT_IDLE_INTERVAL = 30.0
-#: Space out polls for active runs to limit remote process overhead. Poll
-#: immediately when relay state reports an ended turn.
-RUNNING_POLL_SECONDS = 30.0
+#: A poll of a running task is only the fallback: the relay reports the end of a
+#: turn (108 of 110 in a measured wave), and that is polled at once. Twelve tasks
+#: asked twice a minute took most of a coordinator core.
+RUNNING_POLL_SECONDS = 90.0
+#: The turn has ended and the node is still saving its result.
+ENDED_POLL_SECONDS = 30.0
+REPORT_POLL_SECONDS = 30.0
+REAL_POLL_MAX_AGE = 600.0
 START_RETRY_SECONDS = 15.0
 PRO_ADMISSION_HEADROOM = 2
+#: Preparing a start writes a worktree on the host. Thirteen at once saturated
+#: the disk of the macOS host (load above 300 with idle CPUs), so preparations
+#: enter a few at a time while the run window stays as large as before.
+PRO_MAX_PREPARING = 3
+#: Tasks that ended together used to start their successors together: twelve
+#: starts at once took the load of the macOS host to 200, the start commands
+#: timed out and were repeated. A task stops counting with its first live state.
+PRO_MAX_STARTING = 4
 # Legacy has no inventory and its nominal single slot is ignored for Darwin
 # Codex by both placement and the lane gate. Preserve the 12-way macOS pool.
 LEGACY_PRO_PROVIDER_SLOTS = 12
@@ -101,6 +120,8 @@ class TickReport:
     recovered: list[str] = field(default_factory=list)
     outcomes: list[ExecutionOutcome] = field(default_factory=list)
     errors: list[dict[str, str]] = field(default_factory=list)
+    result_waits: dict[str, float | None] = field(default_factory=dict)
+    report_poll_deadline: float | None = None
 
     @property
     def busy(self) -> bool:
@@ -198,6 +219,11 @@ class Scheduler:
         self._background_lock = threading.Lock()
         #: task_id -> monotonic time before which a quiet remote run is not re-polled.
         self._next_poll: dict[str, float] = {}
+        self._last_real_poll: dict[str, dict[str, float]] = {lane: {} for lane in self.lanes}
+        self._report_poll_after: dict[str, dict[str, float]] = {lane: {} for lane in self.lanes}
+        self._report_poll_counts = Counter()
+        #: Tasks whose poll waits for the node to send the result by itself.
+        self._result_waits: set[str] = set()
         self._background: dict[str, dict[tuple[str, str], threading.Thread]] = {
             lane: {} for lane in self.lanes
         }
@@ -308,6 +334,17 @@ class Scheduler:
         with self._background_lock:
             pruned = self._prune_background(lane) if background else False
         states = self._coalesced_snapshot(fresh=pruned)
+        node_reports = None
+        if self.engine._codex_on_darwin(lane):
+            node_reports = NodeReportTick(self.engine._node_state_dir() / NODE_REPORTS)
+            with self._background_lock:
+                reserved = {task for _, task in self._background[lane]}
+                for times in (self._last_real_poll[lane], self._report_poll_after[lane]):
+                    for task in times.keys() - reserved:
+                        current = states.get(task)
+                        if current is None or current.status != "running" or current.lane != lane:
+                            times.pop(task)
+            states = self._drain_dot(lane, states, report, background=background)
         parked = self.engine.terminal_transfer_pending(lane, states=states)
         # One transfer per lane at a time, but never let its remote read hold
         # up unrelated admission or a running provider's heartbeat.
@@ -390,12 +427,29 @@ class Scheduler:
         # against it. A slow target preflight is optional new work and must
         # never delay polling/heartbeat for an already accepted provider run.
         def poll_running(states: dict[str, TaskState]) -> dict[str, TaskState]:
-            resumable = self.engine.resumable(lane, states=states)
-            if background and self.engine._remote_codex(lane):
-                resumable = [state for state in resumable if self._poll_due(state)]
+            resumable = [state for state in self.engine.resumable(lane, states=states) if state.mode != "dot"]
+            acted = False
             for state in resumable:
                 if self._stop.is_set():
                     break
+                task = state.task_id
+                in_share = node_reports is not None and node_reports.includes(task)
+                if background and in_share and self._background_has_task(lane, task):
+                    continue
+                if self.engine._remote_codex(lane) and not self._poll_due(
+                    state, report.result_waits, pace=background, node_reports=node_reports,
+                ):
+                    deadline = self._report_poll_after[lane].get(task)
+                    if deadline is not None:
+                        previous = report.report_poll_deadline
+                        report.report_poll_deadline = deadline if previous is None else min(previous, deadline)
+                    continue
+                if in_share:
+                    with self._status_lock:
+                        self._report_poll_counts["real"] += 1
+                        reason = node_reports.real_reasons.pop(task, None)
+                        if reason is not None:
+                            self._report_poll_counts[reason] += 1
                 if background:
                     self._start_background(
                         lane, "execute", state.task_id,
@@ -404,7 +458,8 @@ class Scheduler:
                     )
                 else:
                     self._execute(state.task_id, lane, report)
-            return self._coalesced_snapshot(fresh=True) if resumable and not background else states
+                acted = True
+            return self._coalesced_snapshot(fresh=True) if acted and not background else states
 
         states = poll_running(states)
         if self._stop.is_set():
@@ -432,32 +487,51 @@ class Scheduler:
         # ready owner authorization, readoption of an expired lease) do not touch
         # the remote host, so a transport cooldown must not hold them back.
         # Preserve priority of already-ready authorization over remote work.
+        def finalize_one(candidates: list[TaskState]) -> bool:
+            for candidate in candidates:
+                try:
+                    state = self.engine.finalize_preauthorized(candidate.task_id)
+                except AiLinkError as error:
+                    report.errors.append({"stage": f"preauthorize:{lane}",
+                                          "detail": f"{candidate.task_id}: {error}"})
+                    continue
+                report.outcomes.append(ExecutionOutcome(
+                    state.task_id, state.status, None, None,
+                    "exact owner preauthorization became runnable",
+                ))
+                return True
+            return False
+
         ready = self.engine.preauthorized_ready(lane, states=states)
-        recoverable = [] if ready else self.engine.recoverable_target_preflights(
-            lane, states=states
-        )
-        if recoverable:
-            try:
-                state = self.engine.recover_target_preflight(recoverable[0].task_id)
-                report.outcomes.append(
-                    ExecutionOutcome(
-                        state.task_id,
-                        state.status,
-                        None,
-                        None,
-                        "stranded exact-base preflight receipt preserved and superseded",
-                    )
-                )
-            except AiLinkError as error:
-                report.errors.append(
-                    {"stage": f"preflight-recover:{lane}", "detail": str(error)}
-                )
-                return states
+        finalized = finalize_one(ready)
+        if ready:
             states = self._coalesced_snapshot(fresh=True)
+            if finalized and not chain_admission:
+                self._note_admission_wait(lane, 0)
+                return states
+            states = poll_running(states)
+        if not finalized:
+            for candidate in self.engine.recoverable_target_preflights(lane, states=states):
+                try:
+                    state = self.engine.recover_target_preflight(
+                        candidate.task_id,
+                        expected_digest=candidate.target_preflight["receipt_sha256"],
+                    )
+                except AiLinkError as error:
+                    report.errors.append(
+                        {"stage": f"preflight-recover:{lane}", "detail": str(error)}
+                    )
+                    continue
+                report.outcomes.append(ExecutionOutcome(
+                    state.task_id, state.status, None, None,
+                    "recovered interrupted target preflight",
+                ))
+                states = self._coalesced_snapshot(fresh=True)
+                break
         # Proposals are durable before approval, but approval is impossible
         # until the actual target has issued a receipt for this exact attempt.
         preflightable = (self.engine.preflightable(lane, states=states)
-                         if background or not ready else [])
+                         if background or not finalized else [])
         pro_admission = self.engine._codex_on_darwin(lane)
         # The window is computed once per pass and then spent locally: every
         # start and every preflight below takes one place from it.
@@ -466,7 +540,7 @@ class Scheduler:
         if pro_admission:
             # Stable sort preserves ledger order for prepares in the same second.
             preflightable.sort(key=self._admission_order)
-        if preflightable and not background and not self._admission_transport_wait(lane):
+        if preflightable and not background and not self._admission_transport_wait(lane, "prepare"):
             # A task awaiting the owner's decision gets its receipt even on a
             # full macOS node, or the owner could never approve fresh work.
             candidate = (
@@ -493,19 +567,7 @@ class Scheduler:
         # polling boundaries: remote preflight may consume most of a lease.
         if self._stop.is_set() or (self.engine._agent_boundary(lane) and self.engine.terminal_cleanup_outstanding(lane, states=states)):
             return states
-        ready = self.engine.preauthorized_ready(lane, states=states)
-        if ready:
-            try:
-                state = self.engine.finalize_preauthorized(ready[0].task_id)
-                report.outcomes.append(
-                    ExecutionOutcome(
-                        state.task_id, state.status, None, None,
-                        "exact owner preauthorization became runnable",
-                    )
-                )
-            except AiLinkError as error:
-                report.errors.append({"stage": f"preauthorize:{lane}", "detail": str(error)})
-                return self._coalesced_snapshot(fresh=True)
+        if not ready and finalize_one(self.engine.preauthorized_ready(lane, states=states)):
             states = self._coalesced_snapshot(fresh=True)
             if not chain_admission:
                 self._note_admission_wait(lane, waiting_for_window)
@@ -518,7 +580,7 @@ class Scheduler:
         # second full-ledger replay merely to prove the same empty answer. A
         # task appended immediately afterwards is picked up on the next bounded
         # idle tick, exactly like a task appended just after an empty claim.
-        queued = queue_order(states.values(), lane)
+        queued = [state for state in queue_order(states.values(), lane) if state.mode != "dot"]
         if not (queued or (background and preflightable)):
             self._note_admission_wait(lane, waiting_for_window)
             return states
@@ -543,6 +605,12 @@ class Scheduler:
                 for task_id in self._background_task_ids(lane, "preflight")
                 if task_id in states
             )
+            # Starts of ready tasks spend only the window; preparations also
+            # spend this smaller budget, so they never write many worktrees at once.
+            preparing_left = (PRO_MAX_PREPARING - len(self._background_task_ids(lane, "preflight"))
+                              if pro_admission else len(preflightable))
+            starting_left = (PRO_MAX_STARTING - self._starting(lane, states)
+                             if pro_admission else len(queued))
             changed = False
             for kind, candidate in candidates:
                 if self._stop.is_set():
@@ -552,7 +620,8 @@ class Scheduler:
                 # Reclaiming an expired lease adopts an existing attempt: it is
                 # a local transaction and takes no new place on the host.
                 recovery = kind == "claim" and candidate.lease_recovery is not None
-                if not recovery and self._admission_transport_wait(lane):
+                if not recovery and self._admission_transport_wait(
+                        lane, "prepare" if kind == "preflight" else "start"):
                     continue
                 extra = False
                 if not recovery and remaining <= 0:
@@ -561,7 +630,15 @@ class Scheduler:
                     else:
                         waiting_for_window += 1
                         continue
+                if kind == "claim" and not recovery and starting_left <= 0:
+                    waiting_for_window += 1
+                    continue
+                if kind == "preflight" and not extra and preparing_left <= 0:
+                    waiting_for_window += 1
+                    continue
                 if kind == "preflight":
+                    if not extra:
+                        preparing_left -= 1
                     self._start_background(
                         lane, "preflight", candidate.task_id,
                         lambda result, task_id=candidate.task_id: result.outcomes.append(
@@ -613,6 +690,7 @@ class Scheduler:
                 # host capacity; only an actual new start does.
                 if not recovery:
                     remaining -= 1
+                    starting_left -= 1
                 try:
                     self._start_background(
                         lane, "execute", claimed.task_id,
@@ -628,8 +706,10 @@ class Scheduler:
                 report.launched = True
             self._note_admission_wait(lane, waiting_for_window)
             return self._coalesced_snapshot(fresh=True) if changed else states
-        claim_args = {}
-        if pro_admission and (window == 0 or self._admission_transport_wait(lane)):
+        claim_args = {"include_dot": False} if any(
+            state.mode == "dot" and state.status == "queued" for state in states.values()
+        ) else {}
+        if pro_admission and (window == 0 or self._admission_transport_wait(lane, "start")):
             recovery = next((s for s in queued if s.lease_recovery is not None), None)
             if recovery is None:
                 if window == 0:
@@ -666,9 +746,53 @@ class Scheduler:
         self._execute(claimed.task_id, lane, report)
         return self._coalesced_snapshot(fresh=True)
 
-    def _admission_transport_wait(self, lane: str) -> bool:
+    def _drain_dot(self, lane, states, report, *, background):
+        """Short transports reuse the regular lease without occupying model capacity."""
+        if self._stop.is_set() or (background and self._background_has_kind(lane, "dot")):
+            return states
+        candidates = [state for state in states.values() if state.mode == "dot" and state.lane == lane]
+        if not candidates:
+            return states
+        expired = next((state for state in candidates
+                        if approval_expired(state, self.engine._clock())), None)
+        if expired is not None:
+            try:
+                self.engine.expire_dot_approval(expired.task_id)
+            except AiLinkError as error:
+                report.errors.append({"stage": "dot", "detail": str(error)})
+            return self._coalesced_snapshot(fresh=True)
+        current = next((state for state in self.engine.resumable(lane, states=states)
+                        if state.mode == "dot"), None)
+        queued = next((state for state in candidates if state.status == "queued"), None)
+        lookup = next((state for state in candidates if state.dot_lookup_seq), None)
+        selected = current or queued or lookup
+        if selected is None:
+            return states
+
+        def run_dot(result):
+            try:
+                if selected is lookup:
+                    self.engine.reconcile_dot_lookup(selected.task_id, self.executor_factory())
+                    return
+                if selected is queued:
+                    claimed = self.engine.claim(lane, lease_seconds=self.lease_seconds,
+                                                task_id=selected.task_id)
+                    if claimed is None or claimed.status != "claimed":
+                        return
+                    result.launched = True
+                self._execute(selected.task_id, lane, result)
+            except AiLinkError as error:
+                result.errors.append({"stage": "dot", "detail": str(error)})
+
+        if background:
+            self._start_background(lane, "dot", selected.task_id, run_dot)
+            return states
+        run_dot(report)
+        return self._coalesced_snapshot(fresh=True)
+
+    def _admission_transport_wait(self, lane: str, admission: str | None = None) -> bool:
         return (self.engine._codex_on_darwin(lane)
-                and LiveExecutor.transport_waiting(self.engine.topology.lane(lane).host))
+                and LiveExecutor.transport_waiting(self.engine.topology.lane(lane).host, admission))
 
     @staticmethod
     def _admission_order(state: TaskState) -> tuple[int, str]:
@@ -693,11 +817,18 @@ class Scheduler:
                 and live.get("attempt") == state.attempt
                 and live.get("phase") in {"completed", "failed", "interrupted"})
 
+    @staticmethod
+    def _starting(lane: str, states: dict[str, TaskState]) -> int:
+        """Claimed tasks whose model has shown no sign of life yet."""
+        return sum(1 for s in states.values()
+                   if s.status in {"claimed", "running"} and s.lane == lane and s.mode != "dot"
+                   and not s.prompt_accepted and (s.live or {}).get("attempt") != s.attempt)
+
     def _pro_occupied(self, lane: str, states: dict[str, TaskState]) -> set[str]:
         occupied = {s.task_id for s in lane_busy(states.values(), lane)
                     if not self._finalizing(s)}
         occupied.update(s.task_id for s in states.values()
-                        if s.lane == lane and s.status == "queued" and s.lease_recovery is not None)
+                        if s.status == "queued" and s.lease_recovery is not None and s.lane == lane and s.mode != "dot")
         return occupied
 
     def _pro_capacity(self, lane: str) -> tuple[int, str | None]:
@@ -1090,7 +1221,12 @@ class Scheduler:
 
     def _execute(self, task_id: str, lane: str, report: TickReport) -> None:
         try:
-            report.outcomes.append(self.engine.execute(task_id, self.executor_factory()))
+            started = self._monotonic()
+            outcome = self.engine.execute(task_id, self.executor_factory())
+            report.outcomes.append(outcome)
+            if outcome.running_poll_succeeded and outcome.status == "running" and self.engine._codex_on_darwin(lane):
+                with self._background_lock:
+                    self._last_real_poll[lane][task_id] = started
         except ConflictError as error:
             # Another executor owns this run right now. Nothing to recover.
             report.errors.append({"stage": f"execute:{lane}", "detail": str(error)})
@@ -1313,19 +1449,28 @@ class Scheduler:
             )
             for source_host in admission_hosts
         ]
-        housekeeper = threading.Thread(
-            target=self._reap_loop, name="ai-link-reap", daemon=True
-        )
+        def start_housekeeper() -> threading.Thread:
+            worker = threading.Thread(target=self._reap_loop, name="ai-link-reap", daemon=True)
+            worker.start()
+            return worker
+
         try:
             for worker in [*admission_workers, *workers]:
                 worker.start()
-            housekeeper.start()
-            if not workers and max_ticks is None:
-                # A coordinator can run before enrolling its first executor.
-                # Keep admission and housekeeping until systemd stops us.
-                self._stop.wait()
+            housekeeper = start_housekeeper()
+            # Also supervise recovery on a coordinator with no enrolled lanes.
+            while not self._stop.is_set():
+                active = next((worker for worker in workers if worker.is_alive()), None)
+                if active is not None:
+                    active.join(timeout=1)
+                elif workers or max_ticks is not None:
+                    break
+                elif self._stop.wait(1):
+                    break
+                if not self._stop.is_set() and not housekeeper.is_alive():
+                    self.log("[reap] recovery thread exited, restarting")
+                    housekeeper = start_housekeeper()
             for worker in workers:
-                # A lane that is mid-run gets to finish it; nothing is abandoned.
                 worker.join()
             self.request_stop()
             for worker in admission_workers:
@@ -1501,19 +1646,105 @@ class Scheduler:
             finally:
                 guard.__exit__()
 
-    def _poll_due(self, state: TaskState) -> bool:
+    def _poll_due(self, state: TaskState, result_waits: dict[str, float | None] | None = None,
+                  *, pace: bool = True, node_reports: NodeReportTick | None = None) -> bool:
         """A quiet remote run waits its turn; an ended turn is polled at once."""
-        if state.status != "running" or not getattr(state, "prompt_accepted", False):
+        skipped = self._report_poll_after.get(state.lane, {}) if pace and node_reports is not None else {}
+        if not getattr(state, "prompt_accepted", False) or state.status != "running":
+            skipped.pop(state.task_id, None)
             self._next_poll.pop(state.task_id, None)
+            self._result_waits.discard(state.task_id)
             return True
         # Paced from the poll's start; the slack lets the lane tick that lands
         # just before the deadline take it rather than one interval later.
-        if self._monotonic() + 2.0 >= self._next_poll.get(state.task_id, 0.0):
-            return True
+        now = self._monotonic()
         try:
-            return self._completed_turn_pending(state)
+            pending = self._completed_turn_pending(state)
+            # A short configured idle interval must not age out the report
+            # while this delivery is still in its grace period.
+            if not pending and self.idle_interval < RESULT_WAIT_SECONDS:
+                pending = (self._completed_turn_pending(state, max_age=DEFAULT_IDLE_INTERVAL)
+                           and self.engine._pushed_result_in_share(state))
+            if pending:
+                skipped.pop(state.task_id, None)
+                if result_waits is None:
+                    result_waits = {}
+                if state.task_id not in result_waits:
+                    remaining = RESULT_WAIT_SECONDS - (self.engine._clock() - reported_end(state)).total_seconds()
+                    waiting = (remaining > 0 and self.engine._pushed_result_in_share(state)
+                               and self.engine.pushed_results.should_wait(state.task_id))
+                    result_waits[state.task_id] = now + remaining if waiting else None
+                deadline = result_waits[state.task_id]
+                if deadline is not None and now < deadline:
+                    self._result_waits.add(state.task_id)
+                    return False
+                self._result_waits.discard(state.task_id)
+                return True
         except Exception:  # noqa: BLE001 - a hint failure must not stall polling
+            skipped.pop(state.task_id, None)
             return True
+        if state.task_id in self._result_waits:
+            # The tick came after the report had aged out: the wait is over all the same.
+            self._result_waits.discard(state.task_id)
+            skipped.pop(state.task_id, None)
+            return True
+        if not pace:
+            return True
+        report_deadline = skipped.get(state.task_id)
+        # Once a report replaces a poll, validate the hint every tick even
+        # while waiting for the next 30-second renewal opportunity.
+        if report_deadline is None and now + 2.0 < self._next_poll.get(state.task_id, 0.0):
+            return False
+        if node_reports is not None and node_reports.includes(state.task_id):
+            reason, bound = self._report_poll_reason(state, node_reports, now)
+            if reason is None and bound is not None:
+                if report_deadline is not None and now < report_deadline:
+                    return False
+                try:
+                    self.engine.execution_route(state)  # Raises when the bound node or route was fenced.
+                except Exception:  # noqa: BLE001 - the normal poll reports the refusal
+                    reason = "bound"
+                try:
+                    if (reason is None and self.engine._lease_needs_renewal(state) and not self.engine.renew_lease(
+                        state.task_id, expected_lease_id=state.lease["lease_id"],
+                    )):
+                        reason = "lease"
+                except Exception:  # noqa: BLE001 - the normal poll handles renewal failures
+                    reason = "lease"
+                if reason is None:
+                    skipped[state.task_id] = min(now + REPORT_POLL_SECONDS, bound)
+                    with self._status_lock:
+                        self._report_poll_counts["skipped"] += 1
+                    return False
+            if reason is not None:
+                node_reports.real_reasons[state.task_id] = reason
+        skipped.pop(state.task_id, None)
+        return True
+
+    def _report_poll_reason(self, state: TaskState, reports: NodeReportTick,
+                            now: float) -> tuple[str | None, float | None]:
+        try:
+            if (state.cancellation or state.unfinished_transfers or reported_end(state) is not None
+                    or not self.engine._eligible_for_pushed_result(state)):
+                return "bound", None
+            wall = self.engine._clock()
+            lease = state.lease
+            if (not lease or not lease.get("lease_id") or lease.get("lease_owner") != self.engine.executor_id
+                    or parse_iso(lease["expires_at"], "lease.expires_at") <= wall):
+                return "lease", None
+            # A forced real poll paces the next one too: both gaps must fit in what is left of the lease.
+            if self.engine.lease_seconds < 2 * REAL_POLL_MAX_AGE:
+                return "lease", None
+            # The result already lies here: whatever the report says, take it now.
+            if self.engine._pushed_result_in_share(state) and not self.engine.pushed_results.should_wait(state.task_id):
+                return "bound", None
+            last = self._last_real_poll[state.lane].get(state.task_id)
+            if last is None or not 0 <= now - last < REAL_POLL_MAX_AGE:
+                return "bound", None
+            principal = "@".join(state.active_provider_identity())
+            return reports.reason(principal, state.task_id, state.attempt, wall.timestamp()), last + REAL_POLL_MAX_AGE
+        except Exception:  # noqa: BLE001 - an invalid report hint means an ordinary poll
+            return "unreadable", None
 
     def _pace_poll(self, task_id: str, updated: TaskState | None,
                    result: TickReport, start_retry: bool, started: float | None = None) -> None:
@@ -1531,11 +1762,15 @@ class Scheduler:
         except Exception:  # noqa: BLE001 - pacing is an optimisation, never a blocker
             quiet = False
         if quiet:
-            self._next_poll[task_id] = (self._monotonic() if started is None else started) + RUNNING_POLL_SECONDS
+            live = getattr(updated, "live", None)
+            ended = (isinstance(live, dict) and live.get("attempt") == getattr(updated, "attempt", None)
+                     and live.get("phase") in {"completed", "failed", "interrupted"})
+            self._next_poll[task_id] = ((self._monotonic() if started is None else started)
+                                        + (ENDED_POLL_SECONDS if ended else RUNNING_POLL_SECONDS))
         else:
             self._next_poll.pop(task_id, None)
 
-    def _completed_turn_pending(self, state: TaskState) -> bool:
+    def _completed_turn_pending(self, state: TaskState, *, max_age: float | None = None) -> bool:
         """A current owned turn ended; its terminal manifest may still be saving."""
         if (not self.engine._codex_on_darwin(state.lane) or state.status != "running"
                 or not getattr(state, "prompt_accepted", False)):
@@ -1550,8 +1785,9 @@ class Scheduler:
             return False
         try:
             now = self.engine._clock()
-            age = (now - parse_iso(live["updated_at"], "live.updated_at")).total_seconds()
-            return (0 <= age <= min(self.idle_interval, DEFAULT_IDLE_INTERVAL)
+            age = (now - reported_end(state)).total_seconds()
+            freshness = min(self.idle_interval, DEFAULT_IDLE_INTERVAL) if max_age is None else max_age
+            return (0 <= age <= freshness
                     and parse_iso(lease["expires_at"], "lease.expires_at") > now)
         except (AiLinkError, KeyError, TypeError, ValueError):
             return False
@@ -1559,6 +1795,12 @@ class Scheduler:
     def _wait_for_lane(self, lane: str, delay: float,
                        states: dict[str, TaskState] | None) -> None:
         wake = self._lane_wake[lane]
+        if states is not None and any(
+            state.lane == lane and state.mode == "dot"
+            and (state.status in {"claimed", "running"} or state.dot_lookup_seq)
+            for state in states.values()
+        ):
+            delay = min(delay, 2)
         if not self.engine._codex_on_darwin(lane) or delay <= 1 or states is None:
             wake.wait(delay)
             return
@@ -1586,11 +1828,15 @@ class Scheduler:
                                    for s in states.values())
             busy_before = len(self._pro_occupied(lane, states)) if waiting_for_slot else 0
             ended = {s.task_id for s in states.values() if self._completed_turn_pending(s)}
+            lookups = {s.dot_lookup_seq for s in states.values() if s.lane == lane and s.dot_lookup_seq}
             while not self._stop.is_set():
                 remaining = deadline - self._monotonic()
                 if remaining <= 0 or wake.wait(min(1.0, remaining)):
                     return
                 current = self._coalesced_snapshot()
+                if any(s.lane == lane and s.dot_lookup_seq and s.dot_lookup_seq not in lookups
+                       for s in current.values()):
+                    return
                 if busy_before and len(self._pro_occupied(lane, current)) < busy_before:
                     return
                 if any(self._completed_turn_pending(s) and s.task_id not in ended
@@ -1662,6 +1908,11 @@ class Scheduler:
                         retrying_start = False
                     delay = (0 if self.engine._codex_on_darwin(lane) and report.launched else
                              self.interval if report.busy or retrying_start else self.idle_interval)
+                    deadlines = [deadline for deadline in report.result_waits.values() if deadline is not None]
+                    if report.report_poll_deadline is not None:
+                        deadlines.append(report.report_poll_deadline)
+                    if deadlines:
+                        delay = min(delay, max(0, min(deadlines) - self._monotonic()))
                     self._wait_for_lane(lane, delay, states)
         finally:
             try:
@@ -1675,22 +1926,35 @@ class Scheduler:
                 guard.__exit__()
 
     def _reap_loop(self) -> None:
-        """Recovering expired leases must keep happening while lanes are busy."""
+        """Recover leases and apply daily retention for the local file backend."""
+        next_compaction = self._monotonic() + PRO_RETENTION_SCAN_INTERVAL
+        with self._status_lock:
+            last_success = self._status.get("_reap", {}).get("last_success_at")
         while not self._stop.is_set():
             try:
                 recovered = self.engine.reap()
-            except AiLinkError as error:
-                self.log(f"[reap] {error}")
-                self._record("_reap", {"detail": str(error), "at": now_iso()})
-            else:
                 if recovered:
                     self.log(f"recovered {len(recovered)} expired lease(s)")
                 states = self._coalesced_snapshot(fresh=bool(recovered))
+                at = now_iso()
                 self._record(
                     "_reap",
-                    {"recovered": len(recovered), "at": now_iso()},
+                    {"recovered": len(recovered), "at": at, "last_success_at": at},
                     states=states,
                 )
+                last_success = at
+            except Exception as error:
+                self.log(f"[reap] {type(error).__name__}: {error}")
+                self._record("_reap", {
+                    "detail": str(error), "at": now_iso(), "last_success_at": last_success,
+                })
+            if self._monotonic() >= next_compaction:
+                next_compaction = self._monotonic() + PRO_RETENTION_SCAN_INTERVAL
+                try:
+                    if isinstance(self.engine.ledger, Ledger) and retention_enabled():
+                        self.engine.ledger.compact(execute=True, scheduled=True)
+                except Exception as error:
+                    self.log(f"[compaction] {type(error).__name__}: {error}")
             self._stop.wait(self.reap_interval)
 
     # ------------------------------------------------------------------
@@ -1758,6 +2022,13 @@ class Scheduler:
                 "stopping": self._stop.is_set(),
                 "lanes": dict(self._status),
                 "terminal_transfer": transfer_status,
+                "pushed_results": self.engine.pushed_results.status(),
+                "node_reports": {
+                    "skipped": self._report_poll_counts["skipped"],
+                    "real_in_share": self._report_poll_counts["real"],
+                    "reasons": {reason: self._report_poll_counts[reason]
+                                for reason in ("stale", "absent", "bound", "lease", "unreadable")},
+                },
                 "transport_cooldowns": LiveExecutor.transport_cooldowns(),
             }
             publish_transport = self._monotonic() - self._last_transport_publish >= 5

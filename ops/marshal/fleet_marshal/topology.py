@@ -49,6 +49,7 @@ from .inventory import (
     parse_inventory,
 )
 from .lanes import INVENTORY_ONLY_LANES, LANES, SERVED_LIVE_LANES, Lane, lane_for
+from .node_contract import EXTENDED_NODE_PROFILES
 from .nodes import (
     EffectiveNode,
     NodeLifecycle,
@@ -72,11 +73,8 @@ MIGRATABLE_SERVED_LANES = INVENTORY_ONLY_LANES | (
 
 # The served local Claude transport identifies the coordinator's agent gate.
 # Another provider can share the gate when it uses the same local wrapper.
-COORDINATOR_AGENT_TRANSPORT = next(
-    (record for record in INSTALLED_TRANSPORTS.values()
-     if record.host_token == COORDINATOR and record.target_agent == "claude"
-     and record.transport == "local" and record.served),
-    None,
+COORDINATOR_AGENT_TRANSPORT = INSTALLED_TRANSPORTS.get(
+    LEGACY_ENDPOINTS.get(lane_for("claude", COORDINATOR), "")
 )
 
 #: Which profile a legacy lane is expressed as.  This is the only place the two
@@ -118,6 +116,10 @@ class ExecutorKind:
             for name in self.profiles
         )
 
+    def refuses_delegation_authority(self) -> bool:
+        """Node lanes run without a standing delegation grant: no delegation from node tasks."""
+        return self.codex_on_linux() or bool(self.profiles & {"claude-linux", "antigravity-linux"})
+
     def owner_read_only(self) -> bool:
         return any(record.owner_read_only for record in self.transports())
 
@@ -128,6 +130,10 @@ class ExecutorKind:
         """Codex behind remote endpoints. Remote results are trusted as
         `remote_verified`, so any non-SSH endpoint disqualifies; an
         inventory-only lane without a known endpoint is judged by profile."""
+        if self.profiles == {"claude-linux"}:
+            routes = self.transports()
+            return bool(routes) and all(route.target_agent == "claude" and route.transport == "ssh"
+                                        and route.protocol == "claude-linux-v1" for route in routes)
         return (bool(self.profiles)
                 and all(PROFILES[name].target_agent == "codex" for name in self.profiles)
                 and all(record.transport == "ssh" for record in self.transports()))
@@ -148,6 +154,21 @@ class ExecutorKind:
         agents = {record.target_agent for record in self.transports()}
         return agents.pop() if self.remote_read_endpoint() and len(agents) == 1 else None
 
+    def admits_node_mode(self, mode: str) -> bool:
+        """A staged Linux agent profile needs a served route for the requested mode."""
+        if not self.profiles or not self.profiles.issubset(PROFILES):
+            return False
+        if self.profiles.isdisjoint(EXTENDED_NODE_PROFILES):
+            return True
+        routes = self.transports()
+        return bool(routes) and all(mode in route.modes for route in routes)
+
+    def coordinator_checkout(self) -> bool:
+        """The local transport that owns the coordinator checkout and project memory."""
+        boundary = COORDINATOR_AGENT_TRANSPORT
+        return (boundary is not None and self.agent_boundary()
+                and all(route.endpoint == boundary.endpoint for route in self.transports()))
+
     def agent_boundary(self, agent: str | None = None) -> bool:
         """Served across the coordinator's root-owned agent boundary.
 
@@ -159,7 +180,8 @@ class ExecutorKind:
             return False
         transports = self.transports()
         return bool(transports) and all(
-            record.wrapper == boundary.wrapper and record.transport == "local"
+            record.host_token == COORDINATOR and record.wrapper == boundary.wrapper
+            and record.transport == "local"
             and (agent is None or record.target_agent == agent)
             for record in transports)
 

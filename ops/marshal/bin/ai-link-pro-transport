@@ -35,8 +35,10 @@ for package_root in (Path(__file__).resolve().parent.parent, Path("/usr/local/li
         break
 
 from .core_profile import CODEX_MAC, GATE_MASTERS, TRANSPORT_PROFILES  # noqa: E402
+from .dot import DOT_SEND_SSH_SECONDS  # noqa: E402
+from .host_git import PRO_IMPORT_TIMEOUT
 from .errors import AiLinkError  # noqa: E402
-from .remote_capability import verify  # noqa: E402
+from .remote_capability import SALVAGE_TIMEOUT_SECONDS, verify  # noqa: E402
 from .result_transfer import (  # noqa: E402
     MAX_CHUNK_BYTES,
     MAX_TRANSFER_BYTES,
@@ -68,7 +70,7 @@ MAX_PAYLOAD = 24 * 1024 * 1024
 MAX_IMPORT_PAYLOAD = 768 * 1024 * 1024
 MAX_EXPORT_STDOUT = MAX_IMPORT_PAYLOAD
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{32,8192}$")
-VERBS = frozenset({"health", "preflight", "prepare", "import-base", "export-base", "restore", "start", "status", "get", "manifest", "chunk", "cancel", "cleanup"})
+VERBS = frozenset({"health", "preflight", "prepare", "import-base", "export-base", "restore", "start", "status", "get", "manifest", "chunk", "cancel", "cleanup", "dot-send", "dot-poll"})
 
 
 def die(message: str, code: int = 64) -> "None":
@@ -111,6 +113,8 @@ def read_frame() -> tuple[dict, bytes | None]:
     header.setdefault("endpoint", LEGACY_ENDPOINT)
     if header["provider"] != "codex" or header["host"] != HOST or header["verb"] not in VERBS:
         die("transport route is not served", 65)
+    if header["verb"].startswith("dot-") and HOST != CODEX_MAC:
+        die("Dot is served only by the primary macOS route", 65)
     if header["endpoint"] not in ENDPOINT_GATES:
         die("transport endpoint is not an installed pinned route", 65)
     if any(not isinstance(item, str) or len(item) > 512 for item in header["operands"]):
@@ -190,6 +194,8 @@ def run_endpoint(command, environment, timeout, stdout_limit, blocks, source=Non
 def run_control(command: list[str], payload: bytes, environment: dict[str, str]) -> int:
     verb = command[2]
     timeout = 120 if HOST == CODEX_MAC and verb == "prepare" else 30
+    if verb == "dot-send":
+        timeout = DOT_SEND_SSH_SECONDS
     stdout_limit = MAX_TRANSFER_BYTES if verb == "get" else MAX_TRANSPORT_CONTROL_STDOUT
     if verb == "chunk":
         if (len(command) != 12 or not re.fullmatch(r"[0-9]{1,7}", command[-1])
@@ -205,7 +211,7 @@ def stream_to_endpoint(command: list[str], size: int, digest: str, environment: 
     """Forward one verified-capability pack without materialising it in RAM."""
     with nonblocking_input(sys.stdin.buffer) as source:
         return run_endpoint(
-            command, environment, 3600, MAX_TRANSPORT_CONTROL_STDOUT,
+            command, environment, PRO_IMPORT_TIMEOUT, MAX_TRANSPORT_CONTROL_STDOUT,
             verified_pack_blocks(source, size, digest), source,
         )
 
@@ -324,6 +330,8 @@ def main() -> int:
         )
     if verb == "export-base":
         return stream_from_endpoint(command, environment)
+    if verb == "cleanup" and "salvage" in claims:
+        return run_endpoint(command, environment, SALVAGE_TIMEOUT_SECONDS, MAX_TRANSPORT_CONTROL_STDOUT, iter((b"",)))
     return run_control(command, payload or b"", environment)
 
 

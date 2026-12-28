@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import socket
 import threading
 from unittest import mock
 
 from fleet_marshal.agent_protocol import build_request
+from fleet_marshal.control_compaction import compact_control
 from fleet_marshal.core_profile import COORDINATOR
 from fleet_marshal.errors import ForbiddenError, UsageError
 from fleet_marshal.registry import load_registry
@@ -111,6 +113,26 @@ class ManualFastAckTests(TempCase):
         completed = self.store.agent_admission_complete(**request)
         self.assertEqual(completed["task"]["task_id"], packet["task_id"])
 
+    def test_local_compacted_reads_bind_to_original_cgroup_or_same_uid_recovery(self):
+        self.submit("a")
+        task_id = self.complete()
+        self.store.append(event="task_failed", task_id=task_id, idempotency_key="fixture-failure",
+                          peer_uid=0, role="runner", payload={"reason": "fixture", "stage": "provider-start",
+                                              "exit_code": 69, "result_id": None, "attempt": 0})
+        report = compact_control(self.root / "fast-ack.sqlite3", execute=True,
+                                 now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8))
+        self.assertTrue(report["executed"], report)
+        for cgroup, flags in [(self.CGROUP, {}), ("/manual/session-b", {"all_mine": True})]:
+            for operation in ("family_status", "family_result", "family_messages"):
+                response = self.exchange(operation, {"task_id": task_id, **flags}, cgroup=cgroup)
+                self.assertTrue(response["ok"], (operation, response))
+            listing = self.exchange("children", {"own_session": True, "prefix": task_id, **flags}, cgroup=cgroup)
+            self.assertEqual([row["task_id"] for row in listing["children"]], [task_id])
+        for cgroup, uid, flags in [("/manual/session-b", self.UID, {}),
+                                   (self.CGROUP, self.UID + 1, {"all_mine": True})]:
+            denied = self.exchange("family_status", {"task_id": task_id, **flags}, cgroup=cgroup, uid=uid)
+            self.assertFalse(denied["ok"], denied)
+
     def test_local_all_mine_can_cancel_from_another_cgroup_but_not_another_uid(self):
         task_id = self.submit("a")["task"]["task_id"]
         self.complete()
@@ -209,7 +231,7 @@ class ManualFastAckTests(TempCase):
         self.assertEqual(self.complete(), task_id)
         get = self.exchange("family_result", {"task_id": task_id})
         self.assertFalse(get["ok"])
-        self.assertIn("task has no persisted result", get["error"])
+        self.assertRegex(get["error"], "^UnavailableError: task has no persisted result yet: it is ")
         bound = self.store.connection.execute(
             "SELECT root_task_id FROM agent_manual_bindings"
         ).fetchone()

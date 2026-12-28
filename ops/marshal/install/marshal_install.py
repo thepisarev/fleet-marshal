@@ -25,6 +25,8 @@ from install_profile import load_profile, source_package
 
 __package__ = source_package(HERE.parent).name
 __spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
+from . import host_git
+from .base_import import MAX_IMPORT_BYTES, PACK_TIMEOUT
 from .errors import AiLinkError
 from .identity_floor import SYSTEM_ACTIVATION_JOURNAL_PATH
 from .inventory import SYSTEM_INVENTORY_PATH
@@ -33,6 +35,7 @@ from .node_add_protocol import (
     TRANSFER_LIMIT, InstallError, digest, ed25519, enrollment_bytes, fingerprint, host_pin, json_bytes,
     parse_enrollment, read_enrollment, read_receipt, receipt_bytes, transfer_document,
 )
+from .node_contract import MEM_AVAILABLE_KEY, node_resources_path
 from .registry import NAME_RE, canonical_remote, load_registry
 from coordinator_profile import NAME, validate_settings as coordinator_settings
 from linux_install_profile import LOGIN_SHELL
@@ -121,6 +124,8 @@ def parse_args(argv):
     node = roles.add_parser("node", help="install the Linux Codex endpoint")
     node.add_argument("--enrollment", type=Path, required=True)
     node.add_argument("--enrollment-sha256", type=sha256_value, required=True)
+    node.add_argument("--source-pack-stdin", action="store_true", help=argparse.SUPPRESS)
+    node.add_argument("--github-fallback", action="store_true", help="allow an HTTPS clone for named Linux enrollment")
     owner = roles.add_parser("owner", help="install the owner CLI on the coordinator")
     owner.add_argument("--user", default="marshal-operator")
     owner.add_argument("--ssh-port", type=port_number, default=22)
@@ -181,6 +186,7 @@ def protect_dir(path, mode, *, exact=False):
     if not exists(path):
         protect_dir(path.parent, 0o755)
         path.mkdir(mode)
+        path.chmod(mode)  # The enrollment runs with umask 077; the executor must read what is meant for it.
     info = path.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022
             or (exact and stat.S_IMODE(info.st_mode) != mode)):
@@ -262,16 +268,26 @@ def run_command(command, *, input=None):
         "GIT_ALLOW_PROTOCOL": "file:https", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_LFS_SKIP_SMUDGE": "1",
     }
-    return subprocess.run(command, cwd=RELEASE, env=environment, input=input or b"",
+    payload = {"stdin": input} if hasattr(input, "fileno") else {"input": input or b""}
+    return subprocess.run(command, cwd=RELEASE, env=environment, **payload,
                           capture_output=True, check=False)
+
+
+
+def empty_checkout(path):
+    return not exists(path) or (
+        path.is_dir() and not path.is_symlink() and next(path.iterdir(), None) is None
+    )
 
 
 class Installer:
     def __init__(self, run, state_dir):
         self.run = run
         self.directory = state_dir
+        self.project_pack = None
+        self.github_fallback = True  # Legacy, unnamed installer.
 
-    def call(self, command, remedy, *, user=None, input=None, code=None):
+    def call(self, command, remedy, *, user=None, input=None, code=None, git_diagnostic=False):
         args = [str(arg) for arg in command]
         if user:
             import pwd
@@ -283,6 +299,14 @@ class Installer:
         result = self.run(args, input=input)
         if result.returncode:
             status = code or (result.returncode if result.returncode in (64, 65, 70, 78) else 70)
+            if git_diagnostic:
+                for line in reversed(result.stderr.decode("utf-8", "replace").splitlines()):
+                    if line.startswith(("fatal: ", "error: ", "refusing unsafe task Git repository: ")):
+                        # An insteadOf rewrite may point at a credential-bearing URL.
+                        line = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"]+", "<remote>", line)
+                        detail = "".join(char for char in line if char.isprintable())[:384]
+                        remedy = f"{remedy} {detail}"
+                        break
             raise InstallError(f"{Path(command[0]).name} exited {result.returncode}. {remedy}", status)
         return result.stdout
 
@@ -340,23 +364,59 @@ class Installer:
         return self.call(command, f"Check ownership and contents at {path} for {user}.",
                          user=user, input=payload)
 
+    def require_checkout_source(self):
+        if self.project_pack is None and not self.github_fallback:
+            raise InstallError("Empty node checkout. Enroll with --allow-source-history to import a local pack, "
+                               "or explicitly enable --github-fallback.", 78)
+
+    def clone_checkout(self, user, destination, repo):
+        self.require_checkout_source()
+        name, remote, commit = repo
+        timeout = ["timeout", "--kill-after=5s", f"{PACK_TIMEOUT}s"]
+        git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+        if self.project_pack is not None:
+            offline_git = [*timeout, "env", "GIT_ALLOW_PROTOCOL=", "GIT_CONFIG_NOSYSTEM=1",
+                           "GIT_CONFIG_GLOBAL=" + os.devnull, *git]
+            fix = f"Check the exact source pack for {name} at {commit}."
+            self.call([*offline_git, "init", "-q", "--template=", "--object-format=sha1", destination], fix, user=user)
+            offline = [*offline_git, "-C", destination]
+            self.call([*offline, "remote", "add", "origin", remote], fix, user=user)
+            self.project_pack.seek(0)
+            try:
+                host_git.check_pack_limits(self.project_pack, 20)
+            except host_git.BasePackLimit as error:
+                raise InstallError(f"{fix} {error}", 65) from error
+            self.call([*offline, "index-pack", "--threads=1", "--stdin", "--strict"], fix, user=user,
+                      input=self.project_pack, git_diagnostic=True)
+            resolved = self.call([*offline, "rev-parse", "--verify", f"{commit}^{{commit}}"], fix, user=user)
+            if resolved.strip() != commit.encode():
+                raise InstallError(fix, 65)
+            self.call([*offline, "rev-list", "--objects", "--missing=error", "--quiet", commit], fix, user=user)
+            program = Path(host_git.__file__).read_text(encoding="utf-8")
+            self.call([sys.executable, "-IB", "-c", program, "--check-checkout",
+                       destination, commit, str(PACK_TIMEOUT)], fix, user=user, git_diagnostic=True)
+            self.call([*offline, "checkout", "--detach", commit], fix, user=user, git_diagnostic=True)
+            return
+        self.call([*timeout, *git, "clone", "--no-checkout", "--no-local", "--", remote, destination],
+                  f"Cannot clone {name} from {remote} into {destination}.", user=user, git_diagnostic=True)
+        self.call([*timeout, *git, "-C", destination, "checkout", "--detach", commit],
+                  f"Cannot check out {commit} in {destination}.", user=user, git_diagnostic=True)
+
     def clone(self, user, home, repo):
         name, remote, commit = repo
         projects = home / "projects"
         checkout = projects / name
         fix = f"Check access to {remote} and provide a clean clone of {name} at {checkout} on {commit}."
         self.user_files(user, "directory", projects, mode=0o755)
-        git = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-        if not exists(checkout):
-            # Stage the clone alongside its destination so a failed checkout
+        if empty_checkout(checkout):
+            # Stage the checkout alongside its destination so a failed checkout
             # can be retried without modifying an existing project.
             temporary = Path(os.fsdecode(self.call(
                 ["mktemp", "-d", str(projects / ".marshal-clone.XXXXXXXX")], fix, user=user
             ).rstrip()))
             try:
-                self.call([*git, "clone", "--no-checkout", "--no-local", "--", remote, temporary], fix, user=user)
-                self.call([*git, "-C", temporary, "checkout", "--detach", commit], fix, user=user)
-                self.call(["mv", "-T", "--no-clobber", "--", temporary, checkout], fix, user=user)
+                self.clone_checkout(user, temporary, repo)
+                self.call(["mv", "-T", "--", temporary, checkout], fix, user=user)
             finally:
                 self.call(["rm", "-rf", "--", temporary], fix, user=user)
         self.check_checkout(user, checkout, repo, fix)
@@ -365,15 +425,18 @@ class Installer:
         _, remote, commit = repo
         if checkout.is_symlink() or not (checkout / ".git").exists():
             raise InstallError(fix, 78)
-        git = ["git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-               "-C", checkout]
+        # The enrolled account need not have access to the release directory.
+        program = Path(host_git.__file__).read_text(encoding="utf-8")
+        git = [sys.executable, "-IB", "-c", program, "--trusted", checkout]
         for command, expected in (
             (["config", "--get", "remote.origin.url"], remote.encode() + b"\n"),
             (["rev-parse", "HEAD"], commit.encode() + b"\n"),
             (["status", "--porcelain", "--untracked-files=normal"], b""),
         ):
-            if self.call([*git, *command], fix, user=user, code=78) != expected:
-                raise InstallError(fix, 78)
+            check = " ".join(command)
+            if self.call([*git, *command], f"Cannot verify git {check}. {fix}",
+                         user=user, code=78, git_diagnostic=True) != expected:
+                raise InstallError(f"Unexpected output from git {check}. {fix}", 78)
 
     def keypair(self, path, *, user=None, required=False):
         remedy = f"Check the dedicated keypair {path} and its permissions."
@@ -398,7 +461,7 @@ class Installer:
             put_file(pub, derived + b"\n", 0o644)
         return derived + b"\n"
 
-    def prerequisites(self, role):
+    def prerequisites(self, role, *, install_cli=False):
         if not Path("/run/systemd/system").is_dir():
             raise InstallError("Boot this host with systemd before installing Fleet Marshal.", 78)
         ssh = self.run(["systemctl", "is-active", "--quiet",
@@ -424,7 +487,7 @@ class Installer:
             self.call(["systemctl", "is-active", "--quiet", "systemd-logind"],
                       "Start systemd-logind.service after cloud-init completes and inspect its journal if it fails.",
                       code=78)
-            if not os.access("/usr/local/bin/codex", os.X_OK):
+            if not install_cli and not os.access("/usr/local/bin/codex", os.X_OK):
                 raise InstallError("Install a supported Codex CLI at /usr/local/bin/codex, then authorize "
                                    "it under ai-link-codex (codex login).", 78)
 
@@ -533,6 +596,8 @@ class Installer:
 
     def node(self, args, state, raw):
         enrollment = parse_enrollment(raw)
+        if enrollment.agent != "codex":
+            raise InstallError("Use marshal node add --agent for a new node executor.", 78)
         if enrollment.platform != "linux":
             raise InstallError("Use the Mac node installer for a macOS enrollment.", 78)
         name = enrollment.node_name
@@ -588,8 +653,17 @@ class Installer:
                     command.extend((flag, path, flag + "-sha256", expected))
                 self.script("install-ai-link-linux-node", *command,
                             remedy="Check the Linux node prerequisites and enrollment, then retry.")
+        if enrollment.min_mem_available_mib is not None:
+            declaration = node_resources_path(name, enrollment.agent)
+            protect_dir(declaration.parent, 0o755)
+            put_file(declaration, json_bytes({MEM_AVAILABLE_KEY: enrollment.min_mem_available_mib}), 0o644)
         self.call(["/usr/local/libexec/ai-link/verify-ai-link-linux-node", "--profile", profile_path],
                   "Check the executor's Codex CLI, logind and cgroup configuration.")
+        if name is not None:
+            from .closed_node_agent import install_exact
+            from .linux_node_sweep import install_timer
+
+            install_timer("codex", install_exact)
         state.save(node_installed=True)
         destination = self.directory / "node-receipt.json"
         put_file(destination, receipt)
@@ -605,29 +679,32 @@ class Installer:
             raise InstallError("Use a release checkout containing one Linux worker source directory.", 78)
         return workers[0]
 
-    def named_node_prerequisites(self, repo):
+    def named_node_prerequisites(self, repo, enrollment):
         profile = json.loads((HERE / "linux-node-install.example.json").read_bytes())
         user, home = profile["executor_user"], Path(profile["home"])
         retry = "Then rerun the same marshal node add command on the coordinator."
-        login = f"Authorize Codex with sudo -H -u {user} /usr/local/bin/codex login. {retry}"
-        self.account(user, home, "/usr/sbin/nologin", accepted_shell=LOGIN_SHELL,
-                     missing_remedy=f"Prepare the Codex account with sudo useradd --system --create-home "
-                                    f"--user-group --home-dir {home} --shell /usr/sbin/nologin {user}. {login}")
+        login = f"Authorize Codex with marshal node codex-login {enrollment.node_name} on the coordinator. {retry}"
+        if enrollment.install_cli:
+            from .codex_onboarding import ensure_cli
+
+            self.account(user, home, "/usr/sbin/nologin", system=True, accepted_shell=LOGIN_SHELL)
+            ensure_cli()
+        else:
+            self.account(user, home, "/usr/sbin/nologin", accepted_shell=LOGIN_SHELL,
+                         missing_remedy=f"Retry with --install-cli or prepare the dedicated Codex account. {login}")
         codex = "/usr/local/bin/codex"
-        version_help = "Install a supported Codex CLI at /usr/local/bin/codex. " + retry
+        version_help = "Install a supported Codex CLI at /usr/local/bin/codex or retry with --install-cli."
         version = self.call([codex, "--version"], version_help, user=user, code=78).decode().strip()
         self.call([sys.executable, "-I", "-B", self.worker_source() / "ai-link-codex-catalog", "verify",
                    "codex-linux-v1", "linux", version, "gpt-5.6-sol"], version_help, code=78)
         self.call([codex, "login", "status"], login, user=user, code=78)
         name, remote, commit = repo
         checkout = home / "projects" / name
-        if exists(checkout):
+        if empty_checkout(checkout):
+            self.require_checkout_source()
+        else:
             self.check_checkout(user, checkout, repo,
                                 f"Provide a clean checkout of {remote} at {checkout} on {commit}. {retry}")
-        else:
-            self.call(["timeout", "--kill-after=5s", "20s", "git", "ls-remote", "--", remote, "HEAD"],
-                      f"Grant {user} read access to {remote} or configure a readable Git mirror "
-                      f"using the system Git configuration. {retry}", user=user, code=78)
 
     @staticmethod
     def check_named_node_marker(state, marker, endpoint_id, enrollment):
@@ -848,10 +925,10 @@ def main(argv=None, *, run=None, state_dir=STATE_DIR):
             if input("Apply this installation plan? [y/N] ").strip().lower() not in ("y", "yes"):
                 raise InstallError("Installation declined. Rerun when ready to apply the plan.", 64)
         raw = None
-        named_node = False
+        enrollment = None
         if args.role == "node":
             raw = checked_transfer(args.enrollment, args.enrollment_sha256)
-            named_node = parse_enrollment(raw).node_name is not None
+            enrollment = parse_enrollment(raw)
         elif args.role == "coordinator" and args.node_receipt:
             raw = checked_transfer(args.node_receipt, args.node_receipt_sha256)
             transfer_document(raw, {"known_hosts"})
@@ -860,10 +937,20 @@ def main(argv=None, *, run=None, state_dir=STATE_DIR):
         if args.role == "node" and any(map(exists, COORDINATOR_MARKERS)):
             raise InstallError("Coordinator detected. Install the Linux node on a separate host.", 78)
         installer = Installer(run or run_command, state_dir)
-        installer.prerequisites(args.role)
+        installer.prerequisites(args.role, install_cli=bool(enrollment and enrollment.install_cli))
+        named_node = enrollment is not None and enrollment.node_name is not None
         if named_node:
-            installer.named_node_prerequisites(args.repo)
+            installer.github_fallback = args.github_fallback
+            if args.source_pack_stdin:
+                info = os.fstat(sys.stdin.fileno())
+                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_IMPORT_BYTES:
+                    raise InstallError("Expected a bounded, verified source pack from the enrollment bootstrap.", 65)
+                installer.project_pack = sys.stdin.buffer
+            if not enrollment.install_cli:
+                installer.named_node_prerequisites(args.repo, enrollment)
         with locked_state(state_dir) as state:
+            if named_node and enrollment.install_cli:
+                installer.named_node_prerequisites(args.repo, enrollment)
             if args.role == "node":
                 installer.node(args, state, raw)
             elif args.role == "owner":

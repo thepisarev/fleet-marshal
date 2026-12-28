@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .node_contract import TARGET_AGENTS as AGENTS
 from .errors import AiLinkError, UsageError
 
 SCHEMA = "install-profile/1"
@@ -42,7 +43,6 @@ PRIVATE_PROFILE = f"{__package__}.private.profile"
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 QUALIFIED_NAME_RE = re.compile(r"(?:[A-Za-z_]\w*\.)+[A-Za-z_]\w*")
-AGENTS = ("claude", "codex", "grok", "worker")
 PLATFORMS = ("darwin", "linux", "any")
 TRANSPORTS = ("ssh", "local")
 #: Host words whose meaning the code relies on: the coordinator (agent boundary,
@@ -50,7 +50,7 @@ TRANSPORTS = ("ssh", "local")
 #: rules name the role; the profile names the host.
 ROLES = ("coordinator", "codex_mac", "codex_linux")
 
-NODE_PROFILE_FIELDS = {"name", "agent", "platform", "agent_authority", "writes", "description"}
+INSTALL_NODE_PROFILE_FIELDS = {"name", "agent", "platform", "agent_authority", "writes", "description"}
 TRANSPORT_FIELDS = {"endpoint", "agent", "transport", "host", "wrapper", "profiles",
                     "worker_pin", "served", "description", "protocol"}
 LANE_FIELDS = {"name", "host", "agent", "concurrency", "description", "endpoint",
@@ -132,7 +132,7 @@ def parse_profile(value: Any, source: str) -> InstallProfile:
 
     for index, item in enumerate(doc["node_profiles"]):
         where = f"{source}: node_profiles[{index}]"
-        _fields(item, NODE_PROFILE_FIELDS, NODE_PROFILE_FIELDS, where)
+        _fields(item, INSTALL_NODE_PROFILE_FIELDS, INSTALL_NODE_PROFILE_FIELDS, where)
         _name(item["name"], f"{where}.name")
         if item["agent"] not in AGENTS or item["platform"] not in PLATFORMS:
             raise AiLinkError(f"{where}: unknown agent or platform")

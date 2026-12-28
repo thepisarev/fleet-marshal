@@ -21,11 +21,12 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import threading
 import tempfile
 from dataclasses import replace
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
@@ -38,15 +39,22 @@ from .adapters.codex_pro import (
     SPARK_EXECUTION_PROFILE,
     SPARK_MODEL_RECEIPT,
     CodexProAdapter,
+    NodeAgentAdapter,
     astra_feature,
     expected_model as expected_codex_model,
 )
 from .adapters.grok import GrokAdapter
 from .adapters.read_agent import ReadAgentEndpointAdapter
-from .broker import BrokerBackend, ControlBackend, ControlLedger, LocalLedgerBackend
+from .broker import BrokerBackend, ControlBackend, ControlLedger, ControlTransaction, LocalLedgerBackend
 from .retention import retention_enabled
 from .core_profile import CODEX_MAC, CODEX_MAC_LABEL, COORDINATOR, COORDINATOR_LABEL, PROFILE
 from .core_profile import worker_adapter as HeavyWorkerAdapter
+from .dot import (
+    DOT_EXPIRED_LOGIN, DOT_MODE_FIELD, DOT_NOTICES, DOT_PENDING, DOT_PROTOCOL_ERROR,
+    DOT_SEND_RPC_SECONDS, DOT_UNSENT, DOT_WIRE_VERSION, MISSING_LOGIN, approval_expired,
+    lookup_due, pending_result, send_payload, wait_notice,
+)
+from .dot_worker import DOT_REPOSITORY_CASE, UNSENT_ERRORS
 from .errors import AiLinkError, ConflictError, ControlTransportError, UnavailableError, UsageError
 from .events import (
     MAX_TARGET_PREFLIGHT_DEFERRALS,
@@ -58,6 +66,7 @@ from .events import (
 from .delegation import (
     MAC_CODEX,
     POLICY_ID as DELEGATION_POLICY_ID,
+    changed_paths_within_scope,
     inherited_authority_active,
     inherited_test_policy,
     root_grant,
@@ -68,7 +77,10 @@ from .delegation import (
     validate_child as validate_delegated_child,
 )
 from .gates import ResourceGate, gate_for_lane
-from .investigator import ASTRA_APPLY, ASTRA_INVESTIGATE, INVESTIGATE_READONLY, MODEL_PROFILES, READ_PROFILES, profile_for
+from .investigator import (
+    ASTRA_APPLY, ASTRA_INVESTIGATE, INVESTIGATE_READONLY, SELECTABLE_PROFILES, READ_PROFILES,
+    LEGACY_MODELS, catalog_snapshot, issue_profile, matches_model, profile_intent, profile_for,
+)
 from .gitpreflight import (
     GitAdapter,
     PreflightReport,
@@ -85,6 +97,13 @@ from .base_import import (
     validate_import_receipt,
 )
 from .handoff import validate_handoff_archive
+from .linux_node_catalog import LOGIN_RE
+from .node_contract import (
+    CLAUDE_MODEL, CLAUDE_MODEL_UNAVAILABLE, CLAUDE_MODEL_UPGRADE, CLAUDE_PROFILES,
+    CLAUDE_WRITE_SCOPE_REQUIRED, claude_model_refusal, claude_read_scope_error, claude_write_scope_error,
+    profile_receipt_error, supports_claude_models,
+    supports_execution_profiles, valid_claude_model,
+)
 from .lanes import (
     LANES,
     Lane,
@@ -109,6 +128,7 @@ from .kz_capability import (
     managed_session_id,
     kz_lane_results,
     kz_result_generation,
+    named_linux_base_target,
     result_global_index,
 )
 from .ledger import Ledger, Store, Transaction
@@ -123,7 +143,6 @@ from .naming import task_branch, task_worktree
 from .prompts import (
     build_answer_delivery,
     build_envelope,
-    build_investigation_packet,
     build_review_packet,
 )
 from .providers import (
@@ -133,11 +152,14 @@ from .providers import (
     fallback_compatible,
     may_auto_fallback,
 )
-from .resultfile import kz_result_channel
-from .remote_capability import accepted_codex_launch, execution_generation
+from .resultfile import MAX_CHANGED_PATHS, kz_result_channel
+from .remote_capability import (
+    SALVAGE_TIMEOUT_SECONDS, accepted_codex_launch, execution_generation, investigation_prompt,
+)
 from .provision import ProvisionPlan, plan_worktree
 from .receipts import ReceiptWriter
 from .registry import Registry, load_registry
+from .pushed_results import DIRECTORY as PUSHED_RESULTS, PushedResultReader, ResultDelivery
 from .results import Artifact, FileArtifact, ResultQuarantinedError, ResultStore, _validate_provenance
 from .resultfile import parse_result_file
 from .result_transfer import (
@@ -145,6 +167,7 @@ from .result_transfer import (
     MAX_TRANSFER_BYTES,
     TERMINAL_TRANSFER_BUSY_EXIT,
     TERMINAL_TRANSFER_BUSY_MESSAGE,
+    PushedResultError,
     TerminalManifest,
     assemble_file,
     stream_file,
@@ -153,7 +176,8 @@ from .result_transfer import (
 )
 from .state import (
     PRO_ATTEMPT_RETENTION, PRO_PROVIDER_QUEUE_DETAIL, VERIFIED_PRO_STDOUT, TaskState,
-    lane_busy, pro_expiry_due, pro_expiry_key, queue_order, terminal_cleanup_binding,
+    lane_busy, linux_cleanup_lane, preserved_cleanup_refusal, pro_expiry_due, pro_expiry_key, pro_work_discard_due,
+    queue_order, terminal_cleanup_attempt, terminal_cleanup_binding,
 )
 from .verify import scope_violations, verify_result_commit
 from .util import (
@@ -170,7 +194,6 @@ from .util import (
     now_iso,
     parse_iso,
     question_id,
-    result_link_sha256,
     sha256,
     sha256_text,
     TASK_ID_RE,
@@ -181,6 +204,11 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle only matters to type reader
     from .topology import RouteBinding, Topology
 
 
+FINALIZER_ADMISSION_FAILURE = (
+    "The Codex finalizer could not claim a provider slot (exit 70). "
+    "The retry budget is exhausted and the worktree is preserved for salvage."
+)
+MANIFEST_USAGE_DETAIL = "endpoint rejected the manifest verb with a usage error. Retry transfer only."
 DEFAULT_LEASE_SECONDS = 1800
 logger = logging.getLogger(__name__)
 DEFAULT_PRIORITY = 5
@@ -193,6 +221,9 @@ DEFAULT_MAX_ATTEMPTS = 2
 MAX_PROVIDER_START_DEFERRALS = 6
 PROVIDER_START_UNREACHABLE_SECONDS = 5 * 60
 PROVIDER_START_MAX_POLL_SECONDS = 60
+# How long a pause of the shared host may hold a start before it counts as an
+# error like any other and the start budget above begins.
+PROVIDER_START_PAUSE_SECONDS = 30 * 60
 FAILED_TASK_RETENTION = PRO_ATTEMPT_RETENTION
 
 REVERSE_BASE_PACK_MAX_BYTES = 768 * 1024 * 1024
@@ -255,6 +286,13 @@ def admission_failure_detail(value: str | bytes, fallback: str = "source endpoin
     ):
         detail = fallback
     return " ".join(detail.split()).encode("utf-8")[:256].decode("utf-8", "ignore")
+
+
+def _manifest_usage_error(outcome: CommandOutcome) -> bool:
+    return (
+        outcome.exit_code == 64 and not outcome.stdout
+        and outcome.stderr.startswith(b"ai-link-codex-task: usage:")
+    )
 
 
 def _transport_failure_detail(host: str, outcome: CommandOutcome) -> str:
@@ -364,6 +402,10 @@ def _proof_error_type(error: BaseException) -> str:
 
 
 def _result_model(state: TaskState) -> str:
+    if state.packet.get("mode") == "dot":
+        return ""
+    if state.packet.get("target_agent") == "claude" and "node_execution_profile" in state.packet:
+        return state.packet.get("model", CLAUDE_MODEL)
     preflight = state.target_preflight or {}
     receipt = preflight.get("receipt") if isinstance(preflight, dict) else None
     if isinstance(receipt, dict) and isinstance(receipt.get("model"), str):
@@ -374,8 +416,8 @@ def _result_model(state: TaskState) -> str:
         if isinstance(result, dict) and isinstance(result.get("model"), str) and result["model"]:
             return result["model"]
     profile = profile_for(state.packet)
-    if profile in {SPARK_EXECUTION_PROFILE, ASTRA_EXECUTION_PROFILE, ASTRA_APPLY, *MODEL_PROFILES}:
-        return expected_codex_model(profile)
+    if profile in {SPARK_EXECUTION_PROFILE, ASTRA_EXECUTION_PROFILE, ASTRA_APPLY, *SELECTABLE_PROFILES}:
+        return expected_codex_model(profile, state.packet.get("model"))
     return os.environ.get("AI_LINK_MODEL", "")
 
 _PROCESS_EXECUTOR_ID = (
@@ -384,6 +426,8 @@ _PROCESS_EXECUTOR_ID = (
 _EXECUTOR_EVENTS = frozenset(
     {
         "execution_started",
+        "dot_sent",
+        "dot_wait_observed",
         "lease_renewed",
         "memory_snapshot_recorded",
         "handoff_restored",
@@ -433,6 +477,8 @@ class ExecutionOutcome:
     result_id: str | None
     exit_code: int | None
     detail: str
+    recorded_at: str | None = field(default=None, repr=False, compare=False)
+    running_poll_succeeded: bool = field(default=False, repr=False, compare=False)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -462,7 +508,9 @@ class Engine:
         question_ttl: int | None = None,
         blob_client: BlobClient | None = None,
         topology: "Topology | None" = None,
+        node_state_dir: Path | None = None,
     ) -> None:
+        self._explicit_node_state_dir = Path(node_state_dir) if node_state_dir else None
         self.store = store or Store()
         self.ledger = ledger or Ledger(self.store)
         #: Where a decision that cannot be made from a client snapshot goes.
@@ -488,10 +536,12 @@ class Engine:
         self.host_gate = host_gate
         self.blobs = blob_client or (BlobClient() if isinstance(self.control, BrokerBackend) else None)
         self.results = ResultStore(self.store.root / "results", blob_client=self.blobs)
+        self.pushed_results = PushedResultReader(self._node_state_dir() / PUSHED_RESULTS, logger)
         self.receipts = ReceiptWriter(self.store.receipt_key)
         self._execution_tokens: dict[str, tuple[str, str]] = {}
         self._execution_tokens_lock = threading.Lock()
         self._heartbeat_failures: dict[str, str] = {}
+        self._cleanup_versions: dict[str, tuple[dt.datetime, str | None]] = {}
         self.lease_seconds = lease_seconds
         # Never inherit this identity from the environment: an agent runs as a
         # child of the scheduler and can set arbitrary variables. Tests inject
@@ -595,8 +645,8 @@ class Engine:
                 raise ConflictError(f"execution binding is fenced: {detail}")
         return route
 
-    def _codex_adapter(self, state: TaskState) -> CodexProAdapter:
-        return CodexProAdapter.for_route(self.execution_route(state))
+    def _codex_adapter(self, state: TaskState) -> NodeAgentAdapter:
+        return NodeAgentAdapter.for_route(self.execution_route(state), state.mode)
 
     def _node_state_dir(self) -> Path:
         """The one lifecycle log the whole contour shares.
@@ -607,11 +657,16 @@ class Engine:
         root-owned config names the shared location; without one — a single-user
         workstation, or the test suite — the state dir is the right answer.
         """
+        if self._explicit_node_state_dir is not None:
+            return self._explicit_node_state_dir
         from .config import load_config
 
         try:
             configured = load_config().node_state_dir
         except (AiLinkError, OSError):
+            # Services that cannot read the root-owned config must be given the
+            # shared directory explicitly (ownerd --node-state); otherwise they
+            # would read a private, stale log.
             configured = None
         return configured or self.store.root
 
@@ -639,9 +694,21 @@ class Engine:
         lanes = [lane] if lane else sorted(LANES)
         return {name: queue_order(states, name) for name in lanes}
 
-    def load_result(self, task_id: str, attempt: int | None = None) -> dict[str, Any]:
-        """Read a persisted result. This never starts or resumes any work."""
+    def load_result(
+        self, task_id: str, attempt: int | None = None, *, dot_refresh: bool = False
+    ) -> dict[str, Any]:
+        """Read a result and optionally schedule a read-only Dot history lookup."""
         state = self.task(task_id)
+        if dot_refresh and attempt is None and lookup_due(state) and not state.dot_lookup_seq:
+            with self.ledger.transaction(True) as txn:
+                state = txn.task(task_id)
+                recent = (state.dot_lookup_finished_at is not None and
+                          (self._clock() - parse_iso(state.dot_lookup_finished_at)).total_seconds() < 10)
+                if lookup_due(state) and not state.dot_lookup_seq and not recent:
+                    txn.append("dot_lookup_requested", task_id, {}, "dot:lookup:" + secrets.token_hex(16))
+                    state = txn.task(task_id)
+        if getattr(state, "compacted", False):
+            return {"task_id": task_id, "task": state.summary(), "result": None}
         if not state.results:
             raise AiLinkError(
                 f"{task_id} has no persisted result yet (status {state.status})"
@@ -656,13 +723,16 @@ class Engine:
             payload = max(matches, key=lambda entry: state.result_seq[entry["result_id"]])
         assert payload is not None
         try:
-            return self.results.load(
+            document = self.results.load(
                 task_id, payload, accepted=payload["result_id"] in state.accepted_results
             )
         except AiLinkError:
             # Local result bytes are a runner cache. The immutable CAS is the
             # durable owner retrieval path and survives runner cleanup/loss.
-            return self.results.load_from_cas(task_id, payload)
+            document = self.results.load_from_cas(task_id, payload)
+        if state.mode == "dot":
+            document.update(mode="dot", dot_pending_lookup=bool(state.dot_lookup_seq))
+        return document
 
     def accept_handoff(
         self,
@@ -733,6 +803,8 @@ class Engine:
         target_agent: str | None = None,
         lane: str | None = None,
         execution_profile: str = "packet-review",
+        model: str | None = None,
+        node_execution_profile: str | None = None,
         test_policy: str | None = None,
         scope: Sequence[str] = (),
         memory_policy: str | None = None,
@@ -767,7 +839,22 @@ class Engine:
         )
         validate_implement_prompt(mode, prompt, scope=scope, pending_source=True)
         from .investigator import validate_profile
+        kind = self.topology.kind(lane_name)
+        claude_node = target_agent == "claude" and kind.profiles == {"claude-linux"}
+        if target_agent == "claude" and (
+            execution_profile not in CLAUDE_PROFILES or
+            (isinstance(model, str) and model.startswith(("gpt-", "family:")))
+        ):
+            raise UsageError("Codex model selectors cannot be used on Claude lanes")
+        if not claude_node and valid_claude_model(model):
+            raise UsageError("Claude model selectors require a Claude node lane")
         execution_profile = validate_profile(execution_profile, mode)
+        if claude_node:
+            if model is not None and not valid_claude_model(model):
+                raise UsageError("--model requires an exact Claude model ID")
+            model = model or CLAUDE_MODEL
+        else:
+            execution_profile, model = profile_intent(execution_profile, model)
         # Human aliases name the same repository; they must never create a
         # second logical queue, branch namespace or task identity.  Resolve the
         # spelling once, before any packet field or dedupe decision is made.
@@ -776,6 +863,8 @@ class Engine:
         source_host = source_host or "local"
         submittable = self.submittable_lanes()
         resolved_lane = resolve_lane(lane_name, target_agent, target_host, submittable)
+        if not kind.admits_node_mode(mode):
+            raise UsageError(f"{lane_name} has no installed driver for {mode}")
         if mode == "implement" and parent_task_id:
             with self.ledger.transaction(False) as txn:
                 inherited = inherited_test_policy(txn.task(parent_task_id), txn.states)
@@ -788,7 +877,15 @@ class Engine:
             for candidate in (resolved_lane.name, *(fallback_lanes or ())):
                 if candidate != MAC_CODEX or not self._codex_on_darwin(candidate):
                     raise UsageError(f"{candidate} does not support {test_policy} as a primary or fallback lane")
-        launch_host = launch_host_for(target_agent, mode, source_host, target_host)
+        coordinator_checkout = kind.coordinator_checkout()
+        launch_host = launch_host_for(
+            target_agent, mode, source_host, target_host,
+            coordinator_checkout=coordinator_checkout,
+        )
+        if (preflight_host is None and source_host == COORDINATOR
+                and self._inventory_only(resolved_lane.name) and kind.remote_codex()
+                and (kind.codex_on_linux() or kind.profiles == {"claude-linux"})):
+            preflight_host = source_host
         if launch_host not in self.registry.repository(repo)["hosts"]:
             raise UsageError(
                 f"{repo} has no registered checkout on {launch_host!r}; a "
@@ -797,8 +894,10 @@ class Engine:
             )
         if memory_policy is None:
             memory_policy = (
-                "project_readonly" if (target_agent == "claude" and mode == "implement") else "clean"
+                "project_readonly" if (coordinator_checkout and mode == "implement") else "clean"
             )
+        if memory_policy != "clean" and not coordinator_checkout:
+            raise UsageError("only coordinator Claude can bind project memory")
         effective_provider_policy = provider_policy or default_provider_policy(mode)
         from .investigator import validate_profile_contract
         validate_profile_contract(
@@ -834,6 +933,23 @@ class Engine:
             task_id = new_task_id()
         elif not TASK_ID_RE.fullmatch(task_id):
             raise UsageError(f"invalid supplied task id: {task_id}")
+        profile_binding = {"model": model} if model is not None else {}
+        new_node_agent = target_agent != "codex" and kind.profiles == {f"{target_agent}-linux"}
+        if node_execution_profile is not None or new_node_agent:
+            from .node_execution_profiles import linux_profile_route, submission_binding
+
+            if new_node_agent and target_agent == "claude":
+                if mode == "implement" and not scope:
+                    raise UsageError(CLAUDE_WRITE_SCOPE_REQUIRED)
+                if mode in {"ask", "review"} and scope and execution_profile == "packet-review":
+                    execution_profile = "investigate-readonly"
+                if execution_profile == "investigate-readonly" and not scope:
+                    raise UsageError("investigate-readonly requires a non-empty read scope")
+            if not linux_profile_route(kind, target_agent, mode):
+                raise UsageError("node execution profiles require a served Linux node route")
+            profile_binding.update(submission_binding(target_host, target_agent, node_execution_profile, mode))
+            if profile_binding and fallback_lanes:
+                raise UsageError("node execution profiles are bound to a single target")
         if delegate_authorize_request_id == "":
             delegate_authorize_request_id = f"delegate:{task_id}"
         if inherited_authorize_request_id == "":
@@ -851,15 +967,19 @@ class Engine:
             # Resolved by the authority, before anything is written. Two clients
             # racing with one key each read "nothing queued" from their own
             # snapshot, so the client is the one place this cannot be decided.
+            dedupe_binding = dict(profile_binding)
+            if claude_node and model == CLAUDE_MODEL:
+                dedupe_binding.pop("model")
             reservation = self.control.reserve(
                 dedupe_key=dedupe_key,
                 task_id=task_id,
-                prompt_sha256=sha256_text(prompt),
+                prompt_sha256=(hash_object([sha256_text(prompt), dedupe_binding])
+                               if dedupe_binding else sha256_text(prompt)),
                 execution_profile=execution_profile,
                 **({"test_policy": test_policy} if test_policy is not None else {}),
             )
             if not reservation["created"] and reservation["task_id"] != task_id:
-                return self._deduplicated(reservation["task_id"], dedupe_key)
+                return self._deduplicated(reservation["task_id"], dedupe_key, resolved_lane.name)
 
         try:
             return self._prepare(
@@ -873,6 +993,7 @@ class Engine:
                 source_host=source_host,
                 target_agent=target_agent,
                 target_host=target_host,
+                profile_binding=profile_binding,
                 resolved_lane=resolved_lane,
                 launch_host=launch_host,
                 execution_profile=execution_profile,
@@ -901,7 +1022,7 @@ class Engine:
                 self.control.release(dedupe_key=dedupe_key, task_id=task_id)
             raise
 
-    def _deduplicated(self, task_id: str, dedupe_key: str) -> SubmitOutcome:
+    def _deduplicated(self, task_id: str, dedupe_key: str, lane: str) -> SubmitOutcome:
         with self.ledger.transaction(False) as txn:
             state = txn.states.get(task_id)
             if state is None:
@@ -909,6 +1030,8 @@ class Engine:
                     f"an identical submission for {dedupe_key!r} is in flight as "
                     f"{task_id} and has not been recorded yet; try again in a moment"
                 )
+            if state.packet["lane"] != lane:
+                raise ConflictError(f"dedupe key {dedupe_key!r} is held by {task_id} on a different target lane")
             return SubmitOutcome(state, False, self._position(txn, state), state.lane)
 
     def _prepare(
@@ -925,6 +1048,7 @@ class Engine:
         target_agent: str,
         target_host: str,
         resolved_lane: Any,
+        profile_binding: dict[str, str],
         launch_host: str,
         execution_profile: str,
         test_policy: str | None,
@@ -953,12 +1077,23 @@ class Engine:
             # path.
             if dedupe_key and isinstance(self.control, LocalLedgerBackend):
                 prompt_sha256 = sha256_text(prompt)
+                requested = profile_binding.get("model")
                 for existing in txn.states.values():
                     if existing.packet["dedupe_key"] != dedupe_key or existing.is_terminal:
                         continue
+                    bound_profile = profile_for(existing.packet)
+                    bound_model = existing.packet.get("model")
+                    if requested == CLAUDE_MODEL and existing.packet.get("target_agent") == "claude":
+                        bound_model = bound_model or CLAUDE_MODEL
+                    if requested and bound_profile in LEGACY_MODELS:
+                        bound_profile, bound_model = profile_intent(bound_profile, None)
                     if (
                         existing.packet["prompt_sha256"] != prompt_sha256
-                        or existing.packet.get("execution_profile", "packet-review") != execution_profile
+                        or existing.packet["lane"] != resolved_lane.name
+                        or bound_profile != execution_profile
+                        or not matches_model(requested, bound_model)
+                        or existing.packet.get("node_execution_profile_sha256") != profile_binding.get("node_execution_profile_sha256")
+                        or existing.packet.get("node_execution_profile") != profile_binding.get("node_execution_profile")
                         or existing.packet.get("test_policy") != test_policy
                     ):
                         raise ConflictError(
@@ -971,10 +1106,17 @@ class Engine:
                         self._position(txn, existing),
                         existing.lane,
                     )
+            if "model" in profile_binding and target_agent != "claude":
+                execution_profile, bound_model = issue_profile(
+                    execution_profile, profile_binding["model"], lambda: catalog_snapshot(txn.states.values())
+                )
+                profile_binding = {"model": bound_model} if bound_model is not None else {}
             parent_depth = 0
             delegation_authority: dict[str, Any] | None = None
             if parent_task_id:
                 parent = txn.task(parent_task_id)
+                if parent.compacted:
+                    raise UsageError("This parent task was compacted. Submit a new task.")
                 parent_depth = parent.packet["delegation_depth"] + 1
                 if (
                     inherited_authorize_request_id is not None
@@ -1017,7 +1159,7 @@ class Engine:
 
             if delegation_authority is not None:
                 for lane in (resolved_lane.name, *(fallback_lanes or ())):
-                    if self.topology.kind(lane).codex_on_linux():
+                    if self.topology.kind(lane).refuses_delegation_authority():
                         raise UsageError(
                             f"{lane} does not support delegation authority as a primary "
                             "or fallback lane"
@@ -1120,6 +1262,7 @@ class Engine:
                 # so a merely shape-compatible rolling task is never hidden.
                 "delegated_implement_intent": delegate_authorize_request_id is not None,
             }
+            packet.update(profile_binding)
             if execution_profile != "packet-review":
                 packet["execution_profile"] = execution_profile
             if test_policy is not None:
@@ -1148,6 +1291,7 @@ class Engine:
                     from_lane=resolved_lane.name,
                     to_lane=candidate,
                     lanes=self.submittable_lanes(),
+                    target_kind=self.topology.kind(candidate),
                 )
                 if not decision.allowed:
                     raise UsageError(
@@ -1244,6 +1388,10 @@ class Engine:
                     "approval refused: the SHA does not match this task's packet "
                     f"({state.packet_sha256})"
                 )
+            if approval_expired(state, self._clock()):
+                txn.append("dot_approval_expired", task_id, {}, "dot:approval-expired")
+                state = txn.task(task_id)
+                return SubmitOutcome(state, False, None, state.lane)
             self._require_target_preflight(state)
             if state.status == "prepared":
                 txn.append(
@@ -1255,39 +1403,54 @@ class Engine:
                     else f"askapproval:{packet_sha[:32]}",
                 )
                 state = txn.task(task_id)
-            if state.status == "awaiting_approval":
-                txn.append(
-                    "task_approved",
-                    task_id,
-                    {
-                        "packet_sha256": packet_sha,
-                        "approved_by": "owner",
-                        "channel": channel,
-                        "approval_id": hash_object(
-                            {"task": task_id, "packet": packet_sha, "channel": channel}
-                        ),
-                    },
-                    f"{idempotency_prefix}:approve"
-                    if idempotency_prefix
-                    else f"approve:{packet_sha[:32]}",
+            if state.status in {"awaiting_approval", "approved"}:
+                state = self._approve_and_queue(
+                    txn, state, channel=channel, priority=priority,
+                    approval_id=hash_object({"task": task_id, "packet": packet_sha, "channel": channel}),
+                    approval_key=(f"{idempotency_prefix}:approve" if idempotency_prefix
+                                  else f"approve:{packet_sha[:32]}"),
+                    queue_key=(f"{idempotency_prefix}:queue" if idempotency_prefix
+                               else f"queue:{state.attempt + 1}"),
                 )
-                state = txn.task(task_id)
-            if state.status == "approved":
-                txn.append(
-                    "task_queued",
-                    task_id,
-                    {
-                        "lane": state.lane,
-                        "priority": priority,
-                        "attempt": state.attempt + 1,
-                        "reason": "approved",
-                    },
-                    f"{idempotency_prefix}:queue"
-                    if idempotency_prefix
-                    else f"queue:{state.attempt + 1}",
-                )
-                state = txn.task(task_id)
             return SubmitOutcome(state, False, self._position(txn, state), state.lane)
+
+    @staticmethod
+    def _approve_and_queue(
+        txn: Transaction | ControlTransaction, state: TaskState, *,
+        channel: str, priority: int, approval_id: str, approval_key: str, queue_key: str,
+    ) -> TaskState:
+        task_id = state.task_id
+        approval = {
+            "packet_sha256": state.packet_sha256, "approved_by": "owner",
+            "channel": channel, "approval_id": approval_id,
+        }
+        queue = {
+            "lane": state.lane, "priority": priority,
+            "attempt": state.attempt + 1, "reason": "approved",
+        }
+        if state.status == "awaiting_approval":
+            if isinstance(txn, ControlTransaction):
+                txn.append(
+                    "task_approved", task_id, approval, approval_key,
+                    queue_after_approval={"payload": queue, "idempotency_key": queue_key},
+                )
+            else:
+                txn.append("task_approved", task_id, approval, approval_key)
+            state = txn.task(task_id)
+        # Older brokers ignore the optional suffix. This also finishes a
+        # historical approval interrupted before its separate queue write.
+        if state.status == "approved":
+            if (not txn.has_key(task_id, approval_key) or txn.has_key(task_id, queue_key)
+                    or not state.approval or any(state.approval.get(k) != approval[k]
+                                                 for k in ("approval_id", "channel", "packet_sha256"))):
+                raise ConflictError("queue recovery requires the original approval")
+            txn.append("task_queued", task_id, queue, queue_key)
+        return txn.task(task_id)
+
+    def expire_dot_approval(self, task_id: str) -> None:
+        with self.ledger.transaction(True) as txn:
+            if approval_expired(txn.task(task_id), self._clock()):
+                txn.append("dot_approval_expired", task_id, {}, "dot:approval-expired")
 
     # ------------------------------------------------------------------
     # owner actions
@@ -1325,34 +1488,16 @@ class Engine:
                 # role separation, this makes local and remote submissions
                 # obey the same crash-safe handoff boundary.
                 return txn.task(task_id)
-            if state.status == "awaiting_approval":
-                # The runner won the small prepare→target-preflight race before
-                # ownerd recorded preauthorization. This explicit signed owner
-                # intent is already the approval; complete it atomically.
-                approval_id = hash_object(payload)
-                txn.append(
-                    "task_approved",
-                    task_id,
-                    {
-                        "packet_sha256": packet_sha256,
-                        "approved_by": "owner",
-                        "channel": "cli",
-                        "approval_id": approval_id,
-                    },
-                    f"run-authorized-race:{request_id}:approve",
+            prefix = f"run-authorized-race:{request_id}"
+            if state.status == "awaiting_approval" or (
+                state.status == "approved" and txn.has_key(task_id, f"{prefix}:approve")
+            ):
+                # The runner already completed target preflight before ownerd
+                # recorded this exact signed intent.
+                return self._approve_and_queue(
+                    txn, state, channel="cli", priority=priority, approval_id=hash_object(payload),
+                    approval_key=f"{prefix}:approve", queue_key=f"{prefix}:queue",
                 )
-                txn.append(
-                    "task_queued",
-                    task_id,
-                    {
-                        "lane": state.lane,
-                        "priority": priority,
-                        "attempt": state.attempt + 1,
-                        "reason": "approved",
-                    },
-                    f"run-authorized-race:{request_id}:queue",
-                )
-                return txn.task(task_id)
             if state.status in {
                 "approved", "queued", "claimed", "running", "waiting",
                 "needs_finalize", "completed",
@@ -1401,6 +1546,8 @@ class Engine:
         request_id: str,
     ) -> TaskState:
         """Append delegated authority while holding the preparation lock."""
+        if state.compacted:
+            raise UsageError("This task was compacted. Submit a new task.")
         exact_shape = self.delegated_implement_shape(
             mode=state.mode,
             source_agent=str(state.packet["source_agent"]),
@@ -1479,6 +1626,8 @@ class Engine:
         request_id: str,
     ) -> TaskState:
         """Authorize one exact root/child from immutable domestic authority."""
+        if state.compacted:
+            raise UsageError("This task was compacted. Submit a new task.")
         authority = state.packet.get("delegation_authority")
         if authority is None:
             raise ConflictError("task packet has no inherited delegation authority")
@@ -1632,7 +1781,7 @@ class Engine:
                 execution_generation(state),
             )
         elif profile_for(state.packet) in READ_PROFILES:
-            prompt = build_investigation_packet(state.packet, state.packet_sha256)
+            prompt = investigation_prompt(state)
         else:
             prompt = build_review_packet(state.packet, state.packet_sha256)
         from .task_inputs import with_initial_inputs
@@ -1679,6 +1828,10 @@ class Engine:
         if parent_id is None or not child.is_terminal:
             return False
         parent = txn.task(str(parent_id))
+        if parent.compacted and "prompt" not in parent.packet:
+            # The reverse history was retired with this parent. The immutable
+            # parent ID on the child still supplies family visibility.
+            return False
         existing = parent.children.get(child.task_id)
         if existing is None:
             # Historical packets could carry parent provenance before inherited
@@ -1693,7 +1846,12 @@ class Engine:
         if existing.get("completed_at") is not None:
             return False
         result_id = child.result["result_id"] if child.result else None
-        result_sha = result_link_sha256(child.result)
+        result_sha = child.completion_link_sha256()
+        key = f"child-completed:{child.task_id}:attempt-{child.attempt}:{child.status}"
+        if key in parent.idempotency_keys:
+            # A retry refused before claim can fail again without incrementing
+            # the provider attempt. Rescue already refreshed the closed link.
+            key += f":seq-{child.last_seq}"
         txn.append(
             "task_child_completed",
             parent.task_id,
@@ -1705,7 +1863,7 @@ class Engine:
                 "result_id": result_id,
                 "result_sha256": result_sha,
             },
-            f"child-completed:{child.task_id}:attempt-{child.attempt}:{child.status}",
+            key,
         )
         return True
 
@@ -1862,22 +2020,38 @@ class Engine:
         else:
             result = state.results.get((state.result or {}).get("result_id", ""), {})
             stamp = result.get("finished_at") or state.created_at
+            if state.compacted and state.cleanup_launch_sha256:
+                stamp = (state.result or {}).get("completed_at") or stamp
         return parse_iso(stamp) if stamp else None
 
     def _terminal_cleanup_eligible(self, state: TaskState) -> bool:
+        if state.mode == "dot":
+            return False
         if self._agent_boundary(state.lane):
             return state.is_terminal and state.session is not None
+        if self._codex_on_darwin(state.lane):
+            return self.macos_cleanup_eligible(state, self._clock())
+        return (linux_cleanup_lane(state) and state.is_terminal
+                and not state.unfinished_transfers and not state.compacted
+                and terminal_cleanup_binding(state) is not None)
+
+    @staticmethod
+    def macos_cleanup_eligible(state: TaskState, now: dt.datetime) -> bool:
+        if state.compacted and "prompt" not in state.packet and not state.cleanup_launch_sha256:
+            return False
         binding = terminal_cleanup_binding(state)
-        if not (self._codex_on_darwin(state.lane) and binding
-                and binding.get("session_id") and binding.get("workdir")):
+        if not (binding and binding.get("session_id") and binding.get("workdir")):
             return False
         if state.unfinished_transfers:
             return False
         if state.status in {"failed", "cancelled"}:
-            terminal_at = self._terminal_cleanup_time(state)
-            return terminal_at is not None and self._clock() >= terminal_at + FAILED_TASK_RETENTION
+            terminal_at = Engine._terminal_cleanup_time(state)
+            return terminal_at is not None and now >= terminal_at + FAILED_TASK_RETENTION
+        if state.compacted and state.cleanup_launch_sha256:
+            return bool(state.status == "completed" and state.cleanup_blobs and state.session
+                        and (state.result or {}).get("exit_code") == 0)
         result = state.results.get((state.result or {}).get("result_id", ""))
-        return bool(self._codex_on_darwin(state.lane) and state.status == "completed"
+        return bool(state.status == "completed"
                     and state.session and state.session.get("session_id") and state.session.get("workdir")
                     and result and result.get("attempt") == state.attempt
                     and result.get("exit_code") == 0)
@@ -1888,6 +2062,66 @@ class Engine:
                 and pro_expiry_key(state) not in state.idempotency_keys
                 and retention_enabled()
                 and pro_expiry_due(state, self._clock()))
+
+    def cleanup_needs_owner(self, state):
+        return (not preserved_cleanup_refusal((state.terminal_cleanup or {}).get("detail", ""))
+                or not retention_enabled()
+                or not pro_work_discard_due(state, self._clock())
+                or not self._terminal_cleanup_eligible(state))
+
+    def _blocked_cleanup_replayable(self, state: TaskState) -> bool:
+        cleanup = state.terminal_cleanup or {}
+        if (cleanup.get("state") != "blocked" or cleanup.get("salvage") is True
+                or not self._codex_on_darwin(state.lane)):
+            return False
+        if preserved_cleanup_refusal((state.terminal_cleanup or {}).get("detail", "")):
+            return retention_enabled() and pro_work_discard_due(state, self._clock())
+        # Older compacted summaries omitted the refusal detail. Recheck once
+        # per endpoint version and let the endpoint classify the conflict.
+        if (state.compacted and not cleanup.get("detail") and retention_enabled()
+                and pro_work_discard_due(state, self._clock())):
+            return True
+        # Only these exact historical refusals can clear on replay.
+        if cleanup.get("salvage"):
+            return False
+        return bool(re.fullmatch(
+            r"terminal cleanup unavailable \(exit (?:69|70)\): (?:traceback \.\.\. )?"
+            r"(?:(?:ai-link-codex-task|ForbiddenError): )?"
+            r"(?:corrupt attempt identity(?: 70)?|cancellation replay requires the exact cancelling attempt"
+            r"|agent capability signature is invalid)",
+            cleanup.get("detail", ""),
+        ))
+
+    def _probe_cleanup_version(self, state: TaskState, executor: Executor) -> str | None:
+        # Run only in the cleanup worker, outside the journal transaction.
+        try:
+            health = executor.run(self._codex_adapter(state).health())
+            report = json.loads(health.stdout) if health.exit_code == 0 else {}
+            version = report.get("endpoint_sha256") if isinstance(report, dict) else None
+            if not isinstance(version, str) or not re.fullmatch("[0-9a-f]{64}", version):
+                version = None
+        except (AiLinkError, OSError, ValueError):
+            version = None
+        endpoint = (state.route_binding or {}).get("endpoint", state.lane)
+        self._cleanup_versions[endpoint] = (self._clock() + dt.timedelta(minutes=5), version)
+        return version
+
+    @staticmethod
+    def _cleanup_replay_key(state: TaskState, version: str | None) -> str | None:
+        detail = (state.terminal_cleanup or {}).get("detail", "")
+        action = "pro-cleanup-discard" if preserved_cleanup_refusal(detail) else "pro-cleanup-replay"
+        key = f"{action}:{state.attempt}:{version}"
+        return key if version and key not in state.idempotency_keys else None
+
+    def _blocked_cleanup_due(self, state: TaskState) -> bool:
+        if not self._blocked_cleanup_replayable(state):
+            return False
+        endpoint = (state.route_binding or {}).get("endpoint", state.lane)
+        cached = self._cleanup_versions.get(endpoint)
+        # A stale or unknown version schedules a health probe. Only a
+        # successful versioned probe may open a new journal request.
+        return (cached is None or self._clock() >= cached[0]
+                or self._cleanup_replay_key(state, cached[1]) is not None)
 
     def terminal_cleanup_outstanding(
         self,
@@ -1908,15 +2142,18 @@ class Engine:
             (
                 state
                 for state in states.values()
+                # Nearly every task here is long settled: ask the cheap question
+                # first, the eligibility check parses timestamps and results.
                 if state.lane == lane
-                and self._terminal_cleanup_eligible(state)
-                and (state.cancellation or {}).get("remote_state") != "unconfirmed"
                 and (
                     state.terminal_cleanup is None
                     or state.terminal_cleanup.get("state") == "pending"
+                    or self._blocked_cleanup_due(state)
                     or ((expiry_candidates is None or state.task_id in expiry_candidates)
                         and self._pro_expiry_outstanding(state))
                 )
+                and (state.cancellation or {}).get("remote_state") != "unconfirmed"
+                and self._terminal_cleanup_eligible(state)
             ),
             # New completions must not wait behind a historical macOS backlog.
             # Use result time: a cleanup deferral must not become "new work".
@@ -1942,48 +2179,65 @@ class Engine:
             or parse_iso(str(state.terminal_cleanup["next_retry_at"])) <= now
         ]
 
-    def _ensure_terminal_cleanup_requested(self, task_id: str) -> TaskState:
+    def _ensure_terminal_cleanup_requested(self, task_id: str, version: str | None = None) -> TaskState:
         with self.ledger.transaction(True) as txn:
             state = txn.task(task_id)
+            replay_key = self._cleanup_replay_key(state, version) if self._blocked_cleanup_replayable(state) else None
             if (
                 not self._terminal_cleanup_eligible(state)
-                or (state.terminal_cleanup is not None and not self._pro_expiry_outstanding(state))
+                or (state.cancellation or {}).get("remote_state") == "unconfirmed"
+                or (state.terminal_cleanup is not None and not replay_key and not self._pro_expiry_outstanding(state))
             ):
                 return state
             txn.append(
                 "terminal_cleanup_requested",
                 task_id,
                 {
-                    "attempt": state.attempt,
+                    "attempt": terminal_cleanup_attempt(state),
                     "lane": state.lane,
                     "session_id": str(terminal_cleanup_binding(state)["session_id"]),
                     "worktree": str(terminal_cleanup_binding(state)["workdir"]),
                     "terminal_status": state.status,
                 },
-                pro_expiry_key(state) if state.terminal_cleanup else
-                f"terminal-cleanup-request:{state.attempt}:{state.status}",
+                (replay_key or pro_expiry_key(state)) if state.terminal_cleanup else
+                # A new terminal transition can reuse the endpoint attempt
+                # number when preflight fails before claim.
+                f"terminal-cleanup-request:{terminal_cleanup_attempt(state)}:{state.last_seq}",
             )
             return txn.task(task_id)
 
-    def retry_terminal_cleanup(self, task_id: str, *, idempotency_prefix: str | None = None) -> TaskState:
-        """Recheck cleanup, including historical macOS receipts after maintenance fixes.
+    def retry_terminal_cleanup(
+        self, task_id: str, *, idempotency_prefix: str | None = None, expected_seq: int | None = None
+    ) -> TaskState:
+        return self._owner_cleanup_request(task_id, idempotency_prefix, expected_seq, salvage=False)
 
-        The owner can revisit a completed macOS cleanup to reclaim leftover empty
-        shells. Endpoint retention guards and result verification still apply.
-        """
+    def salvage_terminal_cleanup(
+        self, task_id: str, *, idempotency_prefix: str | None = None, expected_seq: int | None = None
+    ) -> TaskState:
+        return self._owner_cleanup_request(task_id, idempotency_prefix, expected_seq, salvage=True)
+
+    def _owner_cleanup_request(self, task_id, idempotency_prefix, expected_seq, *, salvage):
+        """Fence the owner's decision to the exact cleanup shown for confirmation."""
         with self.ledger.transaction(True) as txn:
             state = txn.task(task_id)
-            key = f"{idempotency_prefix}:cleanup-retry" if idempotency_prefix else f"cleanup-retry:{state.last_seq}"
+            if salvage:
+                key = f"salvage:{idempotency_prefix or state.last_seq}"
+            else:
+                key = f"{idempotency_prefix}:cleanup-retry" if idempotency_prefix else f"cleanup-retry:{state.last_seq}"
             if key in state.idempotency_keys:
                 return state
-            cleanup = state.terminal_cleanup
-            retryable = cleanup and (
-                cleanup.get("state") == "blocked"
-                or (self._codex_on_darwin(state.lane) and cleanup.get("state") == "completed"
-                    and self._terminal_cleanup_eligible(state))
-            )
-            if not state.is_terminal or not retryable:
-                raise UsageError(f"only blocked cleanup or completed {CODEX_MAC_LABEL} cleanup of a terminal task can be retried")
+            if expected_seq is not None and expected_seq != state.last_seq:
+                raise ConflictError("owner cleanup confirmation is stale")
+            cleanup = state.terminal_cleanup or {}
+            if salvage:
+                if not (state.is_terminal and self._codex_on_darwin(state.lane) and cleanup.get("state") == "blocked"):
+                    raise UsageError("salvage requires a blocked macOS terminal cleanup")
+            else:
+                retryable = (cleanup.get("state") == "blocked" or
+                             (self._codex_on_darwin(state.lane) and cleanup.get("state") == "completed"
+                              and self._terminal_cleanup_eligible(state)))
+                if not state.is_terminal or not retryable:
+                    raise UsageError(f"only blocked cleanup or completed {CODEX_MAC_LABEL} cleanup of a terminal task can be retried")
             txn.append("terminal_cleanup_requested", task_id,
                        {name: cleanup[name] for name in
                         ("attempt", "lane", "session_id", "worktree", "terminal_status")}, key)
@@ -1995,21 +2249,29 @@ class Engine:
         """Release one exact terminal coordinator Claude session, idempotently."""
         executor = executor or PlanExecutor()
         state = self._ensure_terminal_cleanup_requested(task_id)
+        if self._blocked_cleanup_due(state):
+            version = self._probe_cleanup_version(state, executor)
+            if version:
+                state = self._ensure_terminal_cleanup_requested(task_id, version)
         cleanup = state.terminal_cleanup
         if cleanup is None:
             raise UsageError(f"{task_id} has no terminal {COORDINATOR_LABEL} session to clean")
         if cleanup.get("state") == "completed":
             return ExecutionOutcome(task_id, state.status, None, 0, "terminal session already cleaned")
         if cleanup.get("state") == "blocked":
-            return ExecutionOutcome(task_id, state.status, None, 69, cleanup["detail"])
+            detail = cleanup.get("detail", "terminal cleanup requires owner attention")
+            return ExecutionOutcome(task_id, state.status, None, 69, self._cleanup_refusal_message(detail))
         retry_at = cleanup.get("next_retry_at")
         if retry_at and parse_iso(str(retry_at)) > self._clock():
             return ExecutionOutcome(task_id, state.status, None, 69, "terminal cleanup is backing off")
 
         outcome = None
-        if self._codex_on_darwin(state.lane):
+        node_endpoint = self._codex_on_darwin(state.lane) or linux_cleanup_lane(state)
+        if node_endpoint:
             try:
-                command = self._verified_pro_cleanup_command(state)
+                if cleanup.get("salvage") and not self._probe_cleanup_version(state, executor):
+                    raise AiLinkError("salvage requires a versioned Pro cleanup wrapper")
+                command = self._verified_node_cleanup_command(state)
             except (AiLinkError, KeyError, ValueError, OSError) as error:
                 detail = str(error) if isinstance(error, AiLinkError) else type(error).__name__
                 outcome = CommandOutcome(69, b"", detail.encode("utf-8"))
@@ -2031,13 +2293,13 @@ class Engine:
             try:
                 outcome = executor.run(command)
             except Exception as error:
-                if not self._codex_on_darwin(state.lane):
+                if not node_endpoint:
                     raise
                 outcome = CommandOutcome(69, b"", type(error).__name__.encode("ascii"))
         try:
             return self._finish_terminal_cleanup(state, cleanup, outcome)
         except AiLinkError as error:
-            if not self._codex_on_darwin(state.lane):
+            if not node_endpoint:
                 raise
             # A lost/malformed ACK does not make deletion repeat every tick.
             # Keep the same attempt and the existing bounded cleanup backoff.
@@ -2045,7 +2307,7 @@ class Engine:
                 state, cleanup, CommandOutcome(69, b"", str(error).encode("utf-8")),
             )
 
-    def _verified_pro_cleanup_command(self, state: TaskState) -> Command:
+    def _verified_node_cleanup_command(self, state: TaskState) -> Command:
         # Re-read retrievable bytes, not merely a completed status/ledger hash.
         result = state.results.get((state.result or {}).get("result_id", ""))
         if (state.terminal_cleanup or {}).get("expire_attempts"):
@@ -2053,6 +2315,8 @@ class Engine:
             # copy may have reached the end of its retention period.
             if not retention_enabled() or not pro_expiry_due(state, self._clock()):
                 raise AiLinkError(f"{CODEX_MAC_LABEL} attempt expiry disabled or outside retention policy")
+        elif state.cleanup_blobs:
+            self.results.verify_compacted_cleanup(state)
         elif result is not None:
             self.results.load_from_cas(state.task_id, result)
             for artifact in result["artifacts"]:
@@ -2062,14 +2326,31 @@ class Engine:
                 raise AiLinkError("refusing cleanup: completed changes have no persisted patch")
         elif state.status not in {"failed", "cancelled"}:
             raise AiLinkError("refusing cleanup without a persisted result")
+        attempt = terminal_cleanup_attempt(state)
+        if linux_cleanup_lane(state):
+            from .remote_capability import _execution_route
+            route = _execution_route(state, self.topology)
+            adapter = NodeAgentAdapter.for_route(route, state.mode)
+            project = self.remote_project(state)
+        else:
+            adapter = self._codex_adapter(state)
+            project = self.registry.cleanup_project(state, self.effective_target_host(state))
+        digest = (state.packet_sha256 if attempt > state.attempt else
+                  state.cleanup_launch_sha256 or self._codex_service_digest(state, "cleanup"))
+        command = adapter.cleanup(project, state.task_id, attempt, digest)
+
+        if (state.terminal_cleanup or {}).get("salvage"):
+            return replace(command, timeout=SALVAGE_TIMEOUT_SECONDS + 120)
+        return command
+
+    def _codex_service_digest(self, state: TaskState, verb: str) -> str:
+        if self._codex_on_darwin(state.lane) and isinstance(self.control, BrokerBackend):
+            return self.control.pro_service_digest(state.task_id, state.attempt, verb)
         _prompt, _capability, launch = self._codex_managed_launch(
             state, self._recorded_memory(state) if state.mode == "implement" else None,
             existing_capability_only=True,
         )
-        return self._codex_adapter(state).cleanup(
-            self.remote_project(state), state.task_id, state.attempt,
-            hashlib.sha256(launch).hexdigest(),
-        )
+        return hashlib.sha256(launch).hexdigest()
 
     @staticmethod
     def _same_cleanup_binding(current, state, cleanup):
@@ -2077,14 +2358,49 @@ class Engine:
                 and current.packet_sha256 == state.packet_sha256
                 and current.terminal_cleanup is not None
                 and all(current.terminal_cleanup.get(key) == cleanup.get(key) for key in (
-                    "attempt", "lane", "session_id", "worktree", "terminal_status", "request_seq")))
+                    "attempt", "lane", "session_id", "worktree", "terminal_status", "request_seq", "salvage")))
+
+    @staticmethod
+    def _cleanup_refusal_message(detail):
+        if preserved_cleanup_refusal(detail):
+            return f"{detail}. Pro discards unfinished work seven days after the task ends."
+        return detail
+
+    def _cleanup_discard_audit(self, state, discarded_work, idempotency_keys):
+        if discarded_work is None:
+            return ""
+        if (not pro_work_discard_due(state, self._clock())
+                or not isinstance(discarded_work, dict) or not discarded_work
+                or any(index not in {str(n) for n in range(1, state.attempt + 1)}
+                       or type(size) is not int or not 0 <= size < 2**63
+                       for index, size in discarded_work.items())):
+            raise AiLinkError("invalid Pro discarded-work receipt")
+        # Completion and deferral keys are opaque to earlier journal readers.
+        # An interrupted batch can report an already removed tree again.
+        reported = set()
+        for key in idempotency_keys:
+            if key.startswith(("terminal-cleanup-discard:", "terminal-cleanup-defer:")):
+                match = re.search(r":attempts-([1-5.]+):[0-9]+-bytes$", key)
+                if match:
+                    reported.update(match[1].split("."))
+        attempts = sorted(discarded_work.keys() - reported)
+        if not attempts:
+            return ""
+        size = sum(discarded_work[index] for index in attempts)
+        return f":attempts-{'.'.join(attempts)}:{size}-bytes"
 
     def _finish_terminal_cleanup(self, state, cleanup, outcome) -> ExecutionOutcome:
         task_id = state.task_id
+        attempt = cleanup["attempt"]
         binding = terminal_cleanup_binding(state)
         if outcome.exit_code != 0:
             error_text = outcome.stderr.decode("utf-8", "replace").strip()
             error_detail = " ".join(error_text.split())[:180]
+            if "Traceback (most recent call last)" in error_text:
+                # The cause of a traceback is its last line; its head names
+                # only the first frame and hides why cleanup failed.
+                lines = [line.strip() for line in error_text.splitlines() if line.strip()]
+                error_detail = " ".join(f"traceback ... {lines[-1]}".split())[:180]
             deferred_detail = f"terminal cleanup unavailable (exit {outcome.exit_code})"
             if error_detail:
                 deferred_detail += f": {error_detail}"
@@ -2094,17 +2410,32 @@ class Engine:
                 69: r"(?:unknown repository: [A-Za-z0-9_.-]+|owner salvage is required"
                     r"|refusing to clean up (?:Codex work awaiting finalization|preserved Codex work); owner salvage is required"
                     r"|task finalization state changed before cleanup; owner salvage is required"
+                    r"|retaining attempt with an unconfirmed result transfer(?:; owner salvage is required)?"
+                    r"|registered project is unavailable; owner salvage is required"
+                    r"|no attempt work to archive; use cleanup-retry"
                     r"|legacy task worktree has no verified private identity; retained for inspection"
                     r"|cancellation replay requires the exact cancelling attempt)",
                 70: r"(?:corrupt attempt identity|refusing hidden private worktree modifications"
+                    r"|registered project is unavailable; owner salvage is required"
+                    r"|could not verify salvage archive; work retained"
+                    r"|unbound private salvage tree|ambiguous salvage tree"
+                    r"|missing read-only cleanup base|read-only Git metadata is not task-owned"
+                    r"|attempt retention incomplete; exact retry is safe"
+                    r"|refusing cleanup: (?:private HEAD differs from verified task branch"
+                    r"|exact task commit is not retained in registered repository"
+                    r"|an unchanged attempt still holds a commit outside its branch"
+                    r"|task worktree has unsaved changes)"
+                    r"|read-only task worktree changed after execution"
                     r"|(?:refusing cleanup: )?additional private commits are not retained"
                     r"|refusing cleanup: prepared base identity is missing; owner salvage is required)",
             }
             pattern = permanent_patterns.get(outcome.exit_code)
-            permanent = self._codex_on_darwin(state.lane) and pattern is not None and any(
-                re.fullmatch(r"(?:(?:ai-link-codex-task|AiLinkError|ForbiddenError): )?"
-                             + pattern + rf"(?: {outcome.exit_code})?", line.strip())
-                for line in error_text.splitlines())
+            permanent = False
+            if self._codex_on_darwin(state.lane) and pattern is not None:
+                refusal = re.compile(r"(?:(?:ai-link-codex-task|AiLinkError|ForbiddenError): )?"
+                                     + pattern + r"(?:: (?:ai-link|marshal) salvage [^ ]+ or use the owner console)?"
+                                     + rf"(?: {outcome.exit_code})?")
+                permanent = any(refusal.fullmatch(line.strip()) for line in error_text.splitlines())
             failure_count = int(cleanup.get("failure_count", 0)) + 1
             delay = (min(86400, 60 * (2 ** min(failure_count - 1, 11)))
                      if self._codex_on_darwin(state.lane) else min(300, 5 * (2 ** min(failure_count - 1, 6))))
@@ -2129,33 +2460,57 @@ class Engine:
                     return ExecutionOutcome(
                         task_id, current.status, None, 0, "terminal session already cleaned"
                     )
+                audit = ""
+                if outcome.stdout and self._codex_on_darwin(state.lane):
+                    # Partial receipts also accompany a permanent refusal, e.g.
+                    # exit 69 for an earlier attempt after deleting a newer one.
+                    try:
+                        partial = json.loads(outcome.stdout)
+                        if isinstance(partial, dict):
+                            audit = self._cleanup_discard_audit(
+                                state, partial.get("discarded_work"), current.idempotency_keys)
+                    except (ValueError, AiLinkError):
+                        pass
                 txn.append(
                     "terminal_cleanup_deferred",
                     task_id,
                     {
-                        "attempt": state.attempt,
+                        "attempt": attempt,
                         "failure_count": failure_count,
                         "next_retry_at": None if permanent else next_retry.isoformat(timespec="seconds").replace(
                             "+00:00", "Z"
                         ),
                         "detail": deferred_detail,
                     },
-                    f"terminal-cleanup-defer:{state.attempt}:{failure_count}",
+                    f"terminal-cleanup-defer:{attempt}:{cleanup['request_seq']}:{failure_count}{audit}",
                 )
-            return ExecutionOutcome(
-                task_id, state.status, None, outcome.exit_code,
-                ("terminal task retained; cleanup requires owner attention" if permanent
-                 else "terminal task retained; exact session cleanup will retry"),
-            )
+            message = ("terminal task retained; cleanup requires owner attention" if permanent
+                       else "terminal task retained; exact session cleanup will retry")
+            if permanent and preserved_cleanup_refusal(deferred_detail):
+                message = self._cleanup_refusal_message(deferred_detail)
+            return ExecutionOutcome(task_id, state.status, None, outcome.exit_code, message)
 
         try:
             receipt = json.loads(outcome.stdout.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as error:
             raise AiLinkError("terminal cleanup returned malformed JSON") from error
+        if cleanup.get("salvage") is True:
+            if (not isinstance(receipt, dict) or receipt.get("state") != "archived"
+                    or receipt.get("task_id") != task_id):
+                raise AiLinkError("invalid salvage archive receipt")
+            with self.ledger.transaction(True) as txn:
+                if not self._same_cleanup_binding(txn.task(task_id), state, cleanup):
+                    return ExecutionOutcome(task_id, state.status, None, 75, "obsolete salvage reply ignored")
+                txn.append("terminal_cleanup_salvaged", task_id, {
+                    "attempt": attempt, "request_seq": cleanup["request_seq"], "archives": receipt.get("archives"),
+                }, f"salvage-receipt:{cleanup['request_seq']}")
+            return ExecutionOutcome(task_id, state.status, None, 0, "archive recorded; cleanup pending")
+
         expiry_unsupported = False
-        codex_receipt = self._remote_codex(state.lane)
+        discarded_work = None
+        codex_receipt = self._remote_codex(state.lane) or linux_cleanup_lane(state)
         if codex_receipt:
-            branch = f"ai-link/{state.task_id.removeprefix('task-')}/attempt-{state.attempt}"
+            branch = f"ai-link/{state.task_id.removeprefix('task-')}/attempt-{attempt}"
             if not isinstance(receipt, dict):
                 raise AiLinkError(f"{CODEX_MAC_LABEL} cleanup returned a malformed receipt")
             # Older Linux endpoints reported only the false/retained pair.
@@ -2163,7 +2518,8 @@ class Engine:
             profile = (state.route_binding or {}).get("profile")
             expiry_unsupported = (profile != "codex-darwin" and (
                 receipt.get("attempt_expiry") == "unsupported"
-                or (profile == "codex-linux" and receipt.get("attempts_expired") is False)
+                or ((profile == "codex-linux" or linux_cleanup_lane(state))
+                    and receipt.get("attempts_expired") is False)
             ))
             if (receipt.get("state") != "cleaned"
                     or (expiry_unsupported and (receipt.get("attempts_expired") is not False
@@ -2173,9 +2529,10 @@ class Engine:
                     or (not cleanup.get("expire_attempts") and receipt.get("identity_retained") is not True)
                     or receipt.get("branch_kept") != branch):
                 raise AiLinkError(f"{CODEX_MAC_LABEL} cleanup returned a malformed receipt")
+            discarded_work = receipt.get("discarded_work")
             exact = {
                 "task_id": state.task_id,
-                "attempt": state.attempt,
+                "attempt": attempt,
                 "session_id": str(binding["session_id"]),
                 SESSION_TITLE_FIELD: branch,
                 "worktree": str(binding["workdir"]),
@@ -2191,7 +2548,7 @@ class Engine:
             raise AiLinkError("terminal cleanup returned a malformed receipt")
         exact = {
             "task_id": state.task_id,
-            "attempt": state.attempt,
+            "attempt": attempt,
             "session_id": str(binding["session_id"]),
             SESSION_TITLE_FIELD: receipt.get(SESSION_TITLE_FIELD),
             "worktree": str(binding["workdir"]),
@@ -2204,7 +2561,7 @@ class Engine:
             else f"ai-link-{state.task_id.removeprefix('task-')}-"
         )
         if (
-            receipt.get("attempt") != state.attempt
+            receipt.get("attempt") != attempt
             or receipt.get("session_id") != binding["session_id"]
             or receipt.get("worktree") != binding["workdir"]
             or receipt.get("terminal_status") != state.status
@@ -2214,7 +2571,7 @@ class Engine:
         ):
             raise AiLinkError("terminal cleanup receipt differs from the exact task binding")
         payload = {
-            "attempt": state.attempt,
+            "attempt": attempt,
             "session_id": str(binding["session_id"]),
             SESSION_TITLE_FIELD: str(receipt[SESSION_TITLE_FIELD]),
             "worktree": str(binding["workdir"]),
@@ -2235,12 +2592,11 @@ class Engine:
                 return ExecutionOutcome(
                     task_id, current.status, None, 0, "terminal session already cleaned"
                 )
-            txn.append(
-                "terminal_cleanup_completed",
-                task_id,
-                payload,
-                f"terminal-cleanup-complete:{state.attempt}:{cleanup.get('request_seq', 0)}:{payload['receipt_id']}",
-            )
+            key = f"terminal-cleanup-complete:{attempt}:{cleanup.get('request_seq', 0)}:{payload['receipt_id']}"
+            audit = self._cleanup_discard_audit(state, discarded_work, current.idempotency_keys)
+            if audit:
+                key = f"terminal-cleanup-discard:{cleanup['request_seq']}{audit}"
+            txn.append("terminal_cleanup_completed", task_id, payload, key)
         return ExecutionOutcome(task_id, state.status, None, 0, "terminal session cleaned")
 
     def _reconcile_cancel_without_provider(self, state: TaskState) -> ExecutionOutcome | None:
@@ -2306,12 +2662,7 @@ class Engine:
                     self._kz_capability(state, "cancel-task", operands),
                 )
         elif self._remote_codex(lane):
-            _prompt, _agent_capability, launch = self._codex_managed_launch(
-                state,
-                self._recorded_memory(state),
-                existing_capability_only=True,
-            )
-            payload_sha256 = hashlib.sha256(launch).hexdigest()
+            payload_sha256 = self._codex_service_digest(state, "cancel")
             command = self._codex_adapter(state).cancel(
                 self.remote_project(state), task_id, attempt, payload_sha256
             )
@@ -2440,6 +2791,8 @@ class Engine:
     ) -> SubmitOutcome:
         with self.ledger.transaction(True) as txn:
             state = txn.task(task_id)
+            if state.compacted:
+                raise UsageError("This task was compacted. Submit a new task.")
             key = f"{idempotency_prefix}:retry" if idempotency_prefix else None
             if key and key in state.idempotency_keys:
                 state = self._finish_legacy_delegated_retry(txn, state)
@@ -2454,6 +2807,9 @@ class Engine:
             if (self._agent_boundary(state.lane) and state.session is not None
                     and (state.terminal_cleanup or {}).get("state") != "completed"):
                 raise UsageError(f"finish terminal {COORDINATOR_LABEL} session cleanup before retrying this task")
+            if (linux_cleanup_lane(state) and self._terminal_cleanup_eligible(state)
+                    and (state.terminal_cleanup or {}).get("state") != "completed"):
+                raise UsageError("finish terminal Linux cleanup before retrying this task")
             delegated_retry_intent = (
                 state.run_authorization is None
                 and self.delegated_implement_shape(
@@ -2482,7 +2838,7 @@ class Engine:
                     "priority": priority,
                     "delegated_implement_intent": delegated_retry_intent,
                 },
-                key or f"retry-request:{state.attempt + 1}",
+                key or f"retry-request:v2:{state.retry_count + 1}",
             )
             state = txn.task(task_id)
             state = self._finish_legacy_delegated_retry(txn, state)
@@ -2500,7 +2856,7 @@ class Engine:
                         "lane": state.lane,
                         "priority": priority,
                     },
-                    f"{idempotency_prefix}:requeue" if idempotency_prefix else f"retry:{state.attempt + 1}",
+                    f"{idempotency_prefix}:requeue" if idempotency_prefix else f"retry:v2:{state.retry_count}",
                 )
                 state = txn.task(task_id)
             return SubmitOutcome(state, False, self._position(txn, state), state.lane)
@@ -2564,8 +2920,8 @@ class Engine:
         return [
             state
             for state in states.values()
-            if state.lane == lane
-            and state.status in {"prepared", "queued"}
+            if state.status in {"prepared", "queued"}
+            and state.lane == lane
             # Broker transactions append one event at a time.  An exact
             # domestic delegation can therefore be briefly visible after
             # prepare/retry and before its narrow authorization event.  Never
@@ -2625,31 +2981,65 @@ class Engine:
             )
         )
 
+    @staticmethod
+    def _pending_refusal(state: TaskState) -> bool:
+        receipt = state.target_preflight or {}
+        return (
+            state.status in {"prepared", "queued"}
+            and receipt.get("ok") is False
+            and receipt.get("attempt") == state.attempt + 1
+            and receipt.get("packet_sha256") == state.packet_sha256
+        )
+
+    def _finish_refusal(self, txn: Transaction, state: TaskState, digest: str) -> TaskState:
+        receipt = state.target_preflight or {}
+        if (not self._pending_refusal(state) or receipt["receipt_sha256"] != digest
+                or hash_object(receipt["receipt"]) != digest):
+            raise ConflictError("target refusal changed before finalization")
+        txn.append(
+            "task_failed", state.task_id,
+            {
+                "reason": receipt["detail"] or "target preflight refused the task",
+                "stage": "target_preflight",
+                "exit_code": None,
+                "result_id": None,
+                "attempt": state.attempt,
+            },
+            f"target-preflight-fail:{state.attempt + 1}:{digest}:{state.retry_count}",
+        )
+        child = txn.task(state.task_id)
+        self._record_child_completion_in_transaction(txn, child)
+        return child
+
     def recoverable_target_preflights(
         self,
         lane: str,
         *,
         states: dict[str, TaskState] | None = None,
     ) -> list[TaskState]:
-        """Preclaim exact-base receipts stranded by the legacy failure-key collision."""
+        """Refusals awaiting a terminal transition or legacy exact-base recovery."""
         states = self.snapshot() if states is None else states
         return sorted(
             (
                 state
                 for state in states.values()
-                if state.lane == lane and self._is_stranded_exact_base_preflight(state)
+                if self._pending_refusal(state) and state.lane == lane
             ),
             key=lambda item: (item.updated_at, item.task_id),
         )
 
-    def recover_target_preflight(self, task_id: str) -> TaskState:
-        """CAS-clear one exact failed receipt while preserving it in the ledger."""
+    def recover_target_preflight(self, task_id: str, *, expected_digest: str | None = None) -> TaskState:
+        """Finish a durable refusal, preserving the historical exact-base exception."""
         with self.ledger.transaction(True) as txn:
             state = txn.task(task_id)
-            if not self._is_stranded_exact_base_preflight(state):
-                raise ConflictError("task has no recoverable exact-base target preflight")
+            if not self._pending_refusal(state):
+                raise ConflictError("task has no pending target refusal")
             receipt = state.target_preflight or {}
             receipt_sha256 = str(receipt["receipt_sha256"])
+            if expected_digest is not None and receipt_sha256 != expected_digest:
+                raise ConflictError("target refusal changed since selection")
+            if not self._is_stranded_exact_base_preflight(state):
+                return self._finish_refusal(txn, state, receipt_sha256)
             attempt = state.attempt + 1
             txn.append(
                 "target_preflight_recovery_requested",
@@ -2674,24 +3064,32 @@ class Engine:
         states = self.snapshot() if states is None else states
         ready: list[TaskState] = []
         for state in states.values():
-            if state.lane != lane or state.status not in {"prepared", "awaiting_approval"}:
+            if state.status not in {"prepared", "awaiting_approval"} or state.lane != lane:
                 continue
             if self._requires_target_preflight(state) and (
                 state.target_preflight is None or not state.target_preflight.get("ok")
             ):
                 continue
-            if state.run_authorization is None:
-                # A failed task retains its exact approval. The owner retry
-                # returns it to prepared while the runner obtains the fresh
-                # next-attempt receipt; after a crash between those two writes,
-                # this is the durable recovery path.
-                if state.approval is not None:
-                    ready.append(state)
-                continue
-            payload = self._preauthorized_queue_payload(state, state.attempt + 1)
-            if payload is not None:
+            if self._ready_transition(state) is not None:
                 ready.append(state)
         return sorted(ready, key=lambda item: (item.updated_at, item.task_id))
+
+    def _ready_transition(self, state: TaskState) -> tuple[str, dict[str, Any], str] | None:
+        # Retry retains both the original authorization and its consumption
+        # record. Each owner retry can queue again even before a claim.
+        attempt = state.attempt + 1
+        if state.status == "prepared" and state.approval is not None:
+            return "task_requeued", {
+                "reason": "owner-requested retry passed fresh target preflight",
+                "requested_by": "owner",
+                "attempt": attempt,
+                "lane": state.lane,
+                "priority": state.priority,
+            }, f"target-preflight-requeue:{attempt}:{state.retry_count}"
+        payload = self._preauthorized_queue_payload(state, attempt)
+        if payload is None:
+            return None
+        return "task_preauthorized_queued", payload, f"preauthorized-queue:{payload['request_id']}"
 
     def finalize_preauthorized(self, task_id: str) -> TaskState:
         """Runner-only consumption of durable owner intent after exact gates."""
@@ -2703,31 +3101,11 @@ class Engine:
                 raise ConflictError(f"{task_id} is {state.status}, not preauthorization-ready")
             if self._requires_target_preflight(state):
                 self._require_target_preflight(state)
-            if state.run_authorization is None:
-                if state.approval is None:
-                    raise ConflictError("prepared task has no runnable authorization")
-                txn.append(
-                    "task_requeued",
-                    task_id,
-                    {
-                        "reason": "owner-requested retry passed fresh target preflight",
-                        "requested_by": "owner",
-                        "attempt": state.attempt + 1,
-                        "lane": state.lane,
-                        "priority": state.priority,
-                    },
-                    f"retry-target-ready:{state.attempt + 1}",
-                )
-                return txn.task(task_id)
-            payload = self._preauthorized_queue_payload(state, state.attempt + 1)
-            if payload is None:
+            transition = self._ready_transition(state)
+            if transition is None:
                 raise ConflictError("owner intent is not yet backed by every exact receipt")
-            txn.append(
-                "task_preauthorized_queued",
-                task_id,
-                payload,
-                f"preauthorized-queue:{payload['request_id']}",
-            )
+            event, payload, key = transition
+            txn.append(event, task_id, payload, key)
             return txn.task(task_id)
 
     @staticmethod
@@ -2812,6 +3190,19 @@ class Engine:
 
     def _codex_on_darwin(self, lane: str) -> bool:
         return self.topology.kind(lane).codex_on_darwin()
+
+    def _pushed_result_in_share(self, state: TaskState, *, accepted: bool | None = None) -> bool:
+        return self._eligible_for_pushed_result(state, accepted=accepted) and self.pushed_results.includes(state.task_id)
+
+    def _eligible_for_pushed_result(self, state: TaskState, *, accepted: bool | None = None) -> bool:
+        if accepted is None:
+            accepted = state.prompt_accepted
+        # A result already recorded for this attempt is reconciled by ssh alone: a second reading of the
+        # entry would record it again under another identifier.
+        return (state.attempt == 1 and accepted and self._codex_on_darwin(state.lane)
+                and not any(result.get("attempt") == state.attempt for result in state.results.values())
+                and self.effective_target_host(state) == CODEX_MAC
+                and execution_generation(state) == 1)
 
     def submittable_lanes(self) -> dict[str, Lane]:
         """Lanes a submission may name: the built-in table and every lane the
@@ -2900,7 +3291,7 @@ class Engine:
         )
 
     def _cleanup_base_spool(self, state: TaskState, executor: Executor) -> None:
-        if not delegated_base_cleanup_allowed(state):
+        if not delegated_base_cleanup_allowed(state, self.registry):
             raise ConflictError(
                 "exact-base cleanup is not bound to this delegated task state"
             )
@@ -3054,7 +3445,7 @@ class Engine:
         *,
         full_retry: bool = False,
     ) -> None:
-        """Export, stream and retire the exact coordinator base for one macOS preflight."""
+        """Export, stream and retire the exact coordinator base for one remote preflight."""
         attempt = state.attempt + 1
         operands = expected_operands(state, self.registry, "export-base")
         have_sha = None
@@ -3065,7 +3456,7 @@ class Engine:
                 have_sha = facts.get("incremental_base_have_sha")
                 if not isinstance(have_sha, str) or not SHA_RE.fullmatch(have_sha):
                     raise ConflictError(
-                        f"{CODEX_MAC_LABEL} advertised incremental import without a valid have SHA"
+                        "target advertised incremental import without a valid have SHA"
                     )
                 operands.append(have_sha)
         exported = executor.run(
@@ -3128,13 +3519,15 @@ class Engine:
             if imported.exit_code == 65:
                 self._best_effort_cleanup_base_spool(state, executor)
             self._raise_base_boundary_failure(
-                f"{CODEX_MAC_LABEL} import", imported.exit_code, imported.stderr
+                "Linux target import" if named_linux_base_target(state) else f"{CODEX_MAC_LABEL} import",
+                imported.exit_code, imported.stderr
             )
         try:
             validate_import_receipt(
                 imported.stdout,
                 source=source,
                 project=self.remote_project(state),
+                host=self.effective_target_host(state) if named_linux_base_target(state) else None,
             )
         except AiLinkError:
             self._best_effort_cleanup_base_spool(state, executor)
@@ -3361,6 +3754,8 @@ class Engine:
                 task_id, nonce, attestation
             )
             task = completed["task"]
+            if task["status"] == "refused":
+                return ExecutionOutcome(task_id, "refused", None, ForbiddenError.exit_code, completed["refusal"])
             return ExecutionOutcome(
                 task_id, str(task["status"]), None, 0,
                 "source endpoint attested and immutable family task admitted",
@@ -3385,7 +3780,7 @@ class Engine:
 
         A transport outage records nothing and remains retryable. A semantic
         refusal or malformed target receipt is terminal and visible. The
-        successful receipt and the next transition are one ledger transaction.
+        runner can resume interrupted transitions from the stored receipt.
         """
         executor = executor or PlanExecutor()
         state = self.task(task_id)
@@ -3424,6 +3819,27 @@ class Engine:
         try:
             if self._remote_codex(state.lane):
                 adapter = self._codex_adapter(state)
+                if "node_execution_profile" in state.packet:
+                    # An old verifier cannot decode extended claims. Its health
+                    # probe uses the original protocol, before any such mint.
+                    health = executor.run(adapter.health())
+                    if health.transport_wait:
+                        return ExecutionOutcome(task_id, state.status, None, health.exit_code,
+                                                _transport_failure_detail(target, health))
+                    if health.exit_code:
+                        return unavailable(health.exit_code, _transport_failure_detail(target, health))
+                    try:
+                        info = json.loads(health.stdout) if len(health.stdout) <= 128 * 1024 else None
+                    except (ValueError, UnicodeDecodeError):
+                        info = None
+                    if error := claude_write_scope_error(state.packet, info):
+                        raise AiLinkError(error)
+                    if (state.packet.get("target_agent") == "claude"
+                            and state.packet.get("model", CLAUDE_MODEL) != CLAUDE_MODEL
+                            and not supports_claude_models(info)):
+                        raise AiLinkError(CLAUDE_MODEL_UPGRADE)
+                    if not supports_execution_profiles(info):
+                        raise AiLinkError("узел не поддерживает профили исполнения")
                 command = adapter.preflight_submission(
                     self.remote_project(state),
                     state.task_id,
@@ -3434,14 +3850,15 @@ class Engine:
                     scope_sha,
                     state.packet["repo_identity"],
                     state.packet.get("execution_profile", "packet-review"),
+                    model=state.packet.get("model"),
                 )
                 outcome = executor.run(command)
                 if outcome.transport_wait or transport_outage(outcome.exit_code, outcome.stderr.decode("utf-8", "replace")):
                     return ExecutionOutcome(task_id, state.status, None, outcome.exit_code, _transport_failure_detail(target, outcome))
                 if outcome.exit_code != 0:
-                    self._raise_terminal_preflight_refusal(outcome.exit_code, outcome.stderr)
+                    self._raise_terminal_preflight_refusal(outcome.exit_code, outcome.stderr, state.packet)
                     return unavailable(outcome.exit_code, _transport_failure_detail(target, outcome))
-                receipt = self._parse_target_receipt(outcome.stdout, f"Codex {CODEX_MAC_LABEL}")
+                receipt = self._parse_target_receipt(outcome.stdout, f"{adapter.provider} {target}")
                 # Validate the first signed endpoint receipt before using even
                 # its failure shape as a reason to expose source objects.
                 self._validate_target_receipt(state, receipt, attempt, scope_sha)
@@ -3452,7 +3869,11 @@ class Engine:
                         state, detail=self._capacity_detail(receipt),
                         exit_code=75, capacity_wait=True,
                     )
-                if delegated_base_transfer_allowed(state):
+                linux_target = named_linux_base_target(state) is not None
+                import_supported = (receipt.get("features") or {}).get("exact_base_import") == 1
+                if linux_target and self._missing_base_candidate(receipt) and not import_supported:
+                    raise AiLinkError("base not present on node, update the node")
+                if delegated_base_transfer_allowed(state, self.registry) and (not linux_target or import_supported):
                     if self._resource_preflight_wait(receipt, allow_import=True, capacity_only=False):
                         return unavailable(69, self._resource_failure_detail(receipt))
                     if self._missing_base_candidate(receipt) and not self._sole_missing_base(
@@ -3466,16 +3887,24 @@ class Engine:
                         self._import_missing_base(state, executor, receipt)
                         outcome = executor.run(command)
                         if outcome.exit_code != 0:
-                            self._raise_terminal_preflight_refusal(outcome.exit_code, outcome.stderr)
+                            self._raise_terminal_preflight_refusal(outcome.exit_code, outcome.stderr, state.packet)
                             return unavailable(outcome.exit_code, _transport_failure_detail(target, outcome))
                         receipt = self._parse_target_receipt(
-                            outcome.stdout, f"Codex {CODEX_MAC_LABEL} after exact-base import"
+                            outcome.stdout, f"{adapter.provider} {target} after exact-base import"
                         )
+                        checks = receipt.get("checks")
+                        if linux_target and receipt.get("ok") is True and (
+                                not isinstance(checks, dict) or checks.get("base_present") is not True):
+                            raise ConflictError("target preflight did not verify the imported base")
                     elif receipt.get("ok") is True:
-                        # Covers an import whose reply was lost after macOS made
-                        # the base durable but before source spool cleanup returned.
+                        # Covers a lost reply after the target made the base
+                        # durable but before source spool cleanup returned.
                         # An ordinary already-present base observes `absent`.
                         self._best_effort_cleanup_base_spool(state, executor)
+                elif linux_target and self._missing_base_candidate(receipt):
+                    raise AiLinkError(
+                        "base not present on node, source pack transfer is not authorized for this pair and repository"
+                    )
             elif self._remote_read_endpoint(state.lane):
                 adapter = self._read_agent_adapter(state.lane)
                 command = adapter.preflight_submission(
@@ -3511,7 +3940,7 @@ class Engine:
                     self._import_missing_kz_base(state, executor)
                     outcome = executor.run(command)
                     if outcome.exit_code != 0:
-                        self._raise_terminal_preflight_refusal(outcome.exit_code, outcome.stderr)
+                        self._raise_terminal_preflight_refusal(outcome.exit_code, outcome.stderr, state.packet)
                         return unavailable(outcome.exit_code, _transport_failure_detail(target, outcome))
                     receipt = self._parse_target_receipt(
                         outcome.stdout, f"{label} after exact-base import",
@@ -3555,61 +3984,37 @@ class Engine:
         }
         with self.ledger.transaction(True) as txn:
             current = txn.task(task_id)
-            if current.status != initial_status or current.attempt + 1 != attempt:
+            if (current.status != initial_status or current.attempt + 1 != attempt
+                    or current.retry_count != state.retry_count):
                 raise ConflictError("task phase changed while target preflight was in flight")
-            txn.append("target_preflight_recorded", task_id, payload, f"target-preflight:{attempt}:{payload['receipt_sha256']}")
+            txn.append(
+                "target_preflight_recorded", task_id, payload,
+                f"target-preflight:{attempt}:{payload['receipt_sha256']}:{state.retry_count}",
+            )
             current = txn.task(task_id)
             if not payload["ok"]:
-                txn.append(
-                    "task_failed",
-                    task_id,
-                    {
-                        "reason": payload["detail"] or "target preflight refused the task",
-                        "stage": "target_preflight",
-                        "exit_code": None,
-                        "result_id": None,
-                        "attempt": current.attempt,
-                    },
-                    f"target-preflight-fail:{attempt}:{payload['receipt_sha256']}",
-                )
-                self._record_child_completion_in_transaction(
-                    txn, txn.task(task_id)
-                )
-            elif initial_status == "prepared" and current.approval is not None:
-                txn.append(
-                    "task_requeued",
-                    task_id,
-                    {
-                        "reason": "owner-requested retry passed fresh target preflight",
-                        "requested_by": "owner",
-                        "attempt": attempt,
-                        "lane": current.lane,
-                        "priority": current.priority,
-                    },
-                    f"target-preflight-requeue:{attempt}",
-                )
+                self._finish_refusal(txn, current, payload["receipt_sha256"])
+            elif current.status == "queued":
+                # Already approved legacy work only needed its missing receipt.
+                return ExecutionOutcome(task_id, current.status, None, None, payload["detail"])
+            elif transition := self._ready_transition(current):
+                event, queue_payload, key = transition
+                txn.append(event, task_id, queue_payload, key)
             elif not current.packet.get("handoff_expected_sha256") or (
                 current.handoff is not None
                 and current.handoff.get("blob_sha256")
                 == current.packet.get("handoff_expected_sha256")
             ):
-                preauthorized = self._preauthorized_queue_payload(current, attempt)
-                if preauthorized:
-                    txn.append(
-                        "task_preauthorized_queued", task_id, preauthorized,
-                        f"preauthorized-queue:{preauthorized['request_id']}",
-                    )
-                else:
-                    txn.append(
-                        "approval_requested",
-                        task_id,
-                        {
-                            "packet_sha256": current.packet_sha256,
-                            "requested_by": current.packet["source_agent"],
-                            "channel": "cli",
-                        },
-                        f"target-preflight-approval:{attempt}",
-                    )
+                txn.append(
+                    "approval_requested",
+                    task_id,
+                    {
+                        "packet_sha256": current.packet_sha256,
+                        "requested_by": current.packet["source_agent"],
+                        "channel": "cli",
+                    },
+                    f"target-preflight-approval:{attempt}:{state.retry_count}",
+                )
             final = txn.task(task_id)
         return ExecutionOutcome(task_id, final.status, None, None, payload["detail"])
 
@@ -3724,6 +4129,7 @@ class Engine:
         *,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         task_id: str | None = None,
+        include_dot: bool = True,
     ) -> TaskState | None:
         """Claim at most one queued task for a lane. Returns None when nothing runs."""
         owner = self.executor_id
@@ -3731,11 +4137,13 @@ class Engine:
             candidates = queue_order(txn.states.values(), lane)
             if task_id is not None:
                 candidates = [state for state in candidates if state.task_id == task_id]
+            if not include_dot:
+                candidates = [state for state in candidates if state.mode != "dot"]
             if not candidates:
                 return None
             state = None
             for candidate in candidates:
-                if remote_quota_full(txn.states, candidate, self.registry.agents):
+                if candidate.mode != "dot" and remote_quota_full(txn.states, candidate, self.registry.agents):
                     continue
                 conflicts = self._overlapping_implementations(
                     txn.states.values(), candidate, self.registry.agents
@@ -3775,7 +4183,7 @@ class Engine:
                 break
             if state is None:
                 return None
-            cooling = self._cooldown(txn, lane)
+            cooling = self._cooldown(txn, lane) if state.mode != "dot" else None
             if cooling is not None:
                 # The provider host is in backoff. The task keeps its place in
                 # the queue; nothing is failed and nothing is disturbed.
@@ -3877,8 +4285,8 @@ class Engine:
         return [
             state
             for state in states.values()
-            if state.lane == lane
-            and state.status in ("claimed", "running", "needs_finalize")
+            if state.status in ("claimed", "running", "needs_finalize")
+            and state.lane == lane
             and state.lease is not None
             and state.lease["lease_owner"] == owner
         ]
@@ -3898,7 +4306,7 @@ class Engine:
         states = self.snapshot() if states is None else states
         return [
             state for state in states.values()
-            if state.lane == lane and state.status == "REMOTE_TERMINAL_TRANSFER_PENDING"
+            if state.status == "REMOTE_TERMINAL_TRANSFER_PENDING" and state.lane == lane
         ]
 
     def terminal_transfer_diagnostics(
@@ -4069,6 +4477,8 @@ class Engine:
             if not isinstance(value, str) or not value.startswith("/"):
                 raise ConflictError("target preflight did not bind an absolute repository path")
             expected = Path(self.registry.host(state.repo, self.effective_target_host(state))["path"])
+            if self._remote_codex(state.lane) and self.effective_target_agent(state) == "claude":
+                expected = Path("/var/lib/ai-link-claude/projects") / expected.name
             if Path(value) != expected:
                 raise ConflictError("target preflight repository path differs from the registry")
             return Path(value)
@@ -4127,6 +4537,8 @@ class Engine:
 
     def plan_for(self, state: TaskState, memory: MemoryResult) -> Plan:
         lane = state.lane
+        if state.mode == "dot":
+            return Plan("dot", lane, notes=["Dot uses the signed macOS message transport."])
         if (
             self._agent_boundary(lane, "claude")
             and state.mode in {"ask", "review"}
@@ -4167,7 +4579,7 @@ class Engine:
                     )
                     if state.mode == "implement"
                     else (
-                        build_investigation_packet(state.packet, state.packet_sha256)
+                        investigation_prompt(state)
                         if state.packet.get("execution_profile") in READ_PROFILES
                         else build_review_packet(state.packet, state.packet_sha256)
                     )
@@ -4179,6 +4591,7 @@ class Engine:
                 execution_profile=state.packet.get(
                     "execution_profile", "packet-review"
                 ),
+                model=state.packet.get("model"),
                 test_policy=state.packet.get("test_policy"),
             )
         if self._remote_read_endpoint(lane):
@@ -4304,6 +4717,8 @@ class Engine:
                 raise ConflictError(
                     f"{task_id} is fenced to executor {lease['lease_owner']}, not {owner}"
                 )
+            # The tuple value fences the lease. Its object identity distinguishes
+            # separate execute() calls even when polling the very same lease.
             token = (str(lease["lease_id"]), str(lease["lease_owner"]))
             with self._execution_tokens_lock:
                 existing = self._execution_tokens.get(task_id)
@@ -4396,9 +4811,9 @@ class Engine:
                 return outcome
             finally:
                 with self._execution_tokens_lock:
-                    if self._execution_tokens.get(task_id) == token:
+                    if self._execution_tokens.get(task_id) is token:
                         self._execution_tokens.pop(task_id, None)
-                    self._heartbeat_failures.pop(task_id, None)
+                        self._heartbeat_failures.pop(task_id, None)
 
     def _lease_key(self, claims: int, expires: dt.datetime) -> str:
         """A renewal key that is unique across separate polls.
@@ -4412,11 +4827,16 @@ class Engine:
         remaining = parse_iso(str(state.lease["expires_at"]), "lease.expires_at") - self._clock()
         return remaining <= dt.timedelta(seconds=self.lease_seconds / 2)
 
-    def renew_lease(self, task_id: str) -> str | None:
+    def renew_lease(self, task_id: str, *, expected_lease_id: str | None = None) -> str | None:
         """Push the lease out. Used by every poll of a still-running provider."""
         with self.ledger.transaction(True) as txn:
             current = txn.task(task_id)
             if current.lease is None or current.is_terminal:
+                return None
+            if expected_lease_id is not None and (
+                current.status != "running" or current.lease["lease_id"] != expected_lease_id
+                or parse_iso(current.lease["expires_at"], "lease.expires_at") <= self._clock()
+            ):
                 return None
             if current.lease["lease_owner"] != self.executor_id:
                 raise ConflictError(
@@ -4458,9 +4878,8 @@ class Engine:
         """Renew the lease while a long run is in progress.
 
         Without this, a Claude session that legitimately runs longer than the
-        lease would be reaped and re-queued underneath itself. The thread stops
-        before the terminal event is written, so a renewal can never race a
-        completion.
+        lease would be reaped and re-queued underneath itself. A slow broker reply can outlive the bounded join,
+        so only the execution that started this thread may consume its failure.
         """
         try:
             interval = float(os.environ.get("AI_LINK_HEARTBEAT_SECONDS", "60"))
@@ -4468,19 +4887,22 @@ class Engine:
             raise AiLinkError("AI_LINK_HEARTBEAT_SECONDS must be a number") from error
         if interval <= 0:
             raise AiLinkError("AI_LINK_HEARTBEAT_SECONDS must be greater than zero")
+        with self._execution_tokens_lock:
+            generation = self._execution_tokens[state.task_id]
         stop = threading.Event()
 
         def beat() -> None:
             while not stop.wait(interval):
                 try:
-                    self._renew_lease(state.task_id)
+                    self._renew_lease(state.task_id, generation=generation)
                 except AiLinkError as error:
                     # A blocking provider may still be running. Record the
                     # uncertainty and fence every later result/terminal write;
                     # silently continuing could let an expired run complete
                     # after another scheduler reclaimed the task.
                     with self._execution_tokens_lock:
-                        self._heartbeat_failures[state.task_id] = str(error)
+                        if self._execution_tokens.get(state.task_id) is generation:
+                            self._heartbeat_failures[state.task_id] = str(error)
                     return
 
         worker = threading.Thread(target=beat, name="ai-link-heartbeat", daemon=True)
@@ -4491,10 +4913,10 @@ class Engine:
             stop.set()
             worker.join(timeout=5)
 
-    def _renew_lease(self, task_id: str) -> None:
+    def _renew_lease(self, task_id: str, *, generation: tuple[str, str] | None = None) -> None:
         """Extend an in-flight lease with a key that survives scheduler polls."""
         current = self.task(task_id)
-        self._validate_execution_state(current)
+        self._validate_execution_state(current, generation=generation)
         if current.lease is None or current.is_terminal:
             return
         if not self._lease_needs_renewal(current):
@@ -4507,12 +4929,14 @@ class Engine:
             "lease_renewed",
             {"lease_id": current.lease["lease_id"], "expires_at": expires_at},
             f"heartbeat:{current.claims}:{current.event_count + 1}:{expires_at}",
+            generation=generation,
         )
 
-    def _still_running(self, state: TaskState, detail: str) -> ExecutionOutcome:
+    def _still_running(self, state: TaskState, detail: str, *, running_poll_succeeded: bool = False) -> ExecutionOutcome:
         """Keep a detached provider alive without fabricating a failure."""
         self._renew_lease(state.task_id)
-        return ExecutionOutcome(state.task_id, self.task(state.task_id).status, None, None, detail)
+        return ExecutionOutcome(state.task_id, self.task(state.task_id).status, None, None, detail,
+                                running_poll_succeeded=running_poll_succeeded)
 
     def _record_provider_acceptance(
         self,
@@ -4563,6 +4987,7 @@ class Engine:
                 execution_profile=current.packet.get(
                     "execution_profile", "packet-review"
                 ),
+                model=current.packet.get("model"),
                 test_policy=current.packet.get("test_policy"),
             )
         acceptance_lease = current.lease
@@ -4595,6 +5020,7 @@ class Engine:
             execution_profile=current.packet.get(
                 "execution_profile", "packet-review"
             ),
+            model=current.packet.get("model"),
             test_policy=current.packet.get("test_policy"),
         )
         # A liveness probe opts into checking an already-recorded receipt. It
@@ -4703,9 +5129,12 @@ class Engine:
                      window is not None and (self._clock() - window[0]).total_seconds()
                      >= PROVIDER_START_UNREACHABLE_SECONDS)
         if force_reconcile or (not capacity_wait and exhausted):
-            bound = (f"{failure_count} bounded retries"
-                     if immutable_deadline is not None or force_reconcile else
-                     f"the {PROVIDER_START_UNREACHABLE_SECONDS}-second start budget")
+            if force_reconcile:
+                bound = "a terminal start failure"
+            elif immutable_deadline is not None:
+                bound = f"{failure_count} bounded retries"
+            else:
+                bound = f"the {PROVIDER_START_UNREACHABLE_SECONDS}-second start budget"
             reason = (
                 "the provider never durably accepted this start; the exact remote "
                 f"attempt must be fenced after {bound}: {detail}"
@@ -4763,9 +5192,13 @@ class Engine:
             )
         return self._still_running(state, detail)
 
-    def _validate_execution_state(self, state: TaskState) -> None:
+    def _validate_execution_state(
+        self, state: TaskState, *, generation: tuple[str, str] | None = None
+    ) -> None:
         with self._execution_tokens_lock:
             token = self._execution_tokens.get(state.task_id)
+            if generation is not None and token is not generation:
+                raise ConflictError(f"{state.task_id} heartbeat execution changed")
             heartbeat_failure = self._heartbeat_failures.get(state.task_id)
         if token is None:
             raise ConflictError(f"{state.task_id} has no executor fencing token")
@@ -4790,10 +5223,15 @@ class Engine:
     def _drive(
         self, state: TaskState, plan: Plan, executor: Executor, memory: MemoryResult
     ) -> ExecutionOutcome:
+        if state.mode == "dot":
+            return self._drive_dot(self.task(state.task_id), executor)
         terminal_receipt = bytearray()
+        delivery = ResultDelivery()
+        outcome = None
         try:
             with ExitStack() as spools:
-                return self._drive_with_spools(state, plan, executor, memory, spools, terminal_receipt)
+                outcome = self._drive_with_spools(state, plan, executor, memory, spools, terminal_receipt, delivery)
+                return outcome
         except (OSError, UnavailableError) as error:
             if not terminal_receipt or (isinstance(error, OSError)
                     and error.errno not in {errno.ENOSPC, errno.EDQUOT, errno.EIO}):
@@ -4811,10 +5249,136 @@ class Engine:
                 "result storage unavailable; retrying delivery ("
                 + (errno.errorcode[error.errno] if isinstance(error, OSError) else "CAS unavailable") + ")",
             )
+        finally:
+            recorded_at = delivery.recorded_at or (outcome.recorded_at if outcome is not None else None)
+            if delivery.source is not None and recorded_at is not None:
+                self.pushed_results.recorded(delivery.source, state, recorded_at)
+            if delivery.source == "pushed" and recorded_at is None and (outcome is None or not outcome.result_id):
+                self.pushed_results.ignore(state.task_id, "poll-failure")
+
+    def _dot_remote(self, state: TaskState, executor: Executor, *, send=False, timeout=None):
+        payload = send_payload(state.packet)
+        command = NodeAgentAdapter.for_route(self.execution_route(state)).dot(
+            self.remote_project(state), state.task_id, state.attempt, sha256(payload),
+            payload=payload if send else None,
+        )
+        if timeout is not None:
+            command = replace(command, timeout=timeout)
+        try:
+            outcome = executor.run(command)
+        except (UnavailableError, OSError, subprocess.TimeoutExpired):
+            return "retry", None
+        if outcome.exit_code:
+            return "retry", None
+        try:
+            reply = json.loads(outcome.stdout)
+        except (UnicodeError, ValueError):
+            return "retry", None
+        # An old worker could return text without establishing attribution, or
+        # report "unsent" after inspecting only one page.
+        if not isinstance(reply, dict) or reply.pop("version", None) != DOT_WIRE_VERSION:
+            return "retry", None
+        kind = reply.get("state")
+        if kind in ("sent", "pending", "retry", "unsent", "ambiguous") and set(reply) == {"state"}:
+            return kind, None
+        if kind == "reply" and set(reply) == {"state", "text"} and isinstance(reply["text"], str):
+            try:
+                if len(reply["text"].encode("utf-8")) <= 256 * 1024:
+                    return "reply", reply["text"]
+            except UnicodeEncodeError:
+                pass
+        if kind in ("error", "pending") and set(reply) == {"state", "error"} and reply["error"] in (
+            DOT_PROTOCOL_ERROR, MISSING_LOGIN, DOT_EXPIRED_LOGIN,
+            "Dot недоступен (403)", "Dot недоступен (404)", "Dot недоступен (410)",
+            "сообщение Dot содержит данные входа ChatGPT", "некорректный запрос Dot",
+            DOT_REPOSITORY_CASE, *UNSENT_ERRORS,
+        ):
+            if reply["error"] == DOT_PROTOCOL_ERROR:
+                return "pending", reply["error"]
+            return kind, reply["error"]
+        return "retry", None
+
+    def _persist_dot(self, state, executor, exit_code, text):
+        index = self._next_result_index(state.task_id)
+        result = self.results.persist(
+            task_id=state.task_id, attempt=state.attempt, index=index, lane=state.lane,
+            executor=executor.name, model="", exit_code=exit_code,
+            started_at=state.dot_started_at or now_iso(), finished_at=now_iso(),
+            prompt_sha256=state.packet["prompt_sha256"], stdout=b"", stderr=b"", final=text,
+        )
+        return result, f"result:{index}"
+
+    def _drive_dot(self, state: TaskState, executor: Executor) -> ExecutionOutcome:
+        task_id = state.task_id
+        existing = state.latest_result()
+        if existing is None:
+            self._assert_active_execution(task_id)
+            sent = state.dot_sent_at is not None
+            phase_start = state.dot_sent_at if sent else state.dot_started_at
+            budget = state.packet["dot_wait"] if sent else DOT_SEND_RPC_SECONDS
+            elapsed = (self._clock() - parse_iso(phase_start)).total_seconds()
+            remaining = budget - elapsed
+            if remaining <= 0:
+                kind, message = "timeout", pending_result(state, state.dot_wait_notice)
+            else:
+                # A worker with a journal can recover an uncertain send by
+                # request ID. It will never POST again after a possible write.
+                send = state.dot_sent_at is None and DOT_MODE_FIELD in state.packet
+                kind, message = self._dot_remote(state, executor, send=send,
+                                                 timeout=remaining if send else min(40, remaining))
+                if state.dot_sent_at is None and kind in {"sent", "ambiguous", "reply"}:
+                    self._append(task_id, "dot_sent", {}, "dot:sent")
+                    state = self.task(task_id)
+                notice = wait_notice(kind, message)
+                if kind == "unsent" and not state.dot_sent_at:
+                    kind, message = "error", "Сообщение Dot не отправлено"
+                if kind not in {"reply", "error"} or (kind == "error" and state.dot_sent_at):
+                    if notice and notice != state.dot_wait_notice:
+                        self._append(task_id, "dot_wait_observed", {"notice": notice},
+                                     f"dot:wait:{state.event_count}")
+                    return self._still_running(state, DOT_NOTICES.get(notice, "Ожидание Dot"))
+            code = (DOT_UNSENT if kind == "error" and message in UNSENT_ERRORS
+                    else {"reply": 0, "timeout": DOT_PENDING}.get(kind, 70))
+            existing, key = self._persist_dot(state, executor, code, message or "")
+            self._append(task_id, "run_result_recorded", existing, key)
+        code = existing["exit_code"]
+        if code not in (0, DOT_PENDING):
+            self._fail(task_id, "Не удалось выполнить задачу Dot", stage="dot",
+                       exit_code=code, result_id=existing["result_id"])
+            return ExecutionOutcome(task_id, "failed", existing["result_id"], code, "Dot")
+        self._append(task_id, "task_completed", {
+            "result_id": existing["result_id"], "result_sha": None, "branch": None,
+            "diff_sha256": None, "report_sha256": existing["blobs"]["final"]["sha256"],
+            "exit_code": code, "memory_disclosure": "clean", "receipt_ids": [],
+        }, f"complete:{state.claims}")
+        return ExecutionOutcome(task_id, "completed", existing["result_id"], code, "Dot")
+
+    def reconcile_dot_lookup(self, task_id: str, executor: Executor) -> None:
+        with self.store.run_lock(task_id):
+            state = self.task(task_id)
+            if not lookup_due(state) or not state.dot_lookup_seq:
+                return
+            kind, message = self._dot_remote(state, executor)
+            event, payload, key = "dot_lookup_finished", {}, f"dot:lookup-finish:{state.dot_lookup_seq}"
+            if kind == "reply":
+                payload, key = self._persist_dot(state, executor, 0, message)
+                event = "run_result_recorded"
+            elif kind == "error" and message in UNSENT_ERRORS and not state.dot_sent_at:
+                payload, key = self._persist_dot(state, executor, DOT_UNSENT, message)
+                event = "run_result_recorded"
+            elif notice := wait_notice(kind, message):
+                final = pending_result(state, notice)
+                if sha256_text(final) != state.result["report_sha256"]:
+                    payload, key = self._persist_dot(state, executor, DOT_PENDING, final)
+                    event = "run_result_recorded"
+            with self.ledger.transaction(True) as txn:
+                current = txn.task(task_id)
+                if current.dot_lookup_seq == state.dot_lookup_seq and lookup_due(current):
+                    txn.append(event, task_id, payload, key)
 
     def _drive_with_spools(
         self, state: TaskState, plan: Plan, executor: Executor, memory: MemoryResult,
-        spools: ExitStack, terminal_receipt: bytearray,
+        spools: ExitStack, terminal_receipt: bytearray, delivery: ResultDelivery,
     ) -> ExecutionOutcome:
         lane = state.lane
         started_at = now_iso()
@@ -5346,7 +5910,7 @@ class Engine:
                 build_envelope(state.packet, memory, state.packet_sha256, generation)
                 if state.mode == "implement"
                 else (
-                    build_investigation_packet(state.packet, state.packet_sha256)
+                    investigation_prompt(state)
                     if profile_for(state.packet) in READ_PROFILES
                     else build_review_packet(state.packet, state.packet_sha256)
                 )
@@ -5375,6 +5939,18 @@ class Engine:
                 state.session and state.session.get("adapter") == adapter.name
             )
             accepted = recovering_transfer or bool(state.prompt_accepted)
+            scope = state.packet["scope"]
+            if adapter.provider == "claude" and write:
+                receipt = (state.target_preflight or {}).get("receipt")
+                if error := claude_write_scope_error(state.packet, receipt):
+                    return self._persist_failure(
+                        state, started_at, stdout, stderr, 65, error, executor,
+                    )
+            if adapter.provider == "claude" and write and not scope and not accepted:
+                return self._persist_failure(
+                    state, started_at, stdout, stderr, 65,
+                    CLAUDE_WRITE_SCOPE_REQUIRED, executor,
+                )
             waiting_before_accept = (bound and not accepted
                                      and state.provider_start_detail == PRO_PROVIDER_QUEUE_DETAIL)
             if (not accepted and state.provider_start_errors
@@ -5402,11 +5978,8 @@ class Engine:
             ) -> ExecutionOutcome | None:
                 """Keep an accepted exact Codex alive across an early bad result.
 
-                The legacy aggregate endpoint can expose a partial/stale result
-                before its provider has finished.  A verifier failure is not a
-                licence to terminalise that provider: first ask the endpoint
-                for its exact bound status and retain the attempt only when it
-                proves the same provider is still live.
+                When result verification fails, use the exact bound status
+                to check whether the same provider is still live.
                 """
                 if not accepted:
                     return None
@@ -5493,6 +6066,12 @@ class Engine:
                 )
 
             if not bound:
+                if adapter.provider == "claude":
+                    receipt = (state.target_preflight or {}).get("receipt")
+                    if error := claude_read_scope_error(state.packet, receipt):
+                        return self._persist_failure(
+                            state, started_at, stdout, stderr, 65, error, executor,
+                        )
                 if adapter.host != CODEX_MAC or not write:
                     health = self._run(executor, adapter.health(), stdout, stderr)
                     if health.exit_code != 0:
@@ -5701,6 +6280,7 @@ class Engine:
                             execution_profile=current.packet.get(
                                 "execution_profile", "packet-review"
                             ),
+                            model=current.packet.get("model"),
                             test_policy=current.packet.get("test_policy"),
                         ),
                         "acceptance_lease_id": current.lease["lease_id"],
@@ -5727,12 +6307,19 @@ class Engine:
                             execution_profile=state.packet.get(
                                 "execution_profile", "packet-review"
                             ),
+                            model=state.packet.get("model"),
                             test_policy=state.packet.get("test_policy"),
                         ),
                     stdout,
                     stderr,
                 )
-                cpu_detail = started.stderr.decode("utf-8", "replace").strip()
+                if adapter.provider == "claude":
+                    try:
+                        self._raise_terminal_preflight_refusal(started.exit_code, started.stderr, state.packet)
+                    except AiLinkError as error:
+                        return self._persist_failure(
+                            state, started_at, stdout, stderr, started.exit_code, str(error), executor,
+                        )
                 if started.exit_code == 75 and started.stdout.strip():
                     try:
                         refused = adapter.parse_endpoint_json(started.stdout, "codex capacity")
@@ -5748,14 +6335,6 @@ class Engine:
                             self._capacity_detail({"facts": {"resource_detail": failure.get("reason")}}),
                             capacity_wait=True,
                         )
-                # Rolling compatibility with the earlier CPU-only endpoint.
-                if started.exit_code == 75 and re.fullmatch(
-                    r"Pro CPU busy: load1=[0-9]+\.[0-9]{2}, threshold=16; waiting", cpu_detail
-                ):
-                    return self._defer_provider_start(
-                        state, started_at, stdout, stderr, executor, "prepared",
-                        cpu_detail, capacity_wait=True,
-                    )
                 if started.exit_code == 0 and started.stdout.strip():
                     receipt = None
                     try:
@@ -5789,22 +6368,30 @@ class Engine:
                         else:
                             accepted = True
             # A known pre-accept queue needs only a status poll.
-            fetched = CommandOutcome(69) if waiting_before_accept else self._run_result_frame(
-                executor,
-                adapter.state_or_result(project, state.task_id, attempt, payload_sha256, generation),
-                bytearray(),  # A status frame may carry the acceptance token.
-                stderr,
-                # Capture with the transfer ceiling to support endpoints
-                # that still return aggregate JSON. Apply the smaller
-                # manifest ceiling after identifying the response format.
-                max_bytes=MAX_TRANSFER_BYTES,
-                alternate_frame=None if recovering_transfer else (69, MAX_MANIFEST_BYTES),
-            )
+            pushed = None
+            if self._pushed_result_in_share(state, accepted=accepted):
+                if state.status == "running":
+                    # A start in this same tick may have just made acceptance durable.
+                    result_state = state if state.prompt_accepted else self.task(state.task_id)
+                    if result_state.status == "running" and result_state.prompt_accepted:
+                        pushed = self.pushed_results.open(spools, state.task_id, payload_sha256)
+                delivery.source = "pushed" if pushed is not None else "ssh"
+            if pushed is not None:
+                fetched = CommandOutcome(0, pushed.raw)
+            elif waiting_before_accept:
+                fetched = CommandOutcome(69)
+            else:
+                fetched = self._run_result_frame(
+                    executor,
+                    adapter.state_or_result(project, state.task_id, attempt, payload_sha256, generation),
+                    bytearray(),  # A status frame may carry the acceptance token.
+                    stderr,
+                    # Capture enough to classify an oversized manifest explicitly.
+                    max_bytes=MAX_TRANSFER_BYTES,
+                    alternate_frame=None if recovering_transfer else (69, MAX_MANIFEST_BYTES),
+                )
             if fetched.exit_code == TERMINAL_TRANSFER_BUSY_EXIT:
-                # This is a versioned, retryable transfer-only disposition
-                # from the new endpoint.  In particular it is not an
-                # unsupported-verb signal and must never enter the rolling
-                # aggregate fallback or relaunch the already accepted provider.
+                # An endpoint can report retryable contention while freezing its result.
                 expected_busy_stderr = (
                     TERMINAL_TRANSFER_BUSY_MESSAGE + "\n"
                 ).encode("ascii")
@@ -5826,6 +6413,8 @@ class Engine:
                     if exact_busy
                     else "unverified terminal transfer disposition; retry transfer only",
                 )
+            if _manifest_usage_error(fetched):
+                return self._park_terminal_transfer(state, b"", fetched.exit_code, MANIFEST_USAGE_DETAIL)
             if fetched.exit_code != 0 or not fetched.stdout.strip():
                 if recovering_transfer:
                     return self._park_terminal_transfer(
@@ -5870,6 +6459,23 @@ class Engine:
                         "invalid-binding",
                         "the Codex endpoint returned malformed status evidence "
                         f"({_proof_error_type(error)})",
+                    )
+                if endpoint_state == "write_scope_refused" and adapter.provider == "claude" and write:
+                    try:
+                        self._record_provider_acceptance(
+                            state, adapter, payload_sha256, status_result.stdout,
+                            verify_existing=accepted,
+                        )
+                    except (ConflictError, ControlTransportError):
+                        raise
+                    except _PROOF_SHAPE_ERRORS as error:
+                        return fail_invalid_accepted_status("acceptance-proof", error)
+                    withhold_provider_transport(b"[ai-link] Claude node refused the write scope\n")
+                    return self._persist_failure(
+                        state, started_at, stdout, stderr, 65,
+                        "Claude node refused finalization under the signed write scope. "
+                        "The recovery patch and worktree are preserved on the node.",
+                        executor,
                     )
                 deadline_at: int | None = None
                 start_record = endpoint.get("start")
@@ -5984,14 +6590,41 @@ class Engine:
                             "the remote worktree is preserved for owner salvage",
                             executor,
                         )
-                    if attempts >= 2 and endpoint.get("running") is not True:
+                    # Old workers report claim failures without charging the
+                    # retry budget. On new workers use only the bounded counter
+                    # so prior queue timeouts cannot shorten the retry window.
+                    broken_claim = recovery.get("last_finalizer_admission_error") == 70
+                    failures = recovery.get("finalizer_admission_failures", 0)
+                    legacy_exhausted = (
+                        broken_claim and "finalizer_admission_counted" not in recovery
+                        and isinstance(failures, int) and failures >= 2
+                    )
+                    if (attempts >= 2 or legacy_exhausted) and endpoint.get("running") is not True:
                         return self._persist_failure(
                             state, started_at, stdout, stderr, 70,
+                            FINALIZER_ADMISSION_FAILURE if broken_claim else
                             "the bounded Codex finalizer exhausted two attempts; the remote "
                             "worktree is preserved and no third provider will be started",
                             executor,
                         )
                     if endpoint.get("running") is not True:
+                        if adapter.provider == "claude":
+                            try:
+                                if not scope:
+                                    raise AiLinkError(CLAUDE_WRITE_SCOPE_REQUIRED)
+                                if (recovery.get("changed_paths_complete") is not True
+                                        or type(recovery.get("changed_path_count")) is not int
+                                        or recovery["changed_path_count"] != len(changed)
+                                        or len(changed) > MAX_CHANGED_PATHS):
+                                    raise AiLinkError("Claude recovery lacks complete changed-path evidence.")
+                                if not changed_paths_within_scope(scope, changed):
+                                    raise AiLinkError("Claude recovery paths exceed the authorized scope.")
+                            except AiLinkError as error:
+                                return self._persist_failure(
+                                    state, started_at, stdout, stderr, 65,
+                                    f"{error} The recovery patch and worktree are preserved on the node.",
+                                    executor,
+                                )
                         resumed = self._run(
                             executor,
                             adapter.start(
@@ -6005,12 +6638,28 @@ class Engine:
                                 execution_profile=state.packet.get(
                                     "execution_profile", "packet-review"
                                 ),
+                                model=state.packet.get("model"),
                                 test_policy=state.packet.get("test_policy"),
                             ),
                             stdout,
                             stderr,
                         )
                         if resumed.exit_code != 0:
+                            if adapter.provider == "claude":
+                                try:
+                                    self._raise_terminal_preflight_refusal(
+                                        resumed.exit_code, resumed.stderr, state.packet,
+                                    )
+                                except AiLinkError as error:
+                                    withhold_provider_transport(
+                                        b"[ai-link] verified finalization binding; "
+                                        b"the exact resume was refused\n"
+                                    )
+                                    return self._persist_failure(
+                                        state, started_at, stdout, stderr, resumed.exit_code,
+                                        f"{error}. The recovery patch and worktree are preserved on the node.",
+                                        executor,
+                                    )
                             return self._still_running(
                                 state,
                                 "the preserved Codex work is waiting for its bounded finalizer; "
@@ -6021,15 +6670,9 @@ class Engine:
                         "Codex produced useful uncommitted work; the exact worktree is preserved "
                         "and its bounded finalizer is running",
                     )
-                legacy_usage = (
-                    fetched.exit_code == 64 and not fetched.stdout
-                    and fetched.stderr.startswith(b"ai-link-codex-task: usage: health |")
-                    and b"manifest" not in fetched.stderr
-                )
-                if endpoint_state == "done" and not legacy_usage:
+                if endpoint_state == "done":
                     # Completion can race the first manifest read. Retry once
-                    # now, then use bounded transfer recovery, never aggregate
-                    # fallback or an indefinite running-state poll.
+                    # now before handing off to bounded transfer recovery.
                     fetched = self._run_result_frame(
                         executor,
                         adapter.fetch_manifest(project, state.task_id, attempt, payload_sha256, generation),
@@ -6040,41 +6683,8 @@ class Engine:
                     if fetched.exit_code != 0 or not fetched.stdout.strip():
                         return self._park_terminal_transfer(
                             state, b"", fetched.exit_code,
+                            MANIFEST_USAGE_DETAIL if _manifest_usage_error(fetched) else
                             "completed endpoint manifest is not readable; retry transfer only",
-                        )
-                elif endpoint_state == "done" and legacy_usage:
-                    # An older endpoint does not implement ``manifest``.  Its
-                    # global usage response is EX_USAGE (64). Not-ready
-                    # (69) or transport failure does not prove an old endpoint:
-                    # the result can become ready between manifest and status.
-                    # status remains useful, but only the legacy aggregate
-                    # read contains the terminal bytes.  Fetch it exactly;
-                    # this is reconciliation, never a second start.
-                    try:
-                        fetched = self._run_result_frame(
-                            executor,
-                            adapter.fetch(project, state.task_id, attempt, payload_sha256),
-                            stdout,
-                            stderr,
-                        )
-                    except ConflictError:
-                        raise
-                    except Exception:
-                        withhold_provider_transport(
-                            b"[ai-link] legacy terminal transfer failed before identity "
-                            b"verification; raw transport logs remain on the endpoint\n"
-                        )
-                        return self._park_terminal_transfer(
-                            state,
-                            b"",
-                            fetched.exit_code,
-                            "legacy terminal transfer failed before identity verification",
-                        )
-                    if fetched.exit_code != 0 or not fetched.stdout:
-                        return self._park_terminal_transfer(
-                            state, fetched.stdout, fetched.exit_code,
-                            "legacy terminal result is not readable: "
-                            + _transport_failure_detail(self.effective_target_host(state), fetched),
                         )
                 elif endpoint_state in ("running", "finalizing"):
                     try:
@@ -6103,6 +6713,7 @@ class Engine:
                     return self._still_running(
                         state,
                         "the Codex endpoint accepted the task and its persisted result is not ready yet",
+                        running_poll_succeeded=endpoint_state == "running",
                     )
                 if acceptance_error is not None:
                     return self._defer_provider_start(
@@ -6121,6 +6732,9 @@ class Engine:
                     failure = endpoint.get("start_failure")
                     failure = failure if isinstance(failure, dict) else {}
                     stated = _endpoint_stated_reason(failure)
+                    if failure.get("classification") == "model-catalog":
+                        # Only render the immutable packet binding, never raw endpoint text.
+                        stated += " " + expected_codex_model(profile_for(state.packet), state.packet.get("model"))
                     if failure.get("retryable") is True:
                         cpu_reason = failure.get("reason", "")
                         if isinstance(cpu_reason, str):
@@ -6157,6 +6771,16 @@ class Engine:
                     return self._defer_provider_start(
                         state, started_at, stdout, stderr, executor, "starting",
                         PRO_PROVIDER_QUEUE_DETAIL, capacity_wait=True,
+                    )
+                if (endpoint_state in ("prepared", "absent") and not accepted
+                        and started.transport_wait and not started.process_started
+                        and (self._clock() - parse_iso(self.task(state.task_id).session["started_at"],
+                                                       "session.started_at")).total_seconds()
+                        < PROVIDER_START_PAUSE_SECONDS):
+                    # This start never left the coordinator: the pause belongs
+                    # to the host, so it is not an error of the attempt.
+                    return self._still_running(
+                        state, "the Codex start waits for the shared host transport cooldown"
                     )
                 if endpoint_state in ("prepared", "starting"):
                     return self._defer_provider_start(
@@ -6199,103 +6823,100 @@ class Engine:
                         "execution is absent",
                         executor,
                     )
-            # New endpoints return only a tiny terminal manifest.  Retain the
-            # old aggregate frame only for a rolling endpoint upgrade; once a
-            # manifest is seen every result byte is read through an exact
-            # file/range digest contract instead of the executor's log capture.
-            # Parsing the endpoint control frame is part of transfer handling:
-            # a malformed frame is a durable parked transfer, never an escape
-            # into the generic execution-failure/relaunch path.
+            # A malformed manifest stays in transfer handling so the
+            # provider is never relaunched over incomplete result evidence.
             try:
-                first_frame = parse_terminal_json_frame(
-                    fetched.stdout,
-                    what="codex result manifest",
-                    maximum=MAX_TRANSFER_BYTES,
-                )
-                if "meta" in first_frame:  # old endpoint during rolling upgrade
-                    # The old aggregate protocol is JSON text.  It cannot carry
-                    # opaque patch bytes, so it remains compatibility-only.
-                    payload_json = {
-                        key: (value.encode("utf-8") if isinstance(value, str) else value)
-                        for key, value in first_frame.items()
-                    }
-                else:
-                    if len(fetched.stdout) > MAX_MANIFEST_BYTES:
-                        raise AiLinkError("codex result manifest exceeds its bound")
-                    manifest = TerminalManifest.parse(
-                        fetched.stdout,
-                        task_id=state.task_id,
-                        attempt=attempt,
-                        generation=generation,
-                        packet_sha256=payload_sha256,
+                if len(fetched.stdout) > MAX_MANIFEST_BYTES:
+                    parse_terminal_json_frame(
+                        fetched.stdout, what="codex result manifest", maximum=MAX_TRANSFER_BYTES,
                     )
-                    transferred: dict[str, Any] = {}
-                    for descriptor in manifest.files:
-                        if descriptor.name == "patch" and not write:
-                            if descriptor.bytes:
-                                withhold_provider_transport(b"[ai-link] read-only result unexpectedly carries a patch\n")
-                                return self._persist_failure(
-                                    state, started_at, stdout, stderr, 70,
-                                    "read-only result unexpectedly carries a patch; remote work preserved", executor,
-                                )
-                            continue
-                        fetch = lambda name, offset, length: self._fetch_result_chunk(
-                                executor,
-                                adapter.fetch_chunk(
-                                    project, state.task_id, attempt, payload_sha256,
-                                    generation, name, offset, length,
-                                ),
-                                length,
+                    raise AiLinkError("codex result manifest exceeds its bound")
+                manifest = TerminalManifest.parse(
+                    fetched.stdout,
+                    task_id=state.task_id,
+                    attempt=attempt,
+                    generation=generation,
+                    packet_sha256=payload_sha256,
+                )
+                if pushed is not None:
+                    pushed.validate_layout()
+
+                def fetch(name, offset, length):
+                    if pushed is not None:
+                        return pushed.fetch(name, offset, length)
+                    return self._fetch_result_chunk(
+                        executor,
+                        adapter.fetch_chunk(
+                            project, state.task_id, attempt, payload_sha256,
+                            generation, name, offset, length,
+                        ),
+                        length,
+                    )
+
+                transferred: dict[str, Any] = {}
+                for descriptor in manifest.files:
+                    if descriptor.name == "patch" and not write:
+                        if descriptor.bytes:
+                            withhold_provider_transport(b"[ai-link] read-only result unexpectedly carries a patch\n")
+                            return self._persist_failure(
+                                state, started_at, stdout, stderr, 70,
+                                "read-only result unexpectedly carries a patch; remote work preserved", executor,
                             )
-                        if descriptor.name == "patch" and descriptor.bytes:
-                            spool_dir = secure_dir(self.store.root / "transfer-spool")
-                            require_storage_space(spool_dir, 3 * descriptor.bytes)
-                            spool = spools.enter_context(tempfile.TemporaryFile(dir=spool_dir))
-                            stream_file(descriptor, fetch, spool)
-                            spool.flush()
-                            transferred[descriptor.name] = FileArtifact("result.patch", spool,
-                                                                        descriptor.sha256, descriptor.bytes)
-                        else:
-                            transferred[descriptor.name] = assemble_file(descriptor, fetch)
-                        if descriptor.name == "meta":
-                            # The manifest requires metadata first. Reject a
-                            # wrong identity before downloading a large patch.
-                            try:
-                                early_meta = json.loads(transferred["meta"].decode("utf-8"))
-                                if not isinstance(early_meta, dict):
-                                    raise AiLinkError("terminal metadata is not a JSON object")
-                                adapter.verify_endpoint_identity(
-                                    early_meta, task_id=state.task_id, attempt=attempt,
-                                    payload_sha256=payload_sha256,
-                                    execution_profile=state.packet.get("execution_profile", "packet-review"),
-                                )
-                            except ConflictError:
-                                raise
-                            except _PROOF_SHAPE_ERRORS as error:
-                                withhold_provider_transport(
-                                    b"[ai-link] rejected invalid remote result identity; "
-                                    b"raw transport logs remain on the endpoint\n"
-                                )
-                                return self._persist_failure(
-                                    state, started_at, stdout, stderr, 70,
-                                    "the Codex result identity proof was rejected "
-                                    f"({_proof_error_type(error)})", executor,
-                                )
-                    # ``meta`` is the sole JSON semantic boundary.  Every
-                    # artifact stays byte-exact until its individual consumer.
-                    meta_bytes = transferred["meta"]
-                    meta = json.loads(meta_bytes.decode("utf-8"))
-                    if not isinstance(meta, dict):
-                        raise AiLinkError("terminal metadata is not a JSON object")
-                    payload_json = {"meta": meta, **{
-                        key: value for key, value in transferred.items() if key != "meta"
-                    }}
+                        continue
+                    if descriptor.name == "patch" and descriptor.bytes:
+                        spool_dir = secure_dir(self.store.root / "transfer-spool")
+                        require_storage_space(spool_dir, 3 * descriptor.bytes)
+                        spool = spools.enter_context(tempfile.TemporaryFile(dir=spool_dir))
+                        stream_file(descriptor, fetch, spool)
+                        spool.flush()
+                        transferred[descriptor.name] = FileArtifact("result.patch", spool,
+                                                                    descriptor.sha256, descriptor.bytes)
+                    else:
+                        transferred[descriptor.name] = assemble_file(descriptor, fetch)
+                    if descriptor.name == "meta":
+                        # The manifest requires metadata first. Reject a
+                        # wrong identity before downloading a large patch.
+                        try:
+                            early_meta = json.loads(transferred["meta"].decode("utf-8"))
+                            if not isinstance(early_meta, dict):
+                                raise AiLinkError("terminal metadata is not a JSON object")
+                            adapter.verify_endpoint_identity(
+                                early_meta, task_id=state.task_id, attempt=attempt,
+                                payload_sha256=payload_sha256,
+                                execution_profile=state.packet.get("execution_profile", "packet-review"),
+                                model=state.packet.get("model"),
+                            )
+                        except ConflictError:
+                            raise
+                        except _PROOF_SHAPE_ERRORS as error:
+                            withhold_provider_transport(
+                                b"[ai-link] rejected invalid remote result identity; "
+                                b"raw transport logs remain on the endpoint\n"
+                            )
+                            return self._persist_failure(
+                                state, started_at, stdout, stderr, 70,
+                                "the Codex result identity proof was rejected "
+                                f"({_proof_error_type(error)})", executor,
+                            )
+                # ``meta`` is the sole JSON semantic boundary.  Every
+                # artifact stays byte-exact until its individual consumer.
+                meta_bytes = transferred["meta"]
+                meta = json.loads(meta_bytes.decode("utf-8"))
+                if not isinstance(meta, dict):
+                    raise AiLinkError("terminal metadata is not a JSON object")
+                payload_json = {"meta": meta, **{
+                    key: value for key, value in transferred.items() if key != "meta"
+                }}
             except (ConflictError, ControlTransportError):
                 # A ledger CAS conflict is never malformed provider evidence,
                 # even when it arises from a chunk callback or parser helper.
                 raise
             except Exception as error:
                 spools.close()  # Free partial patch bytes before any ledger write.
+                if pushed is not None:
+                    self.pushed_results.ignore(
+                        state.task_id, str(error) if isinstance(error, PushedResultError) else "transfer-failure",
+                    )
                 if str(error) == "codex result manifest exceeds its bound":
                     withhold_provider_transport(
                         b"[ai-link] rejected oversized Codex terminal manifest; "
@@ -6336,6 +6957,7 @@ class Engine:
                     execution_profile=state.packet.get(
                         "execution_profile", "packet-review"
                     ),
+                    model=state.packet.get("model"),
                 )
             except ConflictError:
                 raise
@@ -6399,6 +7021,8 @@ class Engine:
                 exit_code = 70  # Endpoint failure cannot become read-only success.
             policy_reason = (CODEX_CYBER_POLICY_REASON
                              if final_text.startswith(CODEX_CYBER_POLICY_REASON) else None)
+            if adapter.provider == "claude" and raw_exit_code == CLAUDE_MODEL_UNAVAILABLE:
+                policy_reason = claude_model_refusal(state.packet.get("model", CLAUDE_MODEL))
             if final_bytes and (exit_code != 0 or meta.get("state") == "failed"):
                 # Failure summaries may replace final_text below. Preserve the
                 # identity-verified executor message through the same artifact API.
@@ -6416,14 +7040,16 @@ class Engine:
                             else Artifact(name, patch_bytes))
                 patch_digest = (next(item.sha256 for item in manifest.files if item.name == "patch")
                                 if isinstance(patch_bytes, FileArtifact) else hashlib.sha256(patch_bytes).hexdigest())
-                if exit_code != 0 and policy_reason:
-                    # A refused turn is terminal even if an earlier turn left
-                    # a question/result file. Retain the work for inspection.
+                failure_reason = policy_reason
+                if exit_code == 70 and meta.get("finalizer_admission_error") == 70:
+                    failure_reason = FINALIZER_ADMISSION_FAILURE
+                if exit_code != 0 and failure_reason:
+                    # Keep the work even if the provider left a stale result.
                     if agent_bytes:
                         artifacts.append(Artifact("result.json", agent_bytes))
                     return self._persist_failure(
                         state, started_at, stdout, stderr, exit_code,
-                        policy_reason, executor,
+                        failure_reason, executor,
                         artifacts=[*artifacts, patch_artifact("preserved-work.patch")]
                         if patch_bytes else artifacts,
                     )
@@ -6503,7 +7129,10 @@ class Engine:
                     exit_code = int(parsed["exit_code"])
                 else:
                     try:
-                        adapter.verify_write_result(meta, base_sha=state.packet["base_sha"])
+                        adapter.verify_write_result(
+                            meta, base_sha=state.packet["base_sha"],
+                            scope=state.packet["scope"] if adapter.provider == "claude" else None,
+                        )
                     except ConflictError:
                         raise
                     except AiLinkError as error:
@@ -7032,7 +7661,8 @@ class Engine:
             artifacts=artifacts,
             **provenance,
         )
-        self._append(state.task_id, "run_result_recorded", payload, f"result:{index}")
+        record = self._append(state.task_id, "run_result_recorded", payload, f"result:{index}")
+        delivery.recorded_at = record.get("recorded_at") if isinstance(record, dict) else None
 
         if parsed and parsed["status"] == "question":
             for index, question in enumerate(parsed["questions"]):
@@ -7062,7 +7692,8 @@ class Engine:
                 result_id=payload["result_id"],
             )
             return ExecutionOutcome(
-                state.task_id, "failed", payload["result_id"], exit_code, "the task reported failure"
+                state.task_id, "failed", payload["result_id"], exit_code,
+                "the task reported failure",
             )
 
         report = parsed["report"] if parsed else final_text
@@ -7092,7 +7723,7 @@ class Engine:
         )
         self._ensure_terminal_cleanup_requested(state.task_id)
         return ExecutionOutcome(
-            state.task_id, "completed", payload["result_id"], exit_code, "result persisted"
+            state.task_id, "completed", payload["result_id"], exit_code, "result persisted",
         )
 
     @staticmethod
@@ -7211,7 +7842,8 @@ class Engine:
                         memory_policy=state.packet["memory_policy"],
                         from_lane=state.lane,
                         to_lane=candidate,
-                        lanes=LANES,
+                        lanes=self.submittable_lanes(),
+                        target_kind=self.topology.kind(candidate),
                     )
                     if decision.allowed:
                         txn.append(
@@ -7272,8 +7904,7 @@ class Engine:
         """Run a terminal-result transport with an exact binary stdout path.
 
         The normal executor capture is intentionally capped for diagnostics.
-        A legacy aggregate result can legitimately exceed that bound, so route
-        it through the same pinned FileOutput primitive used by base packs.
+        Use the pinned FileOutput primitive to verify the complete control frame.
         Fake executors retain the in-memory compatibility surface.
         """
         spool = self.store.root / "transfer-spool"
@@ -7378,11 +8009,14 @@ class Engine:
             final=reason,
             artifacts=artifacts,
         )
-        self._append(state.task_id, "run_result_recorded", payload, f"result:{index}")
+        record = self._append(state.task_id, "run_result_recorded", payload, f"result:{index}")
         self._fail(
             state.task_id, reason, stage="execute", exit_code=exit_code, result_id=payload["result_id"]
         )
-        return ExecutionOutcome(state.task_id, "failed", payload["result_id"], exit_code, reason)
+        return ExecutionOutcome(
+            state.task_id, "failed", payload["result_id"], exit_code, reason,
+            recorded_at=record.get("recorded_at") if isinstance(record, dict) else None,
+        )
 
     def _fail(
         self,
@@ -7553,7 +8187,10 @@ class Engine:
     def _next_result_index(self, task_id: str) -> int:
         return len(self.task(task_id).results) + 1
 
-    def _append(self, task_id: str, event: str, payload: dict[str, Any], key: str) -> None:
+    def _append(
+        self, task_id: str, event: str, payload: dict[str, Any], key: str,
+        *, generation: tuple[str, str] | None = None,
+    ) -> dict[str, Any] | None:
         with self.ledger.transaction(True) as txn:
             # Three total attempts absorb two consecutive heartbeat wins under
             # load.  Every retry independently proves the exact task-local
@@ -7562,9 +8199,9 @@ class Engine:
             for attempt in range(3):
                 before = txn.task(task_id)
                 if event in _EXECUTOR_EVENTS:
-                    self._validate_execution_state(before)
+                    self._validate_execution_state(before, generation=generation)
                 try:
-                    txn.append(event, task_id, payload, key)
+                    record = txn.append(event, task_id, payload, key)
                     break
                 except ConflictError as error:
                     # Never apply the exception to a renewal itself (its stale
@@ -7582,6 +8219,7 @@ class Engine:
                         raise
                     self._validate_execution_state(txn.task(task_id))
             self._record_child_completion_in_transaction(txn, txn.task(task_id))
+            return record
 
     def _assert_active_execution(self, task_id: str) -> None:
         """Fence filesystem result writes before they happen."""
@@ -7618,7 +8256,7 @@ class Engine:
     ) -> MemoryResult:
         if (
             state.packet["memory_policy"] == "project_readonly"
-            and self.effective_target_agent(state) == "claude"
+            and self.topology.kind(state.lane).coordinator_checkout()
         ):
             target_host = self.effective_target_host(state)
             checkout = self.registry.memory_checkout(state.repo, target_host)
@@ -7635,7 +8273,7 @@ class Engine:
         if (
             self.memory_boundary
             and state.packet["memory_policy"] == "project_readonly"
-            and self.effective_target_agent(state) == "claude"
+            and self.topology.kind(state.lane).coordinator_checkout()
             and self.effective_target_host(state) == COORDINATOR
         ):
             if executor is None:
@@ -7745,6 +8383,8 @@ class Engine:
         )
 
     def _drift(self, state: TaskState) -> str | None:
+        if state.mode == "dot":
+            return None
         packet = state.packet
         if self._requires_target_preflight(state):
             try:
@@ -7800,6 +8440,8 @@ class Engine:
         return None
 
     def _requires_target_preflight(self, state: TaskState) -> bool:
+        if state.mode == "dot":
+            return False
         # Inherited submissions carry the authenticated transport principal in
         # the immutable packet.  A legacy local preflight may have run on the
         # target checkout for convenience; that cannot erase the cross-host
@@ -7814,7 +8456,7 @@ class Engine:
         inherited_cross_host = bool(state.packet.get("delegation_authority")) and source_host != target
         preflight_host = str((state.preflight or {}).get("host") or "")
         return remote_provider or (
-            self.effective_target_agent(state) in {"claude", "grok"}
+            self._agent_boundary(state.lane)
             and (inherited_cross_host or preflight_host != target)
         )
 
@@ -7879,6 +8521,8 @@ class Engine:
             raise AiLinkError("target receipt ok must be boolean")
         if not isinstance(receipt.get("host"), str) or not receipt["host"]:
             raise AiLinkError("target receipt has no host identity")
+        if named_linux_base_target(state) and receipt["host"] != self.effective_target_host(state):
+            raise ConflictError("target receipt names a different Linux node")
         endpoint_sha = receipt.get("endpoint_sha256")
         if not isinstance(endpoint_sha, str) or len(endpoint_sha) != 64 or any(
             character not in "0123456789abcdef" for character in endpoint_sha
@@ -7890,6 +8534,10 @@ class Engine:
             # A slow endpoint or mild clock skew is not "this host is unsupported".
             # Fail the receipt for this tick so the scheduler retries preflight.
             raise UnavailableError("target receipt is stale or has an invalid future timestamp")
+        if receipt["ok"]:
+            profile_error = profile_receipt_error(state.packet, receipt)
+            if profile_error:
+                raise ConflictError(profile_error)
         if self._remote_codex(state.lane):
             if receipt.get("project") != self.remote_project(state):
                 raise ConflictError(f"target receipt names a different {CODEX_MAC_LABEL} project")
@@ -7934,22 +8582,39 @@ class Engine:
                     raise AiLinkError(
                         f"Codex {CODEX_MAC_LABEL} does not advertise Spark apply endpoint support"
                     )
-            elif state.packet.get("execution_profile") in {"investigate-readonly", ASTRA_INVESTIGATE, ASTRA_APPLY, *MODEL_PROFILES}:
+            elif state.packet.get("execution_profile") in {"investigate-readonly", ASTRA_INVESTIGATE, ASTRA_APPLY, *SELECTABLE_PROFILES}:
                 profile = state.packet.get("execution_profile")
                 if receipt.get("execution_profile") != profile:
                     raise ConflictError(
                         "target receipt execution profile differs from the task binding"
                     )
-                feature = astra_feature(profile) or (
-                    "model_selection" if profile in MODEL_PROFILES else "investigate_readonly"
+                model = state.packet.get("model") if self.effective_target_agent(state) == "codex" else None
+                feature = astra_feature(profile, model) or (
+                    "model_selection" if profile in SELECTABLE_PROFILES else "investigate_readonly"
                 )
                 if not isinstance(features, dict) or features.get(feature) != 1:
                     raise AiLinkError(
                         f"Codex {CODEX_MAC_LABEL} does not advertise {profile} endpoint support"
                     )
             profile = state.packet.get("execution_profile", "packet-review")
-            expected_model = expected_codex_model(profile)
-            if profile in {SPARK_EXECUTION_PROFILE, ASTRA_EXECUTION_PROFILE, ASTRA_APPLY, *MODEL_PROFILES}:
+            is_claude = self.effective_target_agent(state) == "claude"
+            if any(field in receipt for field in ("login_profile", "login_user", "login_uid")):
+                if (not is_claude or receipt.get("login_profile") != "share-login"
+                        or not isinstance(receipt.get("login_user"), str)
+                        or not LOGIN_RE.fullmatch(receipt["login_user"])
+                        or receipt["login_user"] in ("ai-link-claude", "root")
+                        or type(receipt.get("login_uid")) is not int or receipt["login_uid"] <= 0):
+                    raise ConflictError("target receipt has an invalid shared Claude login identity")
+            model = state.packet.get("model")
+            expected_model = (model or CLAUDE_MODEL) if is_claude else expected_codex_model(profile, model)
+            if is_claude and expected_model != CLAUDE_MODEL and not supports_claude_models(receipt):
+                raise AiLinkError(CLAUDE_MODEL_UPGRADE)
+            if is_claude and receipt["ok"] and (
+                error := (claude_write_scope_error(state.packet, receipt)
+                          or claude_read_scope_error(state.packet, receipt))
+            ):
+                raise AiLinkError(error)
+            if is_claude or profile in {SPARK_EXECUTION_PROFILE, ASTRA_EXECUTION_PROFILE, ASTRA_APPLY, *SELECTABLE_PROFILES}:
                 if receipt.get("model") != expected_model:
                     raise ConflictError("target receipt fixed model differs from the task binding")
             elif receipt.get("model") is not None and receipt.get("model") != expected_model:
@@ -7963,6 +8628,8 @@ class Engine:
             "mode", "scope_sha256", "repo_identity", "host", "endpoint_sha256",
             "project", "branch", "worktree",
             "features", "execution_profile", "model",
+            "node_execution_profile", "node_execution_profile_sha256",
+            "login_profile", "login_user", "login_uid",
         )
         return {field: receipt[field] for field in fields if field in receipt}
 
@@ -8019,8 +8686,25 @@ class Engine:
         return " ".join(detail.split())[:4096]
 
     @staticmethod
-    def _raise_terminal_preflight_refusal(exit_code: int, stderr: bytes) -> None:
+    def _raise_terminal_preflight_refusal(exit_code: int, stderr: bytes, packet: dict | None = None) -> None:
         detail = stderr.decode("utf-8", "replace")
+        packet = packet or {}
+        if packet.get("target_agent") == "claude" and exit_code == 65:
+            model = packet.get("model", CLAUDE_MODEL)
+            refusal = f"Claude model {model} is not allowed by the node capability declaration"
+            if refusal in detail:
+                raise AiLinkError(refusal)
+            if model != CLAUDE_MODEL and "malformed remote capability claims" in detail:
+                raise AiLinkError(CLAUDE_MODEL_UPGRADE)
+        name = packet.get("node_execution_profile")
+        if name and exit_code == 65:
+            if "malformed remote capability claims" in detail:
+                raise AiLinkError("узел не поддерживает профили исполнения")
+            for refusal in (f"execution profile {name} exceeds the node capability declaration",
+                            f"installed endpoint cannot enforce node execution profile {name}",
+                            "node execution profile refused at preflight"):
+                if refusal in detail:
+                    raise AiLinkError(refusal)
         exact = "the remote capability operands differ from authoritative state"
         field_diff = "the remote capability " in detail and " differs from authoritative state" in detail
         if (exit_code in {64, 65} and "unknown Codex execution profile" in detail) or exact in detail or field_diff:
@@ -8082,7 +8766,7 @@ class Engine:
 
         topology = self.topology.live()
         snapshot = states if states is not None else self.snapshot()
-        return topology.placement(lane, in_flight_by_node(snapshot.values(), lane))
+        return topology.placement(lane, in_flight_by_node(snapshot.values(), lane, topology=topology))
 
     def _gate(self, txn: Transaction, lane: str) -> ResourceGate:
         if self.gate_override is not None:

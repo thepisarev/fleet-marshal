@@ -67,6 +67,7 @@ def profile_source(repo: Path, relative: Path) -> Path:
 
 # Load the shared policy from this installer's source tree.
 _source_package = source_package(Path(__file__).resolve().parents[1])
+run_trusted_git = runpy.run_path(str(_source_package / "host_git.py"))["run_trusted_git"]
 trusted_shared_parent = runpy.run_path(str(_source_package / "install_trust.py"))["trusted_shared_parent"]
 expire_managed_reservations = runpy.run_path(str(_source_package / "codex_records.py"))["expire_managed_reservations"]
 
@@ -1971,8 +1972,8 @@ def validate_managed_socket_tree(
 def install_source_identity(arguments):
     repo = Path(arguments.repo_root)
     def git(*args):
-        return subprocess.check_output(['git', '--no-replace-objects', '-C', str(repo), *args],
-            stderr=subprocess.DEVNULL, text=True, timeout=15).strip()
+        return run_trusted_git(repo, *args, capture_output=True, check=True,
+                            text=True, timeout=15).stdout.strip()
     try:
         commit = git('rev-parse', 'HEAD')
         tree = git('rev-parse', commit + '^{tree}')
@@ -2010,10 +2011,11 @@ class ReleaseSources:
         if identity["source_dirty"] is not False or not identity["source_tree"]:
             return
         try:
-            listing = subprocess.check_output([
-                "git", "--no-replace-objects", "-C", str(repo), "ls-tree", "-rz",
-                identity["source_tree"], "--", "ops/ai-link", "ops/marshal", str(worker_source_dir),
-            ], timeout=15)
+            listing = run_trusted_git(
+                repo, "ls-tree", "-rz", identity["source_tree"], "--",
+                "ops/ai-link", "ops/marshal", str(worker_source_dir),
+                capture_output=True, check=True, timeout=15,
+            ).stdout
         except (OSError, subprocess.SubprocessError) as error:
             raise Refusal("cannot read the pinned Git source tree") from error
         self.blobs = {}

@@ -20,13 +20,19 @@ import json
 import re
 from typing import Any
 
+from ..host_git import NAMED_LINUX_IMPORT_RECEIVE_TIMEOUT, PRO_IMPORT_TIMEOUT
 from ..base_import import MAX_IMPORT_BYTES
 from ..core_profile import CODEX_MAC
-from ..delegation import MAC_CODEX
+from ..delegation import MAC_CODEX, changed_paths_within_scope
 from ..errors import AiLinkError
 from ..events import TARGETED_TEST_POLICY
-from ..investigator import MODEL_PROFILES, PROFILES, READ_PROFILES, WRITE_PROFILES
-from ..execution_routes import LEGACY_ENDPOINTS, assert_servable, transport_for
+from ..investigator import (
+    CODEX_PROFILES, LEGACY_MODELS, PROFILES, READ_PROFILES, WRITE_PROFILES,
+    is_astra, validate_model,
+)
+from ..execution_routes import LEGACY_ENDPOINTS, assert_servable, node_protocol, transport_for
+from ..lanes import lane_for
+from ..node_contract import CLAUDE_MODEL, CLAUDE_PROFILES, valid_claude_model
 from ..resultfile import MAX_CHANGED_PATHS
 from ..result_transfer import MAX_CHUNK_BYTES, MAX_MANIFEST_BYTES
 from ..util import SHA_RE, TASK_ID_RE, canonical_json, hash_object
@@ -52,6 +58,8 @@ REMOTE_ALLOWED = frozenset(
         "chunk",
         "cancel",
         "cleanup",
+        "dot-send",
+        "dot-poll",
     }
 )
 REMOTE_FORBIDDEN = frozenset({"exec", "shell", "run", "ssh", "scp", "rsync"})
@@ -75,38 +83,61 @@ INVESTIGATE_EXECUTION_PROFILE = "investigate-readonly"
 ASTRA_EXECUTION_PROFILE = "astra-investigate-v1"
 ASTRA_APPLY_PROFILE = "astra-apply-v1"
 SPARK_MODEL_RECEIPT = "gpt-5.3-codex-spark"
-ASTRA_MODEL_RECEIPT = "gpt-6-astra"
-ASTRA_MODELS = frozenset({ASTRA_MODEL_RECEIPT, "gpt-6.2-astra"})
+ASTRA_MODEL_RECEIPT = LEGACY_MODELS[ASTRA_EXECUTION_PROFILE]
+# Compatibility export for consumers inspecting the pinned legacy profiles.
+ASTRA_MODELS = frozenset(m for m in LEGACY_MODELS.values() if is_astra(m))
+EXACT_MODEL_PROFILES = frozenset({SPARK_EXECUTION_PROFILE, *LEGACY_MODELS, *CODEX_PROFILES})
 SOL_MODEL_RECEIPT = "gpt-5.6-sol"
 
 
-def expected_model(execution_profile: str) -> str:
-    return {
-        SPARK_EXECUTION_PROFILE: SPARK_MODEL_RECEIPT,
-        ASTRA_EXECUTION_PROFILE: ASTRA_MODEL_RECEIPT,
-        ASTRA_APPLY_PROFILE: ASTRA_MODEL_RECEIPT,
-        **MODEL_PROFILES,
-    }.get(execution_profile, SOL_MODEL_RECEIPT)
+def profile_operands(execution_profile: str, model: str | None, provider: str = "codex") -> list[str]:
+    """Keep legacy argv byte-identical and bind exact IDs on generic profiles."""
+    if execution_profile not in PROFILES:
+        raise AiLinkError("unsupported Codex execution profile")
+    if provider == "claude":
+        if execution_profile not in CLAUDE_PROFILES or (model is not None and not valid_claude_model(model)):
+            raise AiLinkError("Codex model selectors cannot be used on Claude lanes")
+        # The exact Claude model is a signed claim. Opus keeps the legacy wire format.
+        return [] if execution_profile == "packet-review" else [execution_profile]
+    if valid_claude_model(model):
+        raise AiLinkError("Claude model selectors require a Claude node lane")
+    validate_model(execution_profile, model)
+    if model is not None:
+        return [execution_profile, model]
+    return [] if execution_profile == "packet-review" else [execution_profile]
 
 
-def astra_feature(execution_profile: str) -> str | None:
-    """Both fixed Astra generations require their role-specific endpoint gate."""
-    if expected_model(execution_profile) not in ASTRA_MODELS:
+def expected_model(execution_profile: str, model: str | None = None) -> str:
+    validate_model(execution_profile, model)
+    if model is not None:
+        return model
+    if execution_profile == SPARK_EXECUTION_PROFILE:
+        return SPARK_MODEL_RECEIPT
+    return LEGACY_MODELS.get(execution_profile, SOL_MODEL_RECEIPT)
+
+
+def astra_feature(execution_profile: str, model: str | None = None) -> str | None:
+    """All Astra generations require their role-specific endpoint gate."""
+    if not is_astra(expected_model(execution_profile, model)):
         return None
     return "astra_apply" if execution_profile in WRITE_PROFILES else "astra_investigate"
 
 
-def _verify_model(receipt: dict[str, Any], execution_profile: str, noun: str) -> None:
+def _verify_model(
+    receipt: dict[str, Any], execution_profile: str, noun: str,
+    provider: str = "codex", model: str | None = None,
+) -> None:
     actual = receipt.get("model")
-    expected = expected_model(execution_profile)
-    if execution_profile in {SPARK_EXECUTION_PROFILE, ASTRA_EXECUTION_PROFILE, ASTRA_APPLY_PROFILE, *MODEL_PROFILES}:
-        if actual != expected:
-            raise AiLinkError(f"the Codex {noun} returned a different fixed model")
-    elif actual is not None and actual != expected:
+    if provider == "claude":
+        if execution_profile not in CLAUDE_PROFILES or actual != (model or CLAUDE_MODEL):
+            raise AiLinkError(f"the Claude {noun} returned a different model")
+        return
+    expected = expected_model(execution_profile, model)
+    if (execution_profile in EXACT_MODEL_PROFILES or actual is not None) and actual != expected:
         raise AiLinkError(f"the Codex {noun} returned a different fixed model")
 
 
-class CodexProAdapter:
+class NodeAgentAdapter:
     """Bind each adapter instance to an installed Codex endpoint.
 
     The endpoint from the claim selects the root-owned gate in
@@ -117,13 +148,20 @@ class CodexProAdapter:
     name = "heavy-codex"
     lane = MAC_CODEX
 
-    def __init__(self, endpoint: str = LEGACY_CODEX_ENDPOINT) -> None:
+    def __init__(self, provider: str, endpoint: str, mode: str | None = None) -> None:
         record = assert_servable(transport_for(endpoint))
-        if record.target_agent != "codex":
+        if (record.target_agent != provider or record.transport != "ssh"
+                or not node_protocol(provider, record.protocol)):
             raise AiLinkError(
-                f"endpoint {endpoint!r} reaches {record.target_agent}, not Codex; "
-                "an adapter never speaks to a provider it was not built for"
+                f"endpoint {endpoint!r} reaches {record.target_agent} with protocol "
+                f"{record.protocol!r}; no node adapter for requested provider {provider!r}"
             )
+        if not record.modes or mode is not None and mode not in record.modes:
+            raise AiLinkError(f"endpoint {endpoint!r} does not serve mode {mode!r}")
+        self.provider = provider
+        if provider != "codex":
+            self.name = provider
+            self.lane = lane_for(provider, record.host_token)
         self.endpoint = record.endpoint
         #: The legacy host word, still carried because the signed capability and
         #: the far-side verifier bind it.  It is derived from the endpoint, never
@@ -133,9 +171,11 @@ class CodexProAdapter:
         self.transport = record
 
     @classmethod
-    def for_route(cls, route) -> "CodexProAdapter":
+    def for_route(cls, route, mode: str | None = None) -> "NodeAgentAdapter":
         """Build the adapter the authority's route binding names."""
-        return cls(route.endpoint)
+        if route.target_agent == "codex":
+            return CodexProAdapter(route.endpoint, mode=mode)
+        return cls(route.target_agent, route.endpoint, mode)
 
     # -- read-only quick path ---------------------------------------------
 
@@ -168,7 +208,7 @@ class CodexProAdapter:
     def health(self) -> Command:
         return build_command(
             "codex-health",
-            [REMOTE_BIN, "codex", self.endpoint, "health"],
+            [REMOTE_BIN, self.provider, self.endpoint, "health"],
             verb="health",
             allowlist=REMOTE_ALLOWED,
             forbidden=REMOTE_FORBIDDEN,
@@ -192,7 +232,7 @@ class CodexProAdapter:
             "codex-prepare",
             [
                 REMOTE_BIN,
-                "codex",
+                self.provider,
                 self.endpoint,
                 "prepare",
                 project,
@@ -219,6 +259,7 @@ class CodexProAdapter:
         scope_sha256: str,
         repo_identity: str,
         execution_profile: str = "packet-review",
+        model: str | None = None,
     ) -> Command:
         """Read-only proof that the exact Pro target can accept this attempt."""
         self._check(project, task_id, attempt, payload_sha256)
@@ -230,18 +271,11 @@ class CodexProAdapter:
             raise AiLinkError("scope sha must be 64 lowercase hex characters")
         if not re.fullmatch(r"github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_identity):
             raise AiLinkError("repository identity is not canonical")
-        if execution_profile not in PROFILES:
-            raise AiLinkError("unsupported Codex execution profile")
-        profile_operands = (
-            [execution_profile]
-            if execution_profile != "packet-review"
-            else []
-        )
         return build_command(
             "codex-target-preflight",
             [
                 REMOTE_BIN,
-                "codex",
+                self.provider,
                 self.endpoint,
                 "preflight",
                 project,
@@ -252,7 +286,7 @@ class CodexProAdapter:
                 mode,
                 scope_sha256,
                 repo_identity,
-                *profile_operands,
+                *profile_operands(execution_profile, model, self.provider),
             ],
             verb="preflight",
             allowlist=REMOTE_ALLOWED,
@@ -289,7 +323,7 @@ class CodexProAdapter:
             "codex-import-base",
             [
                 REMOTE_BIN,
-                "codex",
+                self.provider,
                 self.endpoint,
                 "import-base",
                 project,
@@ -306,7 +340,8 @@ class CodexProAdapter:
             allowlist=REMOTE_ALLOWED,
             forbidden=REMOTE_FORBIDDEN,
             stdin_file=pack,
-            timeout=1800,
+            timeout=(PRO_IMPORT_TIMEOUT + 120 if "codex-darwin" in self.transport.profiles
+                     else NAMED_LINUX_IMPORT_RECEIVE_TIMEOUT),
             allow_nonzero=True,
         )
 
@@ -329,7 +364,7 @@ class CodexProAdapter:
         return build_command(
             "codex-export-base",
             [
-                REMOTE_BIN, "codex", LEGACY_CODEX_ENDPOINT, "export-base",
+                REMOTE_BIN, self.provider, self.endpoint, "export-base",
                 project, task_id, str(attempt), packet_sha256,
                 base_sha.lower(), repo_identity,
             ],
@@ -368,7 +403,7 @@ class CodexProAdapter:
             "codex-restore",
             [
                 REMOTE_BIN,
-                "codex",
+                self.provider,
                 self.endpoint,
                 "restore",
                 project,
@@ -398,6 +433,7 @@ class CodexProAdapter:
         base_sha: str | None = None,
         agent_capability: bytes | None = None,
         execution_profile: str = "packet-review",
+        model: str | None = None,
         test_policy: str | None = None,
     ) -> Command:
         self._check(project, task_id, attempt, payload_sha256)
@@ -417,7 +453,7 @@ class CodexProAdapter:
             raise AiLinkError("payload sha does not match the Codex packet bytes")
         argv = [
             REMOTE_BIN,
-            "codex",
+            self.provider,
             self.endpoint,
             "start",
             project,
@@ -431,16 +467,11 @@ class CodexProAdapter:
             if not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha):
                 raise AiLinkError("read-only Codex start needs the exact base commit")
             argv += ["--read-only-base", base_sha]
-        if execution_profile in WRITE_PROFILES:
-            if not write:
-                raise AiLinkError("apply profile requires a writing Codex start")
-            argv.append(execution_profile)
-        elif execution_profile in READ_PROFILES:
-            if write:
-                raise AiLinkError(f"{execution_profile} requires a read-only Codex start")
-            argv.append(execution_profile)
-        elif execution_profile != "packet-review":
-            raise AiLinkError("unsupported Codex execution profile")
+        if execution_profile in WRITE_PROFILES and not write:
+            raise AiLinkError("apply profile requires a writing Codex start")
+        if execution_profile in READ_PROFILES and write:
+            raise AiLinkError(f"{execution_profile} requires a read-only Codex start")
+        argv.extend(profile_operands(execution_profile, model, self.provider))
         return build_command(
             "codex-start",
             argv,
@@ -488,16 +519,14 @@ class CodexProAdapter:
             }
         )
 
-    def fetch(
-        self, project: str, task_id: str, attempt: int, payload_sha256: str,
-    ) -> Command:
-        """Legacy aggregate fetch retained for rolling endpoint compatibility."""
-        self._check(project, task_id, attempt, payload_sha256)
+    def dot(self, project, task_id, attempt, digest, *, payload=None) -> Command:
+        self._check(project, task_id, attempt, digest)
+        verb = "dot-poll" if payload is None else "dot-send"
         return build_command(
-            "codex-get",
-            [REMOTE_BIN, "codex", self.endpoint, "get", project, task_id, str(attempt), payload_sha256],
-            verb="get", allowlist=REMOTE_ALLOWED, forbidden=REMOTE_FORBIDDEN,
-            timeout=300, allow_nonzero=True,
+            verb, [REMOTE_BIN, self.provider, self.endpoint, verb,
+                   project, task_id, str(attempt), digest],
+            verb=verb, allowlist=REMOTE_ALLOWED, forbidden=REMOTE_FORBIDDEN,
+            stdin=payload, timeout=40, allow_nonzero=True,
         )
 
     def fetch_manifest(
@@ -511,7 +540,7 @@ class CodexProAdapter:
         return build_command(
             "codex-get",
             [
-                REMOTE_BIN, "codex", self.endpoint, "manifest", project, task_id,
+                REMOTE_BIN, self.provider, self.endpoint, "manifest", project, task_id,
                 str(attempt), payload_sha256, str(generation),
             ],
             verb="manifest",
@@ -553,7 +582,7 @@ class CodexProAdapter:
             raise AiLinkError("result chunk range is outside its bound")
         return build_command(
             "codex-result-chunk",
-            [REMOTE_BIN, "codex", self.endpoint, "chunk", project, task_id, str(attempt),
+            [REMOTE_BIN, self.provider, self.endpoint, "chunk", project, task_id, str(attempt),
              payload_sha256, str(generation), name, str(offset), str(length)],
             verb="chunk", allowlist=REMOTE_ALLOWED, forbidden=REMOTE_FORBIDDEN,
             timeout=300, allow_nonzero=True,
@@ -567,7 +596,7 @@ class CodexProAdapter:
         return build_command(
             "codex-status",
             [
-                REMOTE_BIN, "codex", self.endpoint, "status", project, task_id,
+                REMOTE_BIN, self.provider, self.endpoint, "status", project, task_id,
                 str(attempt), payload_sha256,
             ],
             verb="status",
@@ -584,7 +613,7 @@ class CodexProAdapter:
         return build_command(
             "codex-cancel",
             [
-                REMOTE_BIN, "codex", self.endpoint, "cancel", project, task_id,
+                REMOTE_BIN, self.provider, self.endpoint, "cancel", project, task_id,
                 str(attempt), payload_sha256,
             ],
             verb="cancel",
@@ -602,7 +631,7 @@ class CodexProAdapter:
         return build_command(
             "codex-cleanup",
             [
-                REMOTE_BIN, "codex", self.endpoint, "cleanup", project, task_id,
+                REMOTE_BIN, self.provider, self.endpoint, "cleanup", project, task_id,
                 str(attempt), payload_sha256,
             ],
             verb="cleanup",
@@ -624,18 +653,18 @@ class CodexProAdapter:
             raise AiLinkError(f"{what} did not return a JSON object")
         return value
 
-    @classmethod
     def verify_endpoint_identity(
-        cls,
+        self,
         meta: dict[str, Any],
         *,
         task_id: str,
         attempt: int,
         payload_sha256: str,
         execution_profile: str = "packet-review",
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Bind a fetched result to the exact accepted remote execution."""
-        cls._check("identity-check", task_id, attempt, payload_sha256)
+        self._check("identity-check", task_id, attempt, payload_sha256)
         if meta.get("task_id") != task_id:
             raise AiLinkError("the Codex endpoint returned a different task id")
         if meta.get("attempt") != attempt:
@@ -648,7 +677,7 @@ class CodexProAdapter:
         if execution_profile != "packet-review":
             if meta.get("execution_profile") != execution_profile:
                 raise AiLinkError("the Codex endpoint returned a different execution profile")
-        _verify_model(meta, execution_profile, "endpoint")
+        _verify_model(meta, execution_profile, "endpoint", self.provider, model)
         return meta
 
     def verify_acceptance_document(
@@ -663,6 +692,7 @@ class CodexProAdapter:
         plan_sha256: str,
         lease: dict[str, Any] | None,
         execution_profile: str = "packet-review",
+        model: str | None = None,
         test_policy: str | None = None,
     ) -> dict[str, Any]:
         """Prove that an endpoint answer belongs to this exact execution.
@@ -695,7 +725,7 @@ class CodexProAdapter:
         if execution_profile != "packet-review":
             if receipt.get("execution_profile") != execution_profile:
                 raise AiLinkError("the Codex acceptance returned a different execution profile")
-        _verify_model(receipt, execution_profile, "acceptance")
+        _verify_model(receipt, execution_profile, "acceptance", self.provider, model)
         token = receipt.get("acceptance_token")
         if not isinstance(token, str) or not PAYLOAD_SHA_RE.fullmatch(token):
             raise AiLinkError("the Codex acceptance has no valid endpoint token")
@@ -727,6 +757,7 @@ class CodexProAdapter:
             mode=mode,
             execution_binding=actual_binding,
             execution_profile=execution_profile,
+            model=model,
             test_policy=test_policy,
         )
         if receipt.get("plan_sha256") != actual_plan_sha256:
@@ -745,6 +776,7 @@ class CodexProAdapter:
         mode: str,
         execution_binding: dict[str, Any],
         execution_profile: str = "packet-review",
+        model: str | None = None,
         test_policy: str | None = None,
     ) -> str:
         """Hash the exact endpoint plan before the remote boundary is crossed."""
@@ -752,7 +784,7 @@ class CodexProAdapter:
             field: execution_binding.get(field) for field in ACCEPTANCE_BINDING_FIELDS
         }
         plan = {
-            "provider": "codex",
+            "provider": execution_binding.get("target_agent") or "codex",
             "project": project,
             "task_id": task_id,
             "attempt": attempt,
@@ -762,14 +794,19 @@ class CodexProAdapter:
         }
         if execution_profile != "packet-review":
             plan["execution_profile"] = execution_profile
-        if execution_profile in {SPARK_EXECUTION_PROFILE, ASTRA_EXECUTION_PROFILE, ASTRA_APPLY_PROFILE, *MODEL_PROFILES}:
-            plan["model"] = expected_model(execution_profile)
+        if plan["provider"] == "claude":
+            if model not in (None, CLAUDE_MODEL):
+                plan["model"] = model
+        elif execution_profile in EXACT_MODEL_PROFILES or model is not None:
+            plan["model"] = expected_model(execution_profile, model)
         if test_policy is not None:
             plan["test_policy"] = test_policy
         return hash_object(plan)
 
     @classmethod
-    def verify_write_result(cls, meta: dict[str, Any], *, base_sha: str) -> dict[str, Any]:
+    def verify_write_result(
+        cls, meta: dict[str, Any], *, base_sha: str, scope: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Refuse a writing result the endpoint could not vouch for."""
         if meta.get("mode") != "write":
             raise AiLinkError("expected a writing result from the Codex endpoint")
@@ -813,6 +850,8 @@ class CodexProAdapter:
             or meta.get("changed_path_count") != len(changed)
         ):
             raise AiLinkError("the endpoint returned no bounded changed-path evidence")
+        if scope is not None and not changed_paths_within_scope(scope, changed):
+            raise AiLinkError("the returned commit escapes the approved scope")
         diff_sha = meta.get("diff_sha256")
         if not isinstance(diff_sha, str) or not PAYLOAD_SHA_RE.fullmatch(diff_sha):
             raise AiLinkError("the endpoint returned no exact patch digest")
@@ -839,9 +878,12 @@ class CodexProAdapter:
         durable: bool = True,
         attempt: int = 1,
         execution_profile: str = "packet-review",
+        model: str | None = None,
         test_policy: str | None = None,
     ) -> Plan:
         if mode in ("ask", "review") and not durable:
+            if self.provider != "codex":
+                raise AiLinkError("this node agent requires the durable endpoint")
             return Plan(
                 adapter=self.name,
                 lane=self.lane,
@@ -874,6 +916,7 @@ class CodexProAdapter:
                 write=write,
                 base_sha=base_sha,
                 execution_profile=execution_profile,
+                model=model,
                 test_policy=test_policy,
             )
         )
@@ -902,3 +945,16 @@ class CodexProAdapter:
             raise AiLinkError(f"unsafe attempt: {attempt!r}")
         if not PAYLOAD_SHA_RE.fullmatch(payload_sha256):
             raise AiLinkError(f"unsafe payload sha: {payload_sha256!r}")
+
+
+class CodexProAdapter(NodeAgentAdapter):
+    """The historical Codex entry point, including its default Mac endpoint."""
+
+    def __init__(self, endpoint: str = LEGACY_CODEX_ENDPOINT, *, mode: str | None = None) -> None:
+        super().__init__("codex", endpoint, mode)
+
+    @classmethod
+    def for_route(cls, route) -> "CodexProAdapter":
+        if route.target_agent != "codex":
+            raise AiLinkError("Codex adapter requires a Codex route")
+        return cls(route.endpoint)

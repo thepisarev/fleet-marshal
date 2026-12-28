@@ -3,7 +3,20 @@ import json
 import os
 import re
 import stat
+import sys
+from importlib import import_module
 from pathlib import Path
+
+PACKAGE_NAME = "fleet_marshal"
+for package_root in (Path(__file__).resolve().parents[1], Path("/usr/local/lib/ai-link")):
+    if (package_root / PACKAGE_NAME).is_symlink():
+        raise ImportError("symlinked transport package")
+    if (package_root / PACKAGE_NAME).is_dir():
+        sys.path.insert(0, str(package_root))
+        break
+else:
+    raise ImportError("transport package is unavailable")
+NODE_AGENTS = import_module(f"{PACKAGE_NAME}.node_contract").NODE_AGENTS
 
 CONFIG = Path("/etc/ai-link/transports")
 LIBEXEC = Path("/usr/local/libexec/ai-link")
@@ -43,6 +56,6 @@ def profile(program, fields):
 
 
 def endpoint_path(name):
-    if name not in ("ai-link-codex-task", "ai-link-codex-linux-task"):
+    if name != "ai-link-codex-task" and name not in {f"ai-link-{a}-linux-task" for a in NODE_AGENTS}:
         raise ValueError("unrecognized forced endpoint command")
     return str(LIBEXEC / name)

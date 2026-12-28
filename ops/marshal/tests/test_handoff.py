@@ -35,7 +35,7 @@ from fleet_marshal.lanes import SERVED_LIVE_LANES
 from fleet_marshal.registry import load_registry
 from fleet_marshal.util import new_task_id, sha256
 
-from .harness import CLI, GitRepoCase, PACKAGE_ROOT
+from .harness import configure_owner_checkout, CLI, GitRepoCase, PACKAGE_ROOT
 from .test_endpoints import RESTORE
 
 
@@ -325,6 +325,8 @@ class RestoreTests(GitRepoCase):
     def restore(self, worktree: Path, document: dict) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, str(RESTORE), str(worktree)],
+            env={**os.environ, "HOME": str(self.test_home),
+                 "AI_LINK_PACKAGE_ROOT": str(PACKAGE_ROOT), "AI_LINK_PACKAGE_NAME": "fleet_marshal"},
             input=json.dumps(document).encode(),
             capture_output=True,
             check=False,
@@ -501,7 +503,9 @@ class HandoffCliCase(GitRepoCase):
         env_extra: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
         overrides = env_extra or {}
-        self.assertLessEqual(overrides.keys(), {"AI_LINK_TASK_ID", "AI_LINK_AGENT_SOCKET"})
+        self.assertLessEqual(overrides.keys(), {
+            "AI_LINK_TASK_ID", "AI_LINK_AGENT_SOCKET", "AI_LINK_DYNAMIC_MODELS",
+        })
         return subprocess.run(
             [
                 sys.executable, "-I", "-B", str(HANDOFF_CLI),
@@ -564,8 +568,15 @@ class LeaveCommandTests(HandoffCliCase):
         self.assertIn("prepared", output)
 
     def test_a_dirty_leave_carries_the_work_beside_the_task(self):
+        witness = configure_owner_checkout(self.checkout, self.root / "owner-hooks")
         (self.checkout / "README.md").write_text("uncommitted\n", encoding="utf-8")
         (self.checkout / "scratch.md").write_text("untracked\n", encoding="utf-8")
+        ignore = self.test_home / ".config/git/ignore"
+        ignore.parent.mkdir()
+        ignore.write_text("**/.claude/settings.local.json\n")
+        private = self.checkout / ".claude/settings.local.json"
+        private.parent.mkdir(exist_ok=True)
+        private.write_text("{}")
         result = self.leave(self.document())
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertIn(b"untracked file", result.stdout)
@@ -578,6 +589,7 @@ class LeaveCommandTests(HandoffCliCase):
         metadata = json.loads((handoffs[0] / "handoff.json").read_text())
         self.assertEqual(metadata["kind"], "semantic_handoff")
         self.assertEqual(metadata["source_thread_id"], "01J8ZC3QK9")
+        self.assertFalse(witness.exists())
 
     def test_the_ledger_records_the_task_but_not_the_payload(self):
         (self.checkout / "scratch.md").write_text("untracked content\n", encoding="utf-8")

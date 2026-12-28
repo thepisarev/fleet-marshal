@@ -219,30 +219,66 @@ class LiveExecutor(Executor):
     if COORDINATOR_AGENT_TRANSPORT is not None:
         BINARIES = (Path(COORDINATOR_AGENT_TRANSPORT.wrapper).name, *BINARIES)
     MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+    TERMINATE_GRACE_SECONDS = 5.0
     # Shared across lane executors, keyed by physical host, never by task.
     _transport_lock = threading.Lock()
     _transport_failures: dict[str, tuple[int, float]] = {}
     _transport_probes: set[str] = set()
     _transport_success: dict[str, float] = {}
+    # An overloaded Pro answered status polls but timed out every
+    # admission call. A poll's success cleared the 30 s cooldown, so nine
+    # waiting tasks preflighted again and again and loaded Pro further.
+    # Admission calls now back off on their own, and only an admission success
+    # ends it. One minute is the limit: a single probe goes first, so waiting
+    # longer spares the host nothing. With five minutes a wave stood still for
+    # eight while the host had been idle for seven.
+    ADMISSION_VERBS = frozenset({"prepare", "preflight", "start"})
+    # Keyed by (host, class): a slow preparation must not close cheap starts
+    # of ready tasks, and a failed start must not stop preparations.
+    _admission_backoff: dict[tuple[str, str], tuple[int, float]] = {}
+    # After a backoff ends, one admission call probes the host; the others wait
+    # for its answer instead of arriving together and timing out together.
+    _admission_probes: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def _admission_delay(failures: int) -> float:
+        return 30.0 if failures <= 1 else 60.0
 
     @classmethod
-    def transport_waiting(cls, host: str) -> bool:
+    def _admission_class(cls, command: "Command") -> str | None:
+        if len(command.argv) > 3 and command.argv[3] in cls.ADMISSION_VERBS:
+            return "start" if command.argv[3] == "start" else "prepare"
+        return None
+
+    @classmethod
+    def transport_waiting(cls, host: str, admission: str | None = None) -> bool:
         """Whether another call to this host would be refused locally."""
         with cls._transport_lock:
+            now = time.monotonic()
             cooling = cls._transport_failures.get(host)
-            return host in cls._transport_probes or (
-                cooling is not None and cooling[1] > time.monotonic()
+            classes = (admission,) if admission else ("prepare", "start")
+            backoff = any(
+                (host, kind) in cls._admission_probes
+                or (cls._admission_backoff.get((host, kind), (0, 0))[1] > now)
+                for kind in classes
             )
+            return host in cls._transport_probes or (
+                cooling is not None and cooling[1] > now
+            ) or backoff
 
     @classmethod
     def transport_cooldowns(cls) -> dict[str, dict[str, Any]]:
         now = time.monotonic()
         with cls._transport_lock:
-            return {
+            report = {
                 host: {"failures": failures, "retry_after_seconds": round(until - now, 1)}
                 for host, (failures, until) in cls._transport_failures.items()
                 if until > now
             }
+            for (host, _kind), (failures, until) in cls._admission_backoff.items():
+                if until > now and until - now > report.get(host, {}).get("retry_after_seconds", -1):
+                    report[host] = {"failures": failures, "retry_after_seconds": round(until - now, 1)}
+            return report
 
     @staticmethod
     def _transport_host(command: Command) -> str | None:
@@ -310,6 +346,14 @@ class LiveExecutor(Executor):
             cooling = self._transport_failures.get(host)
             if host and (host in self._transport_probes or (cooling and cooling[1] > started)):
                 return CommandOutcome(69, stderr=b"shared host transport cooldown", transport_wait=True, process_started=False)
+            admission_class = self._admission_class(command) if host else None
+            admission = (host, admission_class) if admission_class else None
+            backoff = self._admission_backoff.get(admission) if admission else None
+            if backoff and (backoff[1] > started or admission in self._admission_probes):
+                return CommandOutcome(69, stderr=b"shared host transport cooldown", transport_wait=True, process_started=False)
+            admission_probe = bool(backoff)
+            if admission_probe:
+                self._admission_probes.add(admission)
             probe = bool(host and cooling)
             if probe:
                 self._transport_probes.add(host)
@@ -327,14 +371,27 @@ class LiveExecutor(Executor):
                         if self._transport_success.get(host, -1) < started:
                             failures = self._transport_failures.get(host, (0, 0))[0] + 1
                             self._transport_failures[host] = (failures, time.monotonic() + 30)
+                        if admission:
+                            failures, until = self._admission_backoff.get(admission, (0, 0))
+                            # Calls that were already in flight when the last
+                            # failure was noted belong to the same episode.
+                            if not failures or started >= until - self._admission_delay(failures):
+                                failures += 1
+                                self._admission_backoff[admission] = (
+                                    failures, time.monotonic() + self._admission_delay(failures))
                     else:
                         self._transport_failures.pop(host, None)
                         self._transport_success[host] = time.monotonic()
+                        if admission:
+                            self._admission_backoff.pop(admission, None)
             return outcome
         finally:
-            if probe:
+            if probe or admission_probe:
                 with self._transport_lock:
-                    self._transport_probes.discard(host)
+                    if probe:
+                        self._transport_probes.discard(host)
+                    if admission_probe:
+                        self._admission_probes.discard(admission)
             if stream_fd is not None:
                 os.close(stream_fd)
 
@@ -373,6 +430,10 @@ class LiveExecutor(Executor):
                         | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
                         command.stdout_file.mode,
                     )
+                    captures.callback(temporary_output.unlink, missing_ok=True)
+                    # Close before publication, including on launch or fsync failure.
+                    writer = captures.enter_context(ExitStack())
+                    writer.callback(os.close, output_fd)
                     out = output_fd
                 process = subprocess.Popen(  # noqa: S603 - argv list, shell=False
                     argv,
@@ -388,24 +449,17 @@ class LiveExecutor(Executor):
                     start_new_session=True,
                     close_fds=True,
                 )
-            except BaseException as error:
-                if output_fd is not None:
-                    os.close(output_fd)
-                    if temporary_output is not None:
-                        temporary_output.unlink(missing_ok=True)
-                if isinstance(error, OSError):
-                    return CommandOutcome(69, stderr=str(error).encode(), process_started=False)
-                raise
+            except OSError as error:
+                return CommandOutcome(69, stderr=str(error).encode(), process_started=False)
             try:
                 if command.stdin is not None:
                     assert process.stdin is not None
-                    try:
-                        process.stdin.write(command.stdin)
-                    except BrokenPipeError:
-                        pass
-                    finally:
-                        process.stdin.close()
-                returncode = process.wait(timeout=command.timeout)
+                    captures.callback(process.stdin.close)
+                    # communicate shares a single timeout between pipe writes and wait.
+                    process.communicate(input=command.stdin, timeout=command.timeout)
+                    returncode = process.returncode
+                else:
+                    returncode = process.wait(timeout=command.timeout)
             except subprocess.TimeoutExpired:
                 self._terminate(process)
                 returncode = 124
@@ -415,16 +469,10 @@ class LiveExecutor(Executor):
                 )
             except BaseException:
                 self._terminate(process)
-                if output_fd is not None:
-                    os.close(output_fd)
-                    output_fd = None
-                if temporary_output is not None:
-                    temporary_output.unlink(missing_ok=True)
                 raise
             if output_fd is not None:
                 os.fsync(output_fd)
-                os.close(output_fd)
-                output_fd = None
+                writer.close()
             err.seek(0)
             errors = err.read(self.max_capture_bytes)
             if command.stdout_file is None:
@@ -433,45 +481,39 @@ class LiveExecutor(Executor):
                     returncode, captured.read(self.max_capture_bytes), errors
                 )
             assert temporary_output is not None
-            try:
-                info = temporary_output.stat()
-                limit = command.stdout_file.max_bytes if returncode == 0 else 0
-                alternate = command.stdout_file.alternate_frame
-                if alternate is not None and returncode == alternate[0]:
-                    limit = min(command.stdout_file.max_bytes, alternate[1])
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_nlink != 1
-                    or not 0 < info.st_size <= limit
-                ):
-                    temporary_output.unlink()
-                    if returncode == 0:
-                        raise AiLinkError("streaming stdout is empty or oversized")
-                    return CommandOutcome(returncode, b"", errors)
-                digest = hashlib.sha256()
-                with temporary_output.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                os.chmod(temporary_output, command.stdout_file.mode)
-                target = command.stdout_file.path
-                if target.exists():
-                    existing = FileInput(
-                        target, target.stat().st_size, digest.hexdigest(),
-                        owner_uid=os.geteuid(), mode=command.stdout_file.mode,
-                    )
-                    existing_fd = self._open_file_input(existing)
-                    os.close(existing_fd)
-                    temporary_output.unlink()
-                else:
-                    os.replace(temporary_output, target)
-                published = FileInput(
-                    target, info.st_size, digest.hexdigest(),
+            info = temporary_output.stat()
+            limit = command.stdout_file.max_bytes if returncode == 0 else 0
+            alternate = command.stdout_file.alternate_frame
+            if alternate is not None and returncode == alternate[0]:
+                limit = min(command.stdout_file.max_bytes, alternate[1])
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or not 0 < info.st_size <= limit
+            ):
+                if returncode == 0:
+                    raise AiLinkError("streaming stdout is empty or oversized")
+                return CommandOutcome(returncode, b"", errors)
+            digest = hashlib.sha256()
+            with temporary_output.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            os.chmod(temporary_output, command.stdout_file.mode)
+            target = command.stdout_file.path
+            if target.exists():
+                existing = FileInput(
+                    target, target.stat().st_size, digest.hexdigest(),
                     owner_uid=os.geteuid(), mode=command.stdout_file.mode,
                 )
-                return CommandOutcome(returncode, b"", errors, published)
-            finally:
-                if temporary_output.exists():
-                    temporary_output.unlink()
+                existing_fd = self._open_file_input(existing)
+                os.close(existing_fd)
+            else:
+                os.replace(temporary_output, target)
+            published = FileInput(
+                target, info.st_size, digest.hexdigest(),
+                owner_uid=os.geteuid(), mode=command.stdout_file.mode,
+            )
+            return CommandOutcome(returncode, b"", errors, published)
 
     @staticmethod
     def _open_file_input(source: FileInput) -> int:
@@ -535,21 +577,35 @@ class LiveExecutor(Executor):
             os.close(descriptor)
             raise
 
-    @staticmethod
-    def _terminate(process: "subprocess.Popen[bytes]") -> None:
-        """Signal the whole group, then insist. Never leave a detached tree."""
-        for signal_number in (signal.SIGTERM, signal.SIGKILL):
-            if process.poll() is not None:
-                return
+    @classmethod
+    def _terminate(cls, process: "subprocess.Popen[bytes]") -> None:
+        """Give the whole session leader's process group time to stop."""
+        # start_new_session=True makes the original pid the pgid. Looking it
+        # up again would fail once the leader exits, even with live children.
+        pgid = process.pid
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            deadline = time.monotonic() + cls.TERMINATE_GRACE_SECONDS
             try:
-                os.killpg(os.getpgid(process.pid), signal_number)
-            except (ProcessLookupError, PermissionError):  # pragma: no cover
-                return
-            try:
-                process.wait(timeout=5)
-                return
+                process.wait(timeout=cls.TERMINATE_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
-                continue
+                pass
+            else:
+                # Even after wait reaps the leader, a child may ignore TERM.
+                while (remaining := deadline - time.monotonic()) > 0:
+                    try:
+                        os.killpg(pgid, 0)
+                    except PermissionError:
+                        # Darwin can report EPERM while a group is exiting.
+                        pass
+                    time.sleep(min(0.05, remaining))
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 # A wire and journal field. Its spelling is independent of the installed profile.

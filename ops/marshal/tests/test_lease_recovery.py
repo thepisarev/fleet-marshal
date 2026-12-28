@@ -10,7 +10,7 @@ from fleet_marshal.errors import AiLinkError
 from fleet_marshal.adapters import CommandOutcome
 from fleet_marshal.state import QUESTION_UNANSWERED
 from fleet_marshal.ledger import Transaction
-from fleet_marshal.scheduler import Scheduler, read_status
+from fleet_marshal.scheduler import PRO_RETENTION_SCAN_INTERVAL, Scheduler, read_status
 
 from .harness import TempCase
 
@@ -256,3 +256,26 @@ class WaitingLeaseRecoveryTests(TempCase):
         status = read_status(self.owner.store.root)
         self.assertIn("ledger unavailable", status["lanes"]["_reap"]["detail"])
         self.assertIn("ledger unavailable", "\n".join(logged))
+
+    def test_compaction_failure_preserves_reap_status_and_next_iteration(self):
+        for failure in (OSError("disk full"), MemoryError()):
+            with self.subTest(failure=type(failure).__name__):
+                messages = []
+                scheduler = Scheduler(self.owner, lanes=[MAC_CODEX], log=messages.append)
+                clock = [0]
+                def advance(_interval):
+                    clock[0] += PRO_RETENTION_SCAN_INTERVAL
+                    if clock[0] == 3 * PRO_RETENTION_SCAN_INTERVAL:
+                        scheduler.request_stop()
+
+                with patch.object(scheduler, "_monotonic", side_effect=lambda: clock[0]), \
+                     patch.object(scheduler._stop, "wait", side_effect=advance), \
+                     patch.object(self.owner, "reap", return_value=["expired"]) as reap, \
+                     patch.object(self.owner.ledger, "compact", side_effect=failure) as compact:
+                    scheduler._reap_loop()
+
+                self.assertEqual(reap.call_count, 3)
+                self.assertEqual(compact.call_count, 2)
+                compact.assert_called_with(execute=True, scheduled=True)
+                self.assertIn(f"[compaction] {type(failure).__name__}", "\n".join(messages))
+                self.assertEqual(read_status(self.owner.store.root)["lanes"]["_reap"]["recovered"], 1)

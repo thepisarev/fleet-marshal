@@ -27,15 +27,29 @@ EXAMPLE_AGENT_ACCOUNT = "example-agent"
 
 
 class AllowlistTests(unittest.TestCase):
+    def test_dot_policy_and_history_use_distinct_roles(self):
+        self.assertEqual(roles.EVENT_ROLES["dot_policy_queued"], {roles.FAMILY_AUTHORITY})
+        self.assertEqual(roles.EVENT_ROLES["dot_lookup_requested"], {"owner", roles.FAMILY_AUTHORITY})
+        for event in ("dot_sent", "dot_lookup_finished"):
+            self.assertEqual(roles.EVENT_ROLES[event], {"runner"})
+
     def test_cleanup_request_is_owner_or_runner_only(self):
         self.assertEqual(roles.EVENT_ROLES['terminal_cleanup_requested'],
                          frozenset({'owner', 'runner'}))
         for role in ('agent', roles.FAMILY_AUTHORITY, 'observer'):
             with self.assertRaises(ForbiddenError):
                 roles.authorize(role, 'terminal_cleanup_requested')
-        for event in ('terminal_cleanup_completed', 'terminal_cleanup_deferred'):
+        for event in ('terminal_cleanup_completed', 'terminal_cleanup_deferred', 'terminal_cleanup_salvaged'):
             with self.assertRaises(ForbiddenError):
                 roles.authorize('owner', event)
+
+    def test_segment_events_are_reserved_for_center_retention(self):
+        from fleet_marshal.compaction import SEGMENT_EVENTS
+
+        self.assertNotIn(roles.RETENTION_ROLE, roles.ROLES)
+        for event in SEGMENT_EVENTS:
+            roles.authorize(roles.RETENTION_ROLE, event)
+            self.assertEqual(roles.EVENT_ROLES[event], {roles.RETENTION_ROLE})
 
     def test_every_event_has_a_role_rule(self):
         """A new event must not inherit the widest rule by omission."""

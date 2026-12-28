@@ -79,6 +79,9 @@ class TestPolicyTests(TempCase):
 
     def legacy_identities(self, profile):
         state = self.fixed_legacy_state(profile)
+        # A newly deployed endpoint advertised profiles during preflight. Its
+        # rollback must leave the next default start byte-identical to the pin.
+        state.target_preflight = {"receipt": {"features": {"node_execution_profile": 1}}}
         envelope = build_envelope(state.packet, recorded_memory(state), state.packet_sha256)
         request = remote_capability.expected_remote_request(state, self.runner.registry, "start")
         launch = remote_capability.execution_payload(state, "codex")

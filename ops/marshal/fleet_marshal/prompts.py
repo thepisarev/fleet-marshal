@@ -22,6 +22,7 @@ from .topology import recorded_kind
 
 POLICY_PREFIX = "ai-link execution policy json: "
 TEST_POLICY_PREFIX = "ai-link test policy: "
+READ_SCOPE_JSON_PREFIX = "declared read scope json: "
 
 
 def build_envelope(
@@ -30,6 +31,8 @@ def build_envelope(
     legacy_worker_notice: bool = False, legacy_clean_worktree: bool = False,
     legacy_task_branch: bool = False,
 ) -> bytes:
+    if packet.get("target_agent") == "claude" and "node_execution_profile" in packet:
+        native_subagents = False
     lines: list[str] = []
     lines.append(f"ai-link task {packet['task_id']} ({packet['mode']})")
     lines.append(f"packet sha256: {packet_sha256}")
@@ -223,8 +226,11 @@ def build_review_packet(packet: dict[str, Any], packet_sha256: str) -> bytes:
 
 
 def build_investigation_packet(packet: dict[str, Any], packet_sha256: str, *, native_subagents: bool = True,
-                               text_questions: bool = True) -> bytes:
-    """A scoped prompt for the exact-base, read-only Codex repository path."""
+                               text_questions: bool = True, json_scope: bool = True) -> bytes:
+    """A scoped prompt for an exact-base, read-only repository."""
+    claude_node = packet.get("target_agent") == "claude" and "node_execution_profile" in packet
+    if claude_node:
+        native_subagents = False
     scope = list(packet["scope"])
     if packet.get("execution_profile") not in READ_PROFILES or not scope:
         raise ValueError("investigation packet requires its exact non-empty profile scope")
@@ -246,7 +252,8 @@ def build_investigation_packet(packet: dict[str, Any], packet_sha256: str, *, na
         "Inspect only the declared read scope below plus repository instruction files that "
         "govern it. If the requested conclusion needs material outside that boundary, name "
         "the missing path and stop instead of widening the investigation.",
-        "declared read scope: " + ", ".join(scope),
+        (READ_SCOPE_JSON_PREFIX + json.dumps(scope, ensure_ascii=False) if claude_node and json_scope else
+         "declared read scope: " + ", ".join(scope)),
         "Return a concise evidence-backed answer. Distinguish observed repository facts from "
         "inference, and cite repository-relative paths. Your summary is not independent test "
         "or live-system evidence.",

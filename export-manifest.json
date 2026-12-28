@@ -4,7 +4,7 @@
     {
       "path": "ops/claude-session/claude-session-run",
       "mode": "0755",
-      "sha256": "7ba1fe6ace533bd4bb7c7fd2aeaf42a26f6c2a42a4ee954f35975b1c4e1ea70f"
+      "sha256": "0e91b5d2cb76997540cd39e67bd472613ebe6242acb1e96aee08042c65fdfd18"
     },
     {
       "path": "ops/codex-worker/ai-link-astra-admission",
@@ -17,9 +17,24 @@
       "sha256": "94ccec1b2950e5b2ec2aac8ad4bc032b419ef7225578123a15f6cf0e963ea13e"
     },
     {
+      "path": "ops/codex-worker/ai-link-claude-boundary",
+      "mode": "0755",
+      "sha256": "07307ed5dcd00a660dca7b911adfc07bdb37d3c915a5fb786511ef6f6587d2e0"
+    },
+    {
+      "path": "ops/codex-worker/ai-link-claude-session-view",
+      "mode": "0644",
+      "sha256": "f312b96640b65ec9338496d902454e93636ce9b604c9db72c3fe2cc7d7c38355"
+    },
+    {
+      "path": "ops/codex-worker/ai-link-claude-settings.json",
+      "mode": "0644",
+      "sha256": "ad55efa15c48f8ebe96a3ce087401a66df75935683027e678fa8da2406aa1f49"
+    },
+    {
       "path": "ops/codex-worker/ai-link-codex-catalog",
       "mode": "0755",
-      "sha256": "736356461d46c239802a66ca3fc24083139e836bfca69dc772dfb7a9d6dfb003"
+      "sha256": "1b69dfe464110f83a99ac35848960f2bfba46631ee12f0ab7380ecea82c9c439"
     },
     {
       "path": "ops/codex-worker/ai-link-codex-login-shell",
@@ -29,17 +44,27 @@
     {
       "path": "ops/codex-worker/ai-link-codex-task",
       "mode": "0755",
-      "sha256": "33a64b0e82cb0947128996c76ff3ba85b48ef9262cd9eae86eebb239066eee93"
+      "sha256": "cc5c99f28c9b295cf864936cc1e59b8112f7a8dce79061048b179cc6d9774af6"
     },
     {
       "path": "ops/codex-worker/ai-link-restore-bundle",
       "mode": "0755",
-      "sha256": "23f17d4fb8e951d6deae74f483dbccc90ef40b5d660529542bb4ca9bf1800de9"
+      "sha256": "307c5c12cae5bcacffdbc53b18fb80f7899f14bd613853955f3b2b404a13a24c"
     },
     {
       "path": "ops/codex-worker/ai-link-verify-capability",
       "mode": "0755",
-      "sha256": "ecb8fc86b2653665fe067a42e5a16962a7052b523ec0ddf4988bdc433b83bcf0"
+      "sha256": "89fa3bc47cfab9f25b7aed2697c8417deba9524b23537842b8a5acc0957d019f"
+    },
+    {
+      "path": "ops/codex-worker/claude-fake-api.py",
+      "mode": "0644",
+      "sha256": "5867a1bf650fdee940dbc3a2e5705e36f40d5c56bfba5acb0cef15639f78c57d"
+    },
+    {
+      "path": "ops/codex-worker/claude-node-driver.py",
+      "mode": "0644",
+      "sha256": "88fcd43ababce64cd54822b6901b7500fc63246fbc974673cb556158bb8b2dfe"
     },
     {
       "path": "ops/codex-worker/codex-provider-capacity",
@@ -54,7 +79,7 @@
     {
       "path": "ops/codex-worker/test_ai_link_codex_task.py",
       "mode": "0644",
-      "sha256": "9269e15bda2894b558c8839a47ec5b4b7249ca2b3e4620955efb7a7bbd141651"
+      "sha256": "8c5023079bdfa7a7df70e11d1371b5c607d3bfa990d7f16ea4e71466f1344f42"
     },
     {
       "path": "ops/codex-worker/test_astra_worker.py",
@@ -62,9 +87,19 @@
       "sha256": "1419a2af78add21965138f4f83f28548bf7449399093f1e78131039319605208"
     },
     {
+      "path": "ops/codex-worker/test_claude_boundary.py",
+      "mode": "0644",
+      "sha256": "db3cd5652a6956799a1d7fb6b1ec58cf5f0be4a17ff34ade375330bac64fb320"
+    },
+    {
+      "path": "ops/codex-worker/test_claude_node_driver.py",
+      "mode": "0644",
+      "sha256": "914ab6f0a50cbc88bf1ac221e67f23c89d99c0926a7000fd103cf11e735bb95d"
+    },
+    {
       "path": "ops/codex-worker/test_codex_dependency_cleanup.py",
       "mode": "0644",
-      "sha256": "f66a98f17bde4f75e9b40ee0957255e20a0ca9bafe259f346fff9864b9cd3b3b"
+      "sha256": "c44129897da480a5eecf740e55ea7ff9009a6572e3cab723fe4ca5832859b813"
     },
     {
       "path": "ops/codex-worker/test_codex_provider_capacity.py",
@@ -74,12 +109,12 @@
     {
       "path": "ops/codex-worker/test_terminal_worktree_cleanup.py",
       "mode": "0644",
-      "sha256": "5901366bc95f1cfdf93df393c0153a5c63181fe98378ebe5fd6801b456592e56"
+      "sha256": "73cb609c863bee849f9bf163a9a727a986222646049b5ceac731be56982693ca"
     },
     {
       "path": "ops/codex-worker/test_worker_cache.py",
       "mode": "0644",
-      "sha256": "4df403653f8740c414692f7b391123e4987287ffa4c249a80b305ff2e1fb1d1d"
+      "sha256": "96bba0db06a0523a094ac701365018fdb972215c098da41031a128de53481fe8"
     },
     {
       "path": "ops/codex-worker/test_worker_gate.py",
@@ -99,7 +134,7 @@
     {
       "path": "ops/codex-worker/worker-cache",
       "mode": "0755",
-      "sha256": "8755fbd035a2cfe55cfe88e338790c9479b64c16cbe78f15cac838b1e2f131ec"
+      "sha256": "0798a09aa9c71236d2be1500435ef37c51cb43730eb72b9660a821749a8a2c07"
     },
     {
       "path": "ops/codex-worker/worker-dispatch",
@@ -132,9 +167,19 @@
       "sha256": "a3ae16d305f8e4997ff9e7ee93b17caeba0c61fa17caab685772438fa3e2c7d6"
     },
     {
+      "path": "ops/marshal/ARCHITECTURE-REVIEW.md",
+      "mode": "0644",
+      "sha256": "bfdaee3aedbc59ea80abca2fbafcd6278de69d16ea8de7b198c0dd8895237f74"
+    },
+    {
+      "path": "ops/marshal/INVENTORY-ENDPOINT.md",
+      "mode": "0644",
+      "sha256": "6c8a505c3e292aa17c33fefcfa76927bea7ce8ab4ded8023cc99a6a15986ac14"
+    },
+    {
       "path": "ops/marshal/README.md",
       "mode": "0644",
-      "sha256": "392102c1cb61db4ef77149ed0f8e4812990d75c036146f702daf3d715a8121e4"
+      "sha256": "ef47470bd31d5831c0a36fd781d6c777acf7053b171d8ae8e5ab2eb8138a8b07"
     },
     {
       "path": "ops/marshal/SECURITY.md",
@@ -142,9 +187,29 @@
       "sha256": "9074b7f54fd0178c41260a48d2abf3dc8a3aa50728e98e8d3ac2764c59b93b3d"
     },
     {
+      "path": "ops/marshal/SPEC-NODE-OWNED-ATTEMPTS.md",
+      "mode": "0644",
+      "sha256": "076b088484e3e9ae863758e8e594e5cbd3f42c0a92ff5882450de21b14576650"
+    },
+    {
+      "path": "ops/marshal/SPEC-NODE-SHADOW-REPORTS.md",
+      "mode": "0644",
+      "sha256": "926ac268c0006acafe7f2291314e9495f28cf7f52b5dba002295d79990482751"
+    },
+    {
+      "path": "ops/marshal/SPEC-REPORTS-INSTEAD-OF-POLLS.md",
+      "mode": "0644",
+      "sha256": "696b95fc5826c99b0f9c365751b772d159a4f2ff8a67e89c1f12cc4b672fe195"
+    },
+    {
+      "path": "ops/marshal/SPEC-RESULT-BY-ITSELF.md",
+      "mode": "0644",
+      "sha256": "7030b8d9ac9d999d82239cea9ce485ba01a7902892f6c16c844524b50a71d4c0"
+    },
+    {
       "path": "ops/marshal/ai-link",
       "mode": "0755",
-      "sha256": "2f9087c0799b0fd94ccfbc03a25006b20be56133e0f78b559f99aa1a7e08d7b2"
+      "sha256": "4e527cfb2c4b75ce248d3b08832e480a644a2e27b5b3a34ad93e40c731bb1262"
     },
     {
       "path": "ops/marshal/bin/ai-link-agent-gateway",
@@ -154,17 +219,17 @@
     {
       "path": "ops/marshal/bin/ai-link-agent-relay",
       "mode": "0755",
-      "sha256": "30b01ff433d187429701792d26c6574366a067443bd78619edc31c21d63c04ce"
+      "sha256": "cf84fd343ce4c096390caa668090a62121ddd13f0916af6db42896b263577540"
     },
     {
       "path": "ops/marshal/bin/ai-link-family-mcp",
       "mode": "0755",
-      "sha256": "6340d1ff674c59c6e72949b5be0a08461ff92f45e3cc549c78d1eb096aa9dac6"
+      "sha256": "c6a953d122dad0d7f15031ccf0c1265cf41eb6c1c9e23903ded18e605262d1e7"
     },
     {
       "path": "ops/marshal/bin/ai-link-linux-node-ssh",
       "mode": "0755",
-      "sha256": "f61cd7865f52ade596c17d23b75e326705aa7ad08d3f5ac4ed2444f93c08c2dc"
+      "sha256": "7e950b3037d1ca966904263df70b5e6264816b0b43c0bd7f0f6077084e991263"
     },
     {
       "path": "ops/marshal/bin/ai-link-node-ssh",
@@ -174,7 +239,7 @@
     {
       "path": "ops/marshal/bin/ai-link-node-transport",
       "mode": "0755",
-      "sha256": "d60591c27a0a03a1cefadf301c683a7a2a5a8eaa24d764a6763e4cfe6c1b500e"
+      "sha256": "6175e47c3c8beee208207966dedeb318b7579e611d5ccd9b635e9a0c1664e284"
     },
     {
       "path": "ops/marshal/bin/ai-link-owner-gateway",
@@ -194,17 +259,17 @@
     {
       "path": "ops/marshal/bin/ai-link-pro-transport",
       "mode": "0755",
-      "sha256": "a65c41287d4154940d92a665b482b028556bafddb117a4c41cc54673aadff8a3"
+      "sha256": "e1fc1761eca8a5bcdd88ae0e752c40e4a5cf123b130a6759271b32c0f7dc6d3a"
     },
     {
       "path": "ops/marshal/bin/ai-link-remote",
       "mode": "0755",
-      "sha256": "e121c42e5396bba69cd69c6a3aab20f3495cc229f4865c6f4930ee2c2e12a973"
+      "sha256": "71f96ffbbb7abd25dcd60c732c442663297b0b040feaab5a3a12176f153a4f15"
     },
     {
       "path": "ops/marshal/bin/ai-link-session",
       "mode": "0755",
-      "sha256": "3300947b53697ed475d763624f4a7cde65a47cffdeaf149bb7d862ad8a9a4b08"
+      "sha256": "c22386b2c355cf8990a6f200ab9f3ff81285d1dcdfc709212789bb86722a405f"
     },
     {
       "path": "ops/marshal/bin/ai-link-session-agent",
@@ -224,12 +289,12 @@
     {
       "path": "ops/marshal/bin/alink",
       "mode": "0755",
-      "sha256": "6fc0f2fba21746ed431624915d934ae28bad0d27dd55b814809708d24ff14c77"
+      "sha256": "5bb9767e322f5b0ec4c58018439ac737756bb864c26a7edd59599b17456d54ca"
     },
     {
       "path": "ops/marshal/bin/marshal",
       "mode": "0755",
-      "sha256": "cfef7ee5ffb4bd1696a9088ec774c04bf9965a95ef974a33ea6fc545b2b063e2"
+      "sha256": "20a55300ecbb6a5b1ebaa97df20e422797f26c4eb1d39f9bae9b11cf0b687375"
     },
     {
       "path": "ops/marshal/bin/marshal-local-agent",
@@ -239,12 +304,12 @@
     {
       "path": "ops/marshal/bin/marshal-local-session",
       "mode": "0755",
-      "sha256": "37c5a325668d1d97b5c2ee26430c8df0681c102aa5ced0ef077a216b9334a652"
+      "sha256": "5395dfcdc1f367adb7cbba3dba51101bba8f6196085a4fd7b9f025b3031a499b"
     },
     {
       "path": "ops/marshal/bin/node_profile.py",
       "mode": "0644",
-      "sha256": "64780eeb63539731e3491f88b858bb976f1edf5d8129a11933ae0e2f7b0ad420"
+      "sha256": "d8c5284a346ecd0ec8e0b0bb9ba415d0cc22a6a3dfd6851e941581b5ba44af71"
     },
     {
       "path": "ops/marshal/bin/session.example.json",
@@ -289,12 +354,12 @@
     {
       "path": "ops/marshal/fleet_marshal/adapters/base.py",
       "mode": "0644",
-      "sha256": "15a877c21f3f5cd0c3b723f354c29e3fdabf53b93b33bf12757e06ec0e1b6d65"
+      "sha256": "d50a0b04773066ca98c9e1da1df116b3a86c3c0b73bc0b36970e8807d30960d7"
     },
     {
       "path": "ops/marshal/fleet_marshal/adapters/codex_pro.py",
       "mode": "0644",
-      "sha256": "b0dee0ee941947b79dfa9ad29aead05888dcd57fcf308a03d1c7de27232c7c71"
+      "sha256": "1553516dde0cad9d14e6d5a17b231d4fc13fe9fad10d5289dede3cfe8d972ef0"
     },
     {
       "path": "ops/marshal/fleet_marshal/adapters/grok.py",
@@ -319,17 +384,22 @@
     {
       "path": "ops/marshal/fleet_marshal/agent_capability.py",
       "mode": "0644",
-      "sha256": "cef4bbfd45428ecad839b0ba51340ea8c1d60cdfbf5328b5e4f7124272d7b21b"
+      "sha256": "c84d9fad5b86e1776704d602d1f5e83c3f1471028a64b0658a5ce561c32fa06e"
     },
     {
       "path": "ops/marshal/fleet_marshal/agent_client.py",
       "mode": "0644",
-      "sha256": "68c070dc0935a192a93fb1004d4c5f5d8bdb63f9179b18a45b65b06b8a9afe3b"
+      "sha256": "69a0a5afca80353263a03e96fb4dfada5f31357327192322ee67506a64ed9553"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/agent_node_grants.py",
+      "mode": "0644",
+      "sha256": "0a7e3b9ff1e24e33e60826b956e8ac6537f8e8f74ea8df5b34dc2e6e3041de34"
     },
     {
       "path": "ops/marshal/fleet_marshal/agent_protocol.py",
       "mode": "0644",
-      "sha256": "dec5a482254d22372c0bdfa46528ff441bd1855ad18034cc8699ae6b6f232a75"
+      "sha256": "3b96410c3e12012cb774189a51c62ea90d82adfe1e4c53373759b0e9ce24327b"
     },
     {
       "path": "ops/marshal/fleet_marshal/app_server.py",
@@ -339,12 +409,12 @@
     {
       "path": "ops/marshal/fleet_marshal/authority.py",
       "mode": "0644",
-      "sha256": "85954bc3ac1481b30bba92decc8bb9aa2dcb5c7bdb4bac771eaa4c41f39b257f"
+      "sha256": "160dfbc2e7b1edfc1d49134d7b5a94d63a887f46ad69687432fdf9174d434444"
     },
     {
       "path": "ops/marshal/fleet_marshal/base_import.py",
       "mode": "0644",
-      "sha256": "b58439590958953e4866baada96eff675f468ea453a8fdff89b057d3cefc6ff9"
+      "sha256": "32e47921ca2ea8cc23ab6010d60a894b7d14cd3f20fc02b6826c6949adfe0635"
     },
     {
       "path": "ops/marshal/fleet_marshal/blobstore.py",
@@ -354,17 +424,52 @@
     {
       "path": "ops/marshal/fleet_marshal/broker.py",
       "mode": "0644",
-      "sha256": "fee9024bc47854fe182e01091518c29929907a9a1d7b834f6118efa61e97334d"
+      "sha256": "719d4b8df257facb596e34f7ab9e4e52217ba5f316f816bbfd264581ea454a06"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/claude_node_auth.py",
+      "mode": "0644",
+      "sha256": "7bd367b343a6749e82c48b61d34fd1b1dd7326bc0c51aebfc69b517a8e979eea"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/claude_onboarding.py",
+      "mode": "0644",
+      "sha256": "f28cb49b04f6d3d2684bdd286237140df30f7f1f05d5d07dc15cc572701f1970"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/claude_pair_transaction.py",
+      "mode": "0644",
+      "sha256": "785f1ce81d45fd2da74b37ad52d55411e8f55c5d07b21855c2d01204f10743af"
     },
     {
       "path": "ops/marshal/fleet_marshal/cli.py",
       "mode": "0644",
-      "sha256": "c59f7a3e00ca8a6d73c20037cf09ea047e9c9ce0536af195a0c5b72969ba65be"
+      "sha256": "b85bf7bb81b449b77dddbaba849fef7efc82247d28159a33bb8a64f77bb508ed"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/closed_node_agent.py",
+      "mode": "0644",
+      "sha256": "cb337798b2360d25752adeacb928885f9fe58ffd5b842bc04ea697cd28ed664b"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/codex_onboarding.py",
+      "mode": "0644",
+      "sha256": "82eaf3426cc3d7274ca3d2230fdf582ba4be0b7df427292206db2ae6b6a714b1"
     },
     {
       "path": "ops/marshal/fleet_marshal/codex_records.py",
       "mode": "0644",
-      "sha256": "a40ce4de4f18d202fd202553a1413959e9f5f65c146dc7251a1c1e062255afea"
+      "sha256": "76d8eeebd3af384a7153c11001699a98aa840a86533546f0e68598c187226063"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/compact_task.py",
+      "mode": "0644",
+      "sha256": "2e8c8138a0a398f3b0736b2daf4aae632f0774a6a42adf2b2affd9f1fa3d5b10"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/compaction.py",
+      "mode": "0644",
+      "sha256": "f87edea6f9e84b1f09251c12919f0e40df322b1fe405e0e5d95d2edab1170315"
     },
     {
       "path": "ops/marshal/fleet_marshal/config.py",
@@ -372,19 +477,34 @@
       "sha256": "5bfd44b926dbdf54de2947ff8028551e0f40c83f4c13a7164845ff95b7afa8a5"
     },
     {
+      "path": "ops/marshal/fleet_marshal/control_compaction.py",
+      "mode": "0644",
+      "sha256": "f8da423551f5a4c6ac1eea0c5c94d4ac1fca6d907f2ea7bc8d685a41aab6985b"
+    },
+    {
       "path": "ops/marshal/fleet_marshal/core_profile.py",
       "mode": "0644",
-      "sha256": "03df9cbd93314f80883e12e3044bf47a5707d9f2afbe45b0131d9fe94efae093"
+      "sha256": "8540cbefeee9d07580a5c77fc9944c982c426a9021124b6e2f3fd9152cf7850d"
     },
     {
       "path": "ops/marshal/fleet_marshal/delegation.py",
       "mode": "0644",
-      "sha256": "45dea056076268b5c7aa17672eee05fb714037851af149b57db300dc5c4f8c28"
+      "sha256": "b2595b0cee38d19c30e8a133e84f199d33f6527e040245b0faf7cf447bcb6105"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/dot.py",
+      "mode": "0644",
+      "sha256": "33a524e572c85fa116da5a7e1d102d8db6f7977b99db586f2989267b43ffa856"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/dot_worker.py",
+      "mode": "0644",
+      "sha256": "b46c2b0e3ddc95c4809ef2572d9f7bae7703f1cba52e4be786e821144e1938a5"
     },
     {
       "path": "ops/marshal/fleet_marshal/engine.py",
       "mode": "0644",
-      "sha256": "fd2a00b89fdd3375d32872b44e927e73f6f62950e3094e21c4301d664321913b"
+      "sha256": "c3ce51ef34b944d2bf333024a6bcff86b2c0dde8cd07a0b8205008c0befb73f2"
     },
     {
       "path": "ops/marshal/fleet_marshal/errors.py",
@@ -394,7 +514,7 @@
     {
       "path": "ops/marshal/fleet_marshal/events.py",
       "mode": "0644",
-      "sha256": "a4232fba7fd0c154c1126d9271f767e1bb852c518ecc42280b9a7cee805b5c5e"
+      "sha256": "7ef19b6993feabfa74f458bf548247f7b8dd8fe9cd84bb573232a7be8c2bdeb7"
     },
     {
       "path": "ops/marshal/fleet_marshal/evidence.py",
@@ -404,7 +524,7 @@
     {
       "path": "ops/marshal/fleet_marshal/execution_routes.py",
       "mode": "0644",
-      "sha256": "e39285b8a277aca8718beff70dc473a0429758555b2c25886025d3e8aac1fce6"
+      "sha256": "a44b23280eb1acdc6a05c71e81a1ca9bab7c795f7b96641471906dcca1c0bd22"
     },
     {
       "path": "ops/marshal/fleet_marshal/gates.py",
@@ -414,7 +534,7 @@
     {
       "path": "ops/marshal/fleet_marshal/gitpreflight.py",
       "mode": "0644",
-      "sha256": "4edf986efbb869093bb902302450c0b79368e189a72d27916208f61d1bdb0cb9"
+      "sha256": "eff9abcde8c4e2778b0526fda3f1a361652a99cff349a2ee582d1e6dda596593"
     },
     {
       "path": "ops/marshal/fleet_marshal/group_refresh.py",
@@ -427,14 +547,19 @@
       "sha256": "027b646c635c5fdb15767478a65236a6ba00aa9b32b1dba2658dc86202fa821c"
     },
     {
+      "path": "ops/marshal/fleet_marshal/host_git.py",
+      "mode": "0644",
+      "sha256": "275c006ccb20cc5b6495234ea92200df29d8bdca6fc4785503a9ee3aeb4969a8"
+    },
+    {
       "path": "ops/marshal/fleet_marshal/host_lanes.py",
       "mode": "0644",
-      "sha256": "62ccaf225a5fafe517328e5fc01e0cf9e3132af965b1a5634e102ee99300ac87"
+      "sha256": "cf29d143278f78513bbaa512dda3e6bff312852159103f70e09c7b7a88af2f53"
     },
     {
       "path": "ops/marshal/fleet_marshal/identity_floor.py",
       "mode": "0644",
-      "sha256": "9362085f22d61b8beee2d201de1eb7ea4fad8ee896956cf61e9ca29d6e8eb1d2"
+      "sha256": "a186b422793e33bebff4974b4e630b766ad482db0072c62ced5ea37f787b2661"
     },
     {
       "path": "ops/marshal/fleet_marshal/implement_brief.py",
@@ -454,7 +579,7 @@
     {
       "path": "ops/marshal/fleet_marshal/inventory.py",
       "mode": "0644",
-      "sha256": "691a2e30d201ef3756e9dbb153bfc327049412e4bdad6d4d8180ac86698ceee9"
+      "sha256": "fbff7a9471a18b5cf81686e9d3fb0b86b856f41613fada7b4bc92dcf7561714b"
     },
     {
       "path": "ops/marshal/fleet_marshal/inventory_source.py",
@@ -464,27 +589,32 @@
     {
       "path": "ops/marshal/fleet_marshal/investigator.py",
       "mode": "0644",
-      "sha256": "8619bd802175d6e72cea638fc1bf5b2381f99da2b82d1e5ca85ac836aecf414f"
+      "sha256": "b6b27f7806801f676d8d7243d7e6fda21b395aec1691961dfccbf2ab047c7ed3"
     },
     {
       "path": "ops/marshal/fleet_marshal/kz_capability.py",
       "mode": "0644",
-      "sha256": "f80fe089ec2b1f7f241fb1e15967c2534a942e151e08dae3416cda5b0fe0ffb7"
+      "sha256": "5435b1b2da41b412ee351bc9594525ad1570255ef30cbe627f9770475e042e1a"
     },
     {
       "path": "ops/marshal/fleet_marshal/lanes.py",
       "mode": "0644",
-      "sha256": "4a648e19c94b3c5ff916f52c9e980bfcc0c5dd568144fa3bafc0491c257000bd"
+      "sha256": "9fdaddd4f86f4553f3e251c38c0105794545476e35ffe929981b693d1ca7868f"
     },
     {
       "path": "ops/marshal/fleet_marshal/ledger.py",
       "mode": "0644",
-      "sha256": "983de799bf36ff902ed96ad697378192e1244c09ea78fc642a58a30acf53096c"
+      "sha256": "91d80338b9397cdfaa8030ff26b3cbd501aba1d358b801e659e427a2f663247b"
     },
     {
       "path": "ops/marshal/fleet_marshal/linux_node_catalog.py",
       "mode": "0644",
-      "sha256": "fbbdf462d5ca8c6265dc13f4be0cceab64fcc674b0285f4be9eb7b541530ec83"
+      "sha256": "7c8296500a5cc1155d39492d9c528e60a24df8b7c4cb4bc089cb0a903421ecda"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/linux_node_sweep.py",
+      "mode": "0644",
+      "sha256": "e57e913a49c8ad6849c5251b6e3b1a92cba0b7b99b2c7c92f2958e4c7f453fee"
     },
     {
       "path": "ops/marshal/fleet_marshal/live_supervisor.py",
@@ -514,17 +644,37 @@
     {
       "path": "ops/marshal/fleet_marshal/node_add.py",
       "mode": "0644",
-      "sha256": "5c7a55dcb266507fa6966e56e67b5914ab937fef8683e3bcfab3eca702110318"
+      "sha256": "00c18c500d8ce674b96c07b793dc9bdbab6d7993f1823462192d2d1b83050d92"
     },
     {
       "path": "ops/marshal/fleet_marshal/node_add_protocol.py",
       "mode": "0644",
-      "sha256": "d7a7adf8a7bb390021adc8342ada57aac1d6357cb6c6d560f08169b70b301db2"
+      "sha256": "c42aff6aa9c3df2a1cadfb6a4754b159cf42e76cf1b91b6d194202e15921a7eb"
     },
     {
       "path": "ops/marshal/fleet_marshal/node_add_release.py",
       "mode": "0644",
-      "sha256": "d994301f34d39e6453cef9708fdba2c387a611566c7c27507b43a7da212c14cb"
+      "sha256": "0f7ae1f4a3f6870dada48e77a802f6501b7e8fa7a4f35227b2ff1c86b2bd741c"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/node_books.py",
+      "mode": "0644",
+      "sha256": "65bb8c25b86c72e1bf40abb18297555097619fc6b8c860abef7359488cf23b1f"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/node_contract.py",
+      "mode": "0644",
+      "sha256": "ca92973c3df81233118a12f7cfe2a7a1f645e1857043924fe5551b4302fca773"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/node_execution_profiles.py",
+      "mode": "0644",
+      "sha256": "f6f8f0df761ec4d57a24073a12a5b49fa79c6c8c05f39af35458e5a469903c23"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/node_reports.py",
+      "mode": "0644",
+      "sha256": "7b173995b64ea7a746f117c6f4cd69301f513128ed0a36f4bdc347f6fb47aba0"
     },
     {
       "path": "ops/marshal/fleet_marshal/nodes.py",
@@ -534,7 +684,7 @@
     {
       "path": "ops/marshal/fleet_marshal/owner_backend.py",
       "mode": "0644",
-      "sha256": "12dd0b01baa720674b6868f54ee5407ca8b15251efe9bd3c7c4e9972cf4df349"
+      "sha256": "cbdc3d0987a4bb59344c49130e0f37c8a58a97a70f5a0b97467f9011707b1aeb"
     },
     {
       "path": "ops/marshal/fleet_marshal/owner_client.py",
@@ -544,7 +694,7 @@
     {
       "path": "ops/marshal/fleet_marshal/owner_protocol.py",
       "mode": "0644",
-      "sha256": "9d8f9ca9364ccdb73adfa4385871e007dbdf0881bcca725abb0f7c6c2e08edd3"
+      "sha256": "37c39c7a32cdb66ed9f335ee9f1c8a00acc758a5fb99dce9f84fd552057c6ac8"
     },
     {
       "path": "ops/marshal/fleet_marshal/pg_test.py",
@@ -554,7 +704,7 @@
     {
       "path": "ops/marshal/fleet_marshal/placement.py",
       "mode": "0644",
-      "sha256": "68a068676466fd44f1a95370e45072a7912961ad3f3514197271a4a500289f04"
+      "sha256": "15d6467edda96ac0b49b3479e6247787a81f4c6e59dc50477da4cb74d1bf6bd0"
     },
     {
       "path": "ops/marshal/fleet_marshal/pro_codex_capacity.py",
@@ -564,7 +714,12 @@
     {
       "path": "ops/marshal/fleet_marshal/pro_retention.py",
       "mode": "0644",
-      "sha256": "dc8a8f359d8c4d54f0ee00343f5bf9681546cc8afe3abb7f1e94f7db21cc04cc"
+      "sha256": "2fbd7ea83d0a2b0413daa5040ad639543a244aca881d81d70196e32e20900c16"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/pro_salvage.py",
+      "mode": "0644",
+      "sha256": "d196444df2184239e7f1032ef119aec3cf4da6e182e2b742d922ca0d933fc61a"
     },
     {
       "path": "ops/marshal/fleet_marshal/profiles/__init__.py",
@@ -574,27 +729,42 @@
     {
       "path": "ops/marshal/fleet_marshal/profiles/public.py",
       "mode": "0644",
-      "sha256": "9e42124f439ae9cc8475aa776fb2ce09a0181be50fa937a9347ca7ad423d1f24"
+      "sha256": "9612c90454c4ea94c787d91ed37f8e72e86bc1ab51199434f26693d348a3a2cc"
     },
     {
       "path": "ops/marshal/fleet_marshal/prompts.py",
       "mode": "0644",
-      "sha256": "a2eea97263c97833a03ff4bfdeb8ec42b578a82c1263f21baece5d153640a498"
+      "sha256": "b35eb8d51b660974b7b73956f5a67e1156d982f7abd45ec82714758c7dc10b3c"
     },
     {
       "path": "ops/marshal/fleet_marshal/provider_watchdog.py",
       "mode": "0644",
-      "sha256": "8f8784c4f9fd107915cf5ade5485bb378ae4b994ce3cc47e977d7290af21d2c3"
+      "sha256": "50511fd9fff92c16adc5df2be5c07660c852067ca325c6647938b69149efe940"
     },
     {
       "path": "ops/marshal/fleet_marshal/providers.py",
       "mode": "0644",
-      "sha256": "eddbfbf522aa752ec0576670823a3e19f6ee363474b2f8f4ca518aabfc9516ef"
+      "sha256": "5a4dca59bd226d0d30a64642a8936611f8476324edc16e39db2d31298f2f3777"
     },
     {
       "path": "ops/marshal/fleet_marshal/provision.py",
       "mode": "0644",
-      "sha256": "af7ef554032cfa16e9e88f28dff688a4ffa3f0ac6aad8893f1b303fe55398b6b"
+      "sha256": "e646603d9b9bb6100aad6a8e5e98e7ff808b0f452f44af7c7219cb65fc181a11"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/pushed_results.py",
+      "mode": "0644",
+      "sha256": "8b846f4140f1abc956202c46a4362d91f939f71d151d5603b6ed601ff68f3075"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/question_marks.py",
+      "mode": "0644",
+      "sha256": "b8336d3a899404fcc260580f2491d4ae361e841bbe7c5a34d1ea64b813c037e9"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/question_notice.py",
+      "mode": "0644",
+      "sha256": "e24dc3f8cf6f08a7aae0996aeaa81771464f29243222ca6ac10882a9f5198188"
     },
     {
       "path": "ops/marshal/fleet_marshal/receipts.py",
@@ -604,17 +774,22 @@
     {
       "path": "ops/marshal/fleet_marshal/registry.py",
       "mode": "0644",
-      "sha256": "fd55f3b0485115572a543994bf1a73df7c2b7196ef78bc89cbaa91f0fdb93d89"
+      "sha256": "f00a68b37fc5aa5c30025a2c01bde9911822f2c16a1c18bb73ce1bf70ef0a110"
     },
     {
       "path": "ops/marshal/fleet_marshal/remote_capability.py",
       "mode": "0644",
-      "sha256": "39c1537ce1fef072fe1aa9dce030f92d910fdabef339ea36932607f6af57b989"
+      "sha256": "84efc96c2eda4dfaeac65a1de58d3e331a68ea9e6112ba390854bc984cd74375"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/repo_add.py",
+      "mode": "0644",
+      "sha256": "370580e3fa8dc5ffffdbd59f1611239c37afcc9cd4297fef705d553166d9e07d"
     },
     {
       "path": "ops/marshal/fleet_marshal/result_transfer.py",
       "mode": "0644",
-      "sha256": "0c8634ac5bd013211f0740f1632b410163e60c638083f4d4c742879113dbb90f"
+      "sha256": "bd19d12c6b28fd4c7edf590fa9b457b4db4d571a245452e97840440b323444b7"
     },
     {
       "path": "ops/marshal/fleet_marshal/resultfile.py",
@@ -624,7 +799,7 @@
     {
       "path": "ops/marshal/fleet_marshal/results.py",
       "mode": "0644",
-      "sha256": "917eb1d4710e267703dc70ce1570ddf329b37cbe78d3a6a2d8e961ea5c4da46b"
+      "sha256": "da9334fb79ae2a0172f0dac211654bb0a07c898f7eeff0bc97d1aea338468bec"
     },
     {
       "path": "ops/marshal/fleet_marshal/retention.py",
@@ -634,7 +809,7 @@
     {
       "path": "ops/marshal/fleet_marshal/roles.py",
       "mode": "0644",
-      "sha256": "7ea595f15b8a196f81e1564e0b9512bf153b8ec61dc424a6c6a1621aca3c5dbf"
+      "sha256": "4796cfad2c7989dba79f52bf8f1a873cf9f7e9ad44fccac9101da7d67a3d3a6d"
     },
     {
       "path": "ops/marshal/fleet_marshal/scan_values.py",
@@ -644,12 +819,17 @@
     {
       "path": "ops/marshal/fleet_marshal/scheduler.py",
       "mode": "0644",
-      "sha256": "c836a7011fda06de75a3282d09670fce6d784f9c9fa3d9e07f5539e4cea70335"
+      "sha256": "6bea1546b843babd1b85211121c0fe3bcf506f84d89d14dd5bbbc389caf46b71"
+    },
+    {
+      "path": "ops/marshal/fleet_marshal/shadow_reports.py",
+      "mode": "0644",
+      "sha256": "4779b65c6d8ef71dfde17862c46c52bdd00b05e3cce22ec4f7be7dbecd40c540"
     },
     {
       "path": "ops/marshal/fleet_marshal/state.py",
       "mode": "0644",
-      "sha256": "77a10b830abacaf48ed8bd1429b66ad9485e3132b856269f01ce0b70200bbea5"
+      "sha256": "3d52d06e52ed376de2e2ecb3a55f0b6c86e771e6a3e14ea65bf3ac0668725bce"
     },
     {
       "path": "ops/marshal/fleet_marshal/task_inputs.py",
@@ -659,22 +839,27 @@
     {
       "path": "ops/marshal/fleet_marshal/topology.py",
       "mode": "0644",
-      "sha256": "e340ca8f77d4cc5597d88e5b6caf7ff5e490e8220e23910f41b1c05e33327811"
+      "sha256": "59f30c6f50952dafa4217754d8e8c042318ce57327d71a6ee24c83391806d3ca"
     },
     {
       "path": "ops/marshal/fleet_marshal/util.py",
       "mode": "0644",
-      "sha256": "7c318a3dfa16d2865fca6a828162fe25dec830b4e210dab83a0ac3d59663350f"
+      "sha256": "99cc604d14755eb319669a5fb6d35758b4cf4bbece48dd15207a80ff93bd944f"
     },
     {
       "path": "ops/marshal/fleet_marshal/verify.py",
       "mode": "0644",
-      "sha256": "dbcc0c886111188df9e602898c33ce3802900900d62aa035906611767b9d8c6f"
+      "sha256": "8d10b965178a24063d9542d2a7c708502c0c3562eaf8e3faea227fc0ff2299a7"
+    },
+    {
+      "path": "ops/marshal/install/CLAUDE-NODE.md",
+      "mode": "0644",
+      "sha256": "2b9fc6a8e46dd91add89d030a20418f107c38d21daedb8b5e7e99ce638148d8b"
     },
     {
       "path": "ops/marshal/install/INSTALLATION.md",
       "mode": "0644",
-      "sha256": "d5173d876732aa8bc4012223714c19530ce9dbebc0e8ba80fb860444ca7cf2ed"
+      "sha256": "2e61a538539b99732afed3aa318398f0a315800ed01f9e6b84b37c0d0f7f7c8e"
     },
     {
       "path": "ops/marshal/install/ai-link-blob.service",
@@ -692,9 +877,19 @@
       "sha256": "77071916aa1f842e31ee7e3a59218b2a01e197e02b3acd71fafa19db365faa60"
     },
     {
+      "path": "ops/marshal/install/ai-link-control-compaction.service",
+      "mode": "0644",
+      "sha256": "cb004b0cbcaa0eceb75f90504b6f4b092a56273d54f961ea6a28e7a6951a1ce6"
+    },
+    {
+      "path": "ops/marshal/install/ai-link-control-compaction.timer",
+      "mode": "0644",
+      "sha256": "c28eb8c4fbe326f1cc1496a23d044b21635487a23765649cc86c93afad04cf81"
+    },
+    {
       "path": "ops/marshal/install/ai-link-control.manifest.tsv",
       "mode": "0644",
-      "sha256": "039b1167be8a8bb0f88716bbfe06020d66277879eedbdbee63d68d4061765011"
+      "sha256": "32aecdf0177cd10b8c0bceb3815a42f3e574bee35e7780fa332cccb5854ce63d"
     },
     {
       "path": "ops/marshal/install/ai-link-control.service",
@@ -709,7 +904,7 @@
     {
       "path": "ops/marshal/install/ai-link-model-report",
       "mode": "0755",
-      "sha256": "204fb061b53e3846572d5c8d9c1e1a6c2c51ff5a826b136e14197bdfe34193dd"
+      "sha256": "4dc0dd26d26bb21da5b9df6b872935055e3218ba5755a65630edc4cb46a817b3"
     },
     {
       "path": "ops/marshal/install/ai-link-model-report.service",
@@ -799,7 +994,7 @@
     {
       "path": "ops/marshal/install/clean-install-smoke.sh",
       "mode": "0755",
-      "sha256": "4acf13391b9e2653a2d607852eee83c9b2b88510be79bda9f5328a62a50418ae"
+      "sha256": "d24da299e4842463a5aa26bfb079b4b271a98e26024ff229886e007c89aa3eaa"
     },
     {
       "path": "ops/marshal/install/com.ai-link.agent-relay.plist",
@@ -819,7 +1014,7 @@
     {
       "path": "ops/marshal/install/controld.py",
       "mode": "0644",
-      "sha256": "cabe3c2cf43a16e82fbf2dc04a0c15e4a78c8ecb56c3a483d59df07603fb5a92"
+      "sha256": "a759cf56f8db061951458a4018ee02ce1879f852a5a8f4d9e3ba47f068feb7b9"
     },
     {
       "path": "ops/marshal/install/coordinator-install.example.json",
@@ -829,7 +1024,7 @@
     {
       "path": "ops/marshal/install/coordinator_profile.py",
       "mode": "0644",
-      "sha256": "4327e2bf3ed25694c9fc5456bed5d1a81fcd7be4038e850ab5040553245e7a23"
+      "sha256": "972406d6f21114dc41ffa3ae11faacf973d6240842ccadc668aa3f8aa5bcf8ee"
     },
     {
       "path": "ops/marshal/install/dr-archive.py",
@@ -854,7 +1049,7 @@
     {
       "path": "ops/marshal/install/install-ai-link-control",
       "mode": "0755",
-      "sha256": "679d0d0556c31c405d8455a8ca0367064a31d5c743628a555017f8ff7547041a"
+      "sha256": "9dce5db4ba7fdcd09b33230d0c0066bf1a32644c8d5df12b1e6a7b518842964e"
     },
     {
       "path": "ops/marshal/install/install-ai-link-coordinator",
@@ -864,7 +1059,7 @@
     {
       "path": "ops/marshal/install/install-ai-link-linux-node",
       "mode": "0755",
-      "sha256": "28b799abb0d976f6befbb1e19c6568f32f2a391b858d68d6f4cb222f165ff142"
+      "sha256": "8a4268901e1cbb2d233be76afdec7a1d626b08a4ead30784c9e46e9f6f1c3cdc"
     },
     {
       "path": "ops/marshal/install/install-ai-link-mac-node",
@@ -874,7 +1069,7 @@
     {
       "path": "ops/marshal/install/install-ai-link-owner-workstation",
       "mode": "0755",
-      "sha256": "0fc2bef695aef17bbc9d533fb00a37632066c6fb0d33d38225bab331c8a7aac0"
+      "sha256": "a1153d8289d2a4aa3029c282d54f1f221f872a1d9dfc2348e243889289d49627"
     },
     {
       "path": "ops/marshal/install/install-home-file.py",
@@ -884,7 +1079,7 @@
     {
       "path": "ops/marshal/install/install_profile.py",
       "mode": "0644",
-      "sha256": "09205dbcffc1bb48b166d0b854f95f662414e5ec08a0a69ff85206b337603f92"
+      "sha256": "107ea69fc44264f53c804d4c654a1bab13195d5e79de55c50b75b02e39539d62"
     },
     {
       "path": "ops/marshal/install/inventory-examples/builtin-lanes.json",
@@ -914,7 +1109,7 @@
     {
       "path": "ops/marshal/install/linux-endpoint-transaction.py",
       "mode": "0755",
-      "sha256": "3925364bc3f8ee246ed9119deb2882c9657a52d0d815a8916bae82284402f445"
+      "sha256": "5ce5193f7c5f6d076775200c07d78a7701a608c9d7f6c5100844469ff0b67b42"
     },
     {
       "path": "ops/marshal/install/linux-node-install.example.json",
@@ -939,7 +1134,7 @@
     {
       "path": "ops/marshal/install/mac-node-gate.py",
       "mode": "0644",
-      "sha256": "c1edaab5155566648d2347ea7d82e2840b1d42aea1aa90193db60ab8aa1f81f6"
+      "sha256": "d0c8a50314b200521e48fe737c34c8e8487f013bb1918b9f99dcab51fecc6e01"
     },
     {
       "path": "ops/marshal/install/mac-node-runtime.sh",
@@ -959,7 +1154,7 @@
     {
       "path": "ops/marshal/install/mac-node-transaction.py",
       "mode": "0644",
-      "sha256": "208e08903cdee28405f0e33b8cbc1ce1b3f63b359c6162c22f0cdaa977333ec3"
+      "sha256": "06afd4e6f8d7988aef05089e6339ed1fc285d09faf2e7bb11d279e3862bf7a7e"
     },
     {
       "path": "ops/marshal/install/mac-node.example.json",
@@ -967,19 +1162,24 @@
       "sha256": "693a89ccb054d10b58ac0cc7fd7c8ddea4e201f265b959f8ee12e7146e9a5699"
     },
     {
+      "path": "ops/marshal/install/marshal-node-join.sh",
+      "mode": "0644",
+      "sha256": "be639a1cffef7c9b9f2b737c356fa7b34870dcc75281d654df221fd0ae53c50f"
+    },
+    {
       "path": "ops/marshal/install/marshal_install.py",
       "mode": "0644",
-      "sha256": "d9498ea37bbfb889a146a9c35609ec6483f4cb0d6df9ff06e6cd915917772843"
+      "sha256": "120e7b063d126b905ab7a5ab4a4b267689544168fcd2c31ff94773ec1a09f2ff"
     },
     {
       "path": "ops/marshal/install/marshal_node_add.py",
       "mode": "0755",
-      "sha256": "023558601d62df5504125237cfe79f1ae2a0510f819447c043afa8ff981052af"
+      "sha256": "068c96f14a159619159531c6e96393ab460ce7ecc3e55b7b04a30173e6a1fdee"
     },
     {
       "path": "ops/marshal/install/marshal_upgrade.py",
       "mode": "0644",
-      "sha256": "d4fbc13783ffbe3382a70423fa695cb1ed9bad008d3a822904a90c9e90d170f8"
+      "sha256": "0ac6a545398a684fe8fa9a7b849995916097cb354286507ca68b360f156d77b8"
     },
     {
       "path": "ops/marshal/install/node-conformance.py",
@@ -999,7 +1199,7 @@
     {
       "path": "ops/marshal/install/ownerd.py",
       "mode": "0644",
-      "sha256": "435dce8df66a38df622c00dcd294179841b456cf61f5d55202835d51fbe6a5f4"
+      "sha256": "07458bb488c5a5a35398e8236bbcf11ead837a5e4e1e53caf0b80339dfe0f966"
     },
     {
       "path": "ops/marshal/install/private_endpoint.py",
@@ -1009,12 +1209,12 @@
     {
       "path": "ops/marshal/install/pro-agent-relayd.py",
       "mode": "0755",
-      "sha256": "430c6877fbdb6bab5d0c89de1f055260dacd6aa06273b225f257a62bfba9e24b"
+      "sha256": "dd3be5183d44e673c08da53b525ddcb7a993be1a5ea2d5ed96283310881bfef9"
     },
     {
       "path": "ops/marshal/install/pro-endpoint-transaction.py",
       "mode": "0755",
-      "sha256": "8c83292b3e60d2bc2abc3cacc238717ecc86664adab2b878190a874bcebb76a3"
+      "sha256": "8a802b8b926b7e08b067a13294166652d55d2ea2ded3c1a1a2db701fe7623536"
     },
     {
       "path": "ops/marshal/install/retain-install-rollback.py",
@@ -1024,7 +1224,7 @@
     {
       "path": "ops/marshal/install/safe-uninstall-path.py",
       "mode": "0755",
-      "sha256": "7daeb91df0c96c227129ce7595b7f38fe5b23409b04b4483aa6581b388d9803d"
+      "sha256": "ba84d6f6d71bcde5dedd071685cb7f56ad799fcc869b1170008d2168c57057ce"
     },
     {
       "path": "ops/marshal/install/snapshot.py",
@@ -1034,7 +1234,7 @@
     {
       "path": "ops/marshal/install/stage-inventory.py",
       "mode": "0755",
-      "sha256": "5226b56443e74f0a7dd8269ab354ff5f34fb1e29c14c07318fc28bec2466bc61"
+      "sha256": "9f8e064d35a3c1baef40ff6063654c4926fa47463e481f0fb9df81b5f5dcf8c5"
     },
     {
       "path": "ops/marshal/install/test_owner_workstation_profile.py",
@@ -1044,7 +1244,7 @@
     {
       "path": "ops/marshal/install/uninstall-ai-link-control",
       "mode": "0755",
-      "sha256": "90731cf30ceca26d2199707e67e4312c0bc04800933f0321ce5d38f693627520"
+      "sha256": "57302a7b1aeea30e8e1ccec26891742d249df7f238b9f04af9be53a985d7352d"
     },
     {
       "path": "ops/marshal/install/uninstall-ai-link-coordinator",
@@ -1054,7 +1254,7 @@
     {
       "path": "ops/marshal/install/uninstall-ai-link-linux-node",
       "mode": "0755",
-      "sha256": "b9cff6ac964288cd2896e3e9d73fc134a791ef75f88ed211ff0d627f8f21b686"
+      "sha256": "f47ae32fd86263b2d1656f1e34932b9030b8939c3045ab186d40f4aa9b66a9a0"
     },
     {
       "path": "ops/marshal/install/uninstall-ai-link-mac-node",
@@ -1064,7 +1264,7 @@
     {
       "path": "ops/marshal/install/verify-ai-link-control.py",
       "mode": "0755",
-      "sha256": "f5765bf7f2b86b98ca0465d7741ee350514bd763be8677c7853c28163691b521"
+      "sha256": "fd469c479f7b06a703c7a4251b66587b4dff81425253596d6fe5e15dd0ee2216"
     },
     {
       "path": "ops/marshal/install/verify-ai-link-linux-node.py",
@@ -1074,7 +1274,7 @@
     {
       "path": "ops/marshal/install/verify-endpoints.py",
       "mode": "0755",
-      "sha256": "004bde7ef3bd64c4258a61d8e3c61491ad84b14e164231bfaa3492af81ddd9a4"
+      "sha256": "89c40c7926d3b0e11ec817647426d4341c3ba710dfdeb410a8ab84489042e2df"
     },
     {
       "path": "ops/marshal/install/verify-install.py",
@@ -1334,7 +1534,7 @@
     {
       "path": "ops/marshal/skills/marshal/SKILL.md",
       "mode": "0644",
-      "sha256": "6e31d85992091adfa9e865bf915304968007c0c1500a870975162f8a1e8d8d47"
+      "sha256": "1f72e701ef824a60d45e6c4a426f4a5ba5fdb8975a2053eb465bb6d137db5717"
     },
     {
       "path": "ops/marshal/skills/marshal/evals/evals.json",
@@ -1344,7 +1544,7 @@
     {
       "path": "ops/marshal/telegram-owner/README.md",
       "mode": "0644",
-      "sha256": "0c8b1e3f506167b097c0db341d7e139434794ca7797115133dcb744a7041f054"
+      "sha256": "5f68b5048eca639fd3f6373b21857ef26fb56d23ffeae942e679ccdf3b36266b"
     },
     {
       "path": "ops/marshal/telegram-owner/ai-link-telegram-owner",
@@ -1374,7 +1574,7 @@
     {
       "path": "ops/marshal/telegram-owner/fleet_marshal_telegram_owner/app.py",
       "mode": "0644",
-      "sha256": "afb7caa92b783fea6a052bc7d9fcd5e51af8caef233c0a639d230cdfa67bee7b"
+      "sha256": "bee9943a13b667d4871f77be55bfece557cce407b4f08f2859043417b1660944"
     },
     {
       "path": "ops/marshal/telegram-owner/fleet_marshal_telegram_owner/config.py",
@@ -1394,17 +1594,17 @@
     {
       "path": "ops/marshal/telegram-owner/fleet_marshal_telegram_owner/store.py",
       "mode": "0644",
-      "sha256": "34e67c05547c163c1bdcbf1716184dba3d4cad954d684c782d044eed50cedc7f"
+      "sha256": "422f0a9bf05e1c74e265b186e63293e64472e01fd2bf24b2bbd3714c8c053c79"
     },
     {
       "path": "ops/marshal/telegram-owner/fleet_marshal_telegram_owner/telegram.py",
       "mode": "0644",
-      "sha256": "44213fbf77db24b1649fc8c1d3227ec4f66a573cba83637826c949ff8aa174e3"
+      "sha256": "66f3f113e899f23430380dbaedb01a181b3418937d69b9e57500d2fee3db4cec"
     },
     {
       "path": "ops/marshal/telegram-owner/fleet_marshal_telegram_owner/views.py",
       "mode": "0644",
-      "sha256": "090a52f537b718601d92542ad7055c8f087ec3858674ad2086ee9222b5b14530"
+      "sha256": "cf87a3da7cb25d586f21941ef6826093f3ee2d2e50f75ef8db5ecc36e975bde0"
     },
     {
       "path": "ops/marshal/telegram-owner/install/assert-poller-stopped-disabled",
@@ -1449,12 +1649,22 @@
     {
       "path": "ops/marshal/telegram-owner/tests/test_owner_bot.py",
       "mode": "0644",
-      "sha256": "1ad871bbcac10cc6446ceadd99e90dbcd23d6273af1fc4ac851e567f4bdcc81f"
+      "sha256": "21784d5da419ded09437611470383d4dcb276f804785a70be95688ce31d4b418"
+    },
+    {
+      "path": "ops/marshal/telegram-owner/tests/test_owner_cards.py",
+      "mode": "0644",
+      "sha256": "7a3cd83c24c2e1c46deee0c856258a47459ffb90b908eb598872e262c0d34e4b"
     },
     {
       "path": "ops/marshal/telegram-owner/tests/test_packaging.py",
       "mode": "0644",
       "sha256": "94818235cd5f0ceb1ca8134df8f7fa202ff6fc8769d27ed8c36385d7596c9303"
+    },
+    {
+      "path": "ops/marshal/telegram-owner/tests/test_retry_answers.py",
+      "mode": "0644",
+      "sha256": "2f95c54c3ffcb64c08789222f172dfb71121e8f587979f6317cb1f5bf55077f2"
     },
     {
       "path": "ops/marshal/telegram-owner/tests/test_startup.py",
@@ -1484,7 +1694,12 @@
     {
       "path": "ops/marshal/tests/app_server_canary.py",
       "mode": "0644",
-      "sha256": "6105cf12be27237e0fd0d56114495275313bdee42cf0a05200a58e7af25e38f9"
+      "sha256": "bd6aa0c8a2f4b49310e47e7c177c561e2a818c058fdd7c41647a5612b3121b27"
+    },
+    {
+      "path": "ops/marshal/tests/benchmark_control_compaction.py",
+      "mode": "0644",
+      "sha256": "f5018c23e1cf1d7e7d5d9e83ad61c8c45877941f574ff0e6273c2261cf7ece8e"
     },
     {
       "path": "ops/marshal/tests/handoff_cli.py",
@@ -1494,7 +1709,7 @@
     {
       "path": "ops/marshal/tests/harness.py",
       "mode": "0644",
-      "sha256": "b0c614b5381d0aa19af7550fc312442db0ca53e3632b74aa3c146069d176eeda"
+      "sha256": "fc22c5cc6c2706f62129983e3dd584f07baca45063f4de4a3185140720085239"
     },
     {
       "path": "ops/marshal/tests/managed_pg_smoke.py",
@@ -1515,6 +1730,11 @@
       "path": "ops/marshal/tests/test_adapter_contract.py",
       "mode": "0644",
       "sha256": "78ff4bb5541bb551c00027fd2f03f639a084d68a1e882bb7f53f42252a6540e9"
+    },
+    {
+      "path": "ops/marshal/tests/test_adapter_failures.py",
+      "mode": "0644",
+      "sha256": "3935690fb181e3bbe27225608eaf913a241f544fe05736becfb9bc02314f585e"
     },
     {
       "path": "ops/marshal/tests/test_admission_retries.py",
@@ -1539,12 +1759,17 @@
     {
       "path": "ops/marshal/tests/test_alink_consult.py",
       "mode": "0644",
-      "sha256": "6ceee007e4131eaf38727aad53010b82e6edf48c08d92c85040703a1617f6519"
+      "sha256": "a4b18da6473da256994e4188b4faeda2a5040c1a67df0f2ad6b465ed5009ec42"
+    },
+    {
+      "path": "ops/marshal/tests/test_alink_leave.py",
+      "mode": "0644",
+      "sha256": "73117967b7efcb77b52223910431ce92729e99a69953f9962e5af214ce04b629"
     },
     {
       "path": "ops/marshal/tests/test_all_mine.py",
       "mode": "0644",
-      "sha256": "1fcc7d22810445293f62d575b171d7d715213f8d585edcde5f0e6a12d80d720f"
+      "sha256": "c52e73132b8bb97a41e75aedb54445cebbbd87385f7725f6c645591e9a6b33b2"
     },
     {
       "path": "ops/marshal/tests/test_app_server.py",
@@ -1557,9 +1782,19 @@
       "sha256": "7bb967eec1f5eb8768a77a1a75216d4b5859143a035ed93a9951104f1ec33a03"
     },
     {
+      "path": "ops/marshal/tests/test_approval_recovery.py",
+      "mode": "0644",
+      "sha256": "b610a91ee8a0ee6f57aeb4038ef9da202090534df33b7b3a4c7c900cbea7fdfa"
+    },
+    {
       "path": "ops/marshal/tests/test_astra62.py",
       "mode": "0644",
-      "sha256": "e6fd17b2baada77a233ea04b5f38eb4005abc04c76e7a7d18673b6896ed9c6c0"
+      "sha256": "d671fda70fb030e35d099fb36ac39e86f5b8049e092105df83be9276e2fbb88e"
+    },
+    {
+      "path": "ops/marshal/tests/test_astra63.py",
+      "mode": "0644",
+      "sha256": "995fee15d3b84a70e5b4a159d60cfc814d9efe50b8a301f9e981419801aee10a"
     },
     {
       "path": "ops/marshal/tests/test_astra_apply.py",
@@ -1569,7 +1804,7 @@
     {
       "path": "ops/marshal/tests/test_astra_investigate.py",
       "mode": "0644",
-      "sha256": "24e36a05320dfe178a048ae794309100f29658b88c5cde66ad5ef8b629ca7812"
+      "sha256": "c980195a2e622ecb127b24b032c31ca28dfd7a4daa7fb27ee4fe5448d32e621f"
     },
     {
       "path": "ops/marshal/tests/test_atomic_install.py",
@@ -1589,7 +1824,7 @@
     {
       "path": "ops/marshal/tests/test_broker_cache.py",
       "mode": "0644",
-      "sha256": "bddcd0c27c98b5b9e599cb555b60971ed1edea4f40c59e5ed75c3eb3e2af53d2"
+      "sha256": "58fd1d440016e009fcefcbf704c33acc8c6d9c1b936bb6ed2d345e2db264c9cc"
     },
     {
       "path": "ops/marshal/tests/test_capability_lane_kinds.py",
@@ -1604,7 +1839,12 @@
     {
       "path": "ops/marshal/tests/test_catalog_reuse.py",
       "mode": "0644",
-      "sha256": "1e691c75e6db6019602de13dc621940cbc54e0dc00dd4b5596583b693041e17c"
+      "sha256": "6952ed771a9f8629f8ee4d5695cb93ff2f2281fe525eeeb31307c3097c115031"
+    },
+    {
+      "path": "ops/marshal/tests/test_center_health_warmup.py",
+      "mode": "0644",
+      "sha256": "1e992424866a48242e8f33b236edd9aec3a190fb40f75a2395fd1c246a650f62"
     },
     {
       "path": "ops/marshal/tests/test_center_lock_events.py",
@@ -1617,14 +1857,24 @@
       "sha256": "63381ec3ba14e5f90c61df7ea4f80b3307d49d6e3282a4063cce4c7dd397fe8d"
     },
     {
+      "path": "ops/marshal/tests/test_claude_onboarding.py",
+      "mode": "0644",
+      "sha256": "951a616a004450ab4a678071bee496d6f8880fff328508812fc8ea1c2752bb0a"
+    },
+    {
+      "path": "ops/marshal/tests/test_claude_pair_transaction.py",
+      "mode": "0644",
+      "sha256": "4468f3480be33831ae042c74aafb57bcd10fb5ffa515644fa26e65e112120801"
+    },
+    {
       "path": "ops/marshal/tests/test_clean_install_smoke.py",
       "mode": "0644",
-      "sha256": "491dbd58e6f86dacf6573a76fdac20496fe8ba5c8ecbaf23cc2625593fffa4c0"
+      "sha256": "5a41a01b653477d11d02f8d8b005eebe7b862c90f92e37bc01e0eb555912dc79"
     },
     {
       "path": "ops/marshal/tests/test_cli.py",
       "mode": "0644",
-      "sha256": "e9221c3d8d3073328c2d6dd48792bb0863f088e4500dca7a9a9a5c80d2c35708"
+      "sha256": "ec57af100c3f6463cd79c44029678a8b8b679cf8fee8f45fc796444193f42df1"
     },
     {
       "path": "ops/marshal/tests/test_cli_round2.py",
@@ -1642,19 +1892,54 @@
       "sha256": "40e810b028b54112463b0416602a4afb92f9f2214f60a755a41d6defa52465b5"
     },
     {
+      "path": "ops/marshal/tests/test_codex_onboarding.py",
+      "mode": "0644",
+      "sha256": "a63413bf21ce9cd6834971a92f01104c344fe6451e5c240d0858ec6c920f4f4e"
+    },
+    {
       "path": "ops/marshal/tests/test_codex_records.py",
       "mode": "0644",
-      "sha256": "6c8afcde104dc84aead9988ce6b7943a2caab45fb2a46d9bf68c8fb188ce0a90"
+      "sha256": "a9946318e458cc166d9e1accebae9c962ddd6eb9e7e79f36f84ce21bc1b80e20"
+    },
+    {
+      "path": "ops/marshal/tests/test_compacted_cleanup_cli.py",
+      "mode": "0644",
+      "sha256": "d694ed17e4d3fd7c0c805644a823e3d8a9560be3302bf68ad5376fb8a5366823"
+    },
+    {
+      "path": "ops/marshal/tests/test_compaction_integrity.py",
+      "mode": "0644",
+      "sha256": "a6033426603a645e973bdae249930f3253168d93c7c05ab74ebf972e6d4f07b3"
+    },
+    {
+      "path": "ops/marshal/tests/test_compaction_locking.py",
+      "mode": "0644",
+      "sha256": "85f91c8f5ac23aa699cccb860931936570eb8d4e12d3ae2bdb340e1a086da957"
+    },
+    {
+      "path": "ops/marshal/tests/test_compaction_projection.py",
+      "mode": "0644",
+      "sha256": "6486b7f00dd95e8b6fbe850abba0ca36607de9be4af0d374bbe35e87200db7d6"
+    },
+    {
+      "path": "ops/marshal/tests/test_compaction_selection.py",
+      "mode": "0644",
+      "sha256": "ba0122dcf0e99e73392883cb25ebb07af68a1d9b2e40bdc5f94c8310d0bec96b"
     },
     {
       "path": "ops/marshal/tests/test_control_backup.py",
       "mode": "0644",
-      "sha256": "9a64d5d55da3742be6f1f7a0fd70f62c8eb8d6d74395b850aa1f1e780cfcca0f"
+      "sha256": "ce8b2359c0c3752c79ea87e714ba93e4f4ec4f5b668d9db7159cfae5837e7e67"
+    },
+    {
+      "path": "ops/marshal/tests/test_control_compaction.py",
+      "mode": "0644",
+      "sha256": "e3f168cd47f1a7e1c537d229a949bbbb8f5eb6e9349e28587765c4ebacace7c2"
     },
     {
       "path": "ops/marshal/tests/test_control_plane.py",
       "mode": "0644",
-      "sha256": "2e329159aaf83838625bf7601277c25aab23f1523d835d18f1283baba03862fe"
+      "sha256": "fec39bea44d12992398f529dc33d927fc3680f890693f5d2c2460bc9ca74871f"
     },
     {
       "path": "ops/marshal/tests/test_control_projection_cache.py",
@@ -1697,6 +1982,21 @@
       "sha256": "45abf168c9783258ab96128a75796aceae96cdbe0965f8758e66632774ab4fdd"
     },
     {
+      "path": "ops/marshal/tests/test_dot.py",
+      "mode": "0644",
+      "sha256": "ec8f9ccb32ea2bd7a49cb959014f328936273a03a082db1a2b3cebc42db1eaa4"
+    },
+    {
+      "path": "ops/marshal/tests/test_dot_cli.py",
+      "mode": "0644",
+      "sha256": "d9087b9e02fb771bff1e435b6163e03b32ac0b57259a4f0bbcd5963f1d55008e"
+    },
+    {
+      "path": "ops/marshal/tests/test_dot_worker.py",
+      "mode": "0644",
+      "sha256": "30e9c517ec552125e75e3bea0179e58a64d355d148c1db0e03a48a2e127f6837"
+    },
+    {
       "path": "ops/marshal/tests/test_dr_archive.py",
       "mode": "0644",
       "sha256": "380d8d54bd6799aa659f243b05f9729f8a470b4cb2134bb9da96bb1aa47a47f8"
@@ -1712,19 +2012,39 @@
       "sha256": "17f6a9760617c67fbd4c20cf30da835cab69ddcb81595f98402cb311535a4bf8"
     },
     {
+      "path": "ops/marshal/tests/test_dynamic_adapter.py",
+      "mode": "0644",
+      "sha256": "60aaba31945579cb08270e8fb70a2c84a5daabf98be0f93c3eb5c5b0e3824774"
+    },
+    {
+      "path": "ops/marshal/tests/test_dynamic_labels.py",
+      "mode": "0644",
+      "sha256": "b2d00e10b7cd51480578d2bdfad17aaf55f85ae03b60bc0923f863fb67faa2b1"
+    },
+    {
+      "path": "ops/marshal/tests/test_dynamic_models.py",
+      "mode": "0644",
+      "sha256": "eb125674df78e6c7b8d6833de666fea85188a767a96efd7c6510af1d7feb56e1"
+    },
+    {
       "path": "ops/marshal/tests/test_e2e_fake.py",
       "mode": "0644",
-      "sha256": "d9b4472d88929a528a64a6f776ffe6510d94b1b0775081c7fd08f980d06bbca9"
+      "sha256": "f48b1c7468a6e6c38b7cf0213c0efbea45efc51f746ba3ac5bc7a66f045a07c1"
     },
     {
       "path": "ops/marshal/tests/test_endpoints.py",
       "mode": "0644",
-      "sha256": "df7a898b849135e9a5c3d5ba4cf999f24c9180d6496a9f5b4be219c0b81f8b52"
+      "sha256": "26e8cf781f2884d65230687df32e96daa2406d8cb5d51a2f034858ed59d122b5"
     },
     {
       "path": "ops/marshal/tests/test_engine_round2.py",
       "mode": "0644",
       "sha256": "4ee13548e07dcb4a416e7ff97aca4285c8e2939c3d8b1563e04b776757fdba2a"
+    },
+    {
+      "path": "ops/marshal/tests/test_file_compaction.py",
+      "mode": "0644",
+      "sha256": "057fa4d539399058be3922d470e9f2fcc085b88173cbc97eeb705978dc43893c"
     },
     {
       "path": "ops/marshal/tests/test_grok_lane.py",
@@ -1734,12 +2054,12 @@
     {
       "path": "ops/marshal/tests/test_group_refresh.py",
       "mode": "0644",
-      "sha256": "25c2a35abf897a6fdb686cdf99192dc36ccefdc374b0c5afde3a8cde75f3c3de"
+      "sha256": "59b8a640c0d0b4a28e7f98bb66dc1ec2b100f2e98b9b6686e046ca0f9e580c2b"
     },
     {
       "path": "ops/marshal/tests/test_handoff.py",
       "mode": "0644",
-      "sha256": "1f35d5d057f4dfebf2a6c373f62dd6b4741827a91e30cdc7d1f52ec26c66ba3e"
+      "sha256": "01c3538755b5968a2adc540fcd5a707b70d3ac4562a96b71a6203cc5d5dcfd62"
     },
     {
       "path": "ops/marshal/tests/test_hardening.py",
@@ -1747,19 +2067,29 @@
       "sha256": "52bf27527869a4dd3ddba0c794afc8967a7314d7e9b0601f88026d7878a0273d"
     },
     {
+      "path": "ops/marshal/tests/test_host_git.py",
+      "mode": "0644",
+      "sha256": "b67eaff5c88fc6a67785db50d21a69393453c55a8cf8dcdb8a50d62c63a3255d"
+    },
+    {
       "path": "ops/marshal/tests/test_host_lanes.py",
       "mode": "0644",
-      "sha256": "8a8df8b936a5035bfe6d0c5dfe9000a4b7f4a306bbad4c353e75d96aaac33632"
+      "sha256": "3f147ebfc2fd18fe00447fb1f6bec881ae76543a4fa144822e9a0536b84a94e2"
     },
     {
       "path": "ops/marshal/tests/test_identity_floor.py",
       "mode": "0644",
-      "sha256": "530ea66bded26b655dbe456639a588e7e2f561e5e096a032724a3072d20c88fc"
+      "sha256": "f7facca3652cd58b04fa4379bb15276b765688f106ef32b2351128ec78427c5f"
+    },
+    {
+      "path": "ops/marshal/tests/test_import_only.py",
+      "mode": "0644",
+      "sha256": "b6220ac9a90bb57e0bfc9e82c1f70debc6b15e8d08fc72f1e5e73068d0ccbc55"
     },
     {
       "path": "ops/marshal/tests/test_inherited_delegation.py",
       "mode": "0644",
-      "sha256": "e31d2c1d8c2006a74bb6cf6fe1b2b5368c953a5e1908d7c03890d776214a6aa8"
+      "sha256": "a931e3df2a804ebfa2fd92ee2fbe73b14302ecc1c0465b3f01bd630b859d3c9e"
     },
     {
       "path": "ops/marshal/tests/test_install_home_file.py",
@@ -1774,12 +2104,12 @@
     {
       "path": "ops/marshal/tests/test_install_verification.py",
       "mode": "0644",
-      "sha256": "8900cd5440100eca0cb748d9fe1221a69afb7a8d0a4d1629b44de357aad8a818"
+      "sha256": "5455ef7aa3c4dca5c910cfac9971c3204d1a4cb05e4eee6c3e14e050505c04a4"
     },
     {
       "path": "ops/marshal/tests/test_inventory_agents.py",
       "mode": "0644",
-      "sha256": "3f99c95dcdcc9e4f8eb27b8c54290536b1f4c97c8324fa9154db2833851f4cb1"
+      "sha256": "25d62f506ebf6ec9d0244eee8a0130d5b41f1a06e81324a761bad7e797ae9829"
     },
     {
       "path": "ops/marshal/tests/test_inventory_source.py",
@@ -1794,12 +2124,12 @@
     {
       "path": "ops/marshal/tests/test_kz_boundary.py",
       "mode": "0644",
-      "sha256": "5f4b4b7881e7199555bda9539f4c6839325dff6f6b0f5ff767fb70842bb0b910"
+      "sha256": "2bb95dd0bdc0ea72ccb8befb43de96a5abbbbed567e7b7ff4593f620d3b7392d"
     },
     {
       "path": "ops/marshal/tests/test_kzc_wait.py",
       "mode": "0644",
-      "sha256": "a164fdfc0738a8c4920f804435cf53333f36384aa7fea5f70e157fcb4c570b4f"
+      "sha256": "09af4c0c75e833a1714dde0d97cafcc8c6752f6db9cee397f3a09800cada6c83"
     },
     {
       "path": "ops/marshal/tests/test_lane_target.py",
@@ -1814,22 +2144,27 @@
     {
       "path": "ops/marshal/tests/test_launch_template_replay.py",
       "mode": "0644",
-      "sha256": "82d5ec259aa4372133922145f6c200118aa3e58584c74ba7862ceffb5195177a"
+      "sha256": "2c3d5106a78aeb4aa05b31ca8dc45c16e6059862cf6dbc93d6bdc202b7962a88"
     },
     {
       "path": "ops/marshal/tests/test_lazy_sources.py",
       "mode": "0644",
-      "sha256": "4f3995c5328174872162eedca9f0b87570749ead8d10aa4b1ddecc0db7775d63"
+      "sha256": "95cfad25105de6f5e9b1180f43ae636d309811452f49690c281e29aadf552915"
     },
     {
       "path": "ops/marshal/tests/test_lease_recovery.py",
       "mode": "0644",
-      "sha256": "3e49f755cb256865ddc1d2c2483e02dc44ecaf96624ca41a2b49d898b93fb7f4"
+      "sha256": "120fbd70e333e12da2c6522c7e938b0bf5e31c4faa9143bc0c1ad498079aea13"
+    },
+    {
+      "path": "ops/marshal/tests/test_ledger_limits.py",
+      "mode": "0644",
+      "sha256": "8a3d58b33fc46bb170add3797002f2c46cfb1413c61bb272177228a2d2da5610"
     },
     {
       "path": "ops/marshal/tests/test_linux_node_catalog.py",
       "mode": "0644",
-      "sha256": "17262d5fdb51b4ad0b0e1051742025abbb9bae421c9399e8efbd2e108d56494c"
+      "sha256": "f148c1fd444c5a5b5c122100a941b4fc9c32db0a927196d7536f2daf0face4d1"
     },
     {
       "path": "ops/marshal/tests/test_linux_node_gate.py",
@@ -1837,9 +2172,14 @@
       "sha256": "5dd3ecd3725d408cfc105f193432b827ff37ab2738f4ca647840c57fae2367e6"
     },
     {
+      "path": "ops/marshal/tests/test_linux_node_sweep.py",
+      "mode": "0644",
+      "sha256": "b16703beb9193508747e72840e127d0ff1c1b146d79ba018b7bbe7e56ad29a32"
+    },
+    {
       "path": "ops/marshal/tests/test_linux_public_transport.py",
       "mode": "0644",
-      "sha256": "3c8a814fe97f2baf5e22421abe37b971f74c8ee69fb63281d20dc276b60cf971"
+      "sha256": "8fceb1b7c70d38fa49869f28ada71fa6db1093c3fd80a4bd6ce63ea7ed04f4b5"
     },
     {
       "path": "ops/marshal/tests/test_live_control.py",
@@ -1874,27 +2214,27 @@
     {
       "path": "ops/marshal/tests/test_manual_fast_ack.py",
       "mode": "0644",
-      "sha256": "7c56fa3c56872e0795c018169c0ea159c7892556d78b0590d62af0c338077413"
+      "sha256": "bc98adf54e28b1b674cd57e455058941ad0fc85676ab3a4b60fa2a166cb66ccc"
     },
     {
       "path": "ops/marshal/tests/test_marshal.py",
       "mode": "0644",
-      "sha256": "256266ae2fd2ca1b5cfb14b051b4fddabd67e38c1db0a2d5536c8779f63d4ecd"
+      "sha256": "6a45e474de72a7a66a46aa100f343a6fcbbb26300eeeb855a3138a20a35894d7"
     },
     {
       "path": "ops/marshal/tests/test_marshal_install.py",
       "mode": "0644",
-      "sha256": "bbdb51eb60d28c4222d35b7d0a0eb799b407ef8755772e4a8301abeb672f76ad"
+      "sha256": "dca6d4c5c3c2b8c6ff9f8aecf67cf7b2ecfd8e53612873bfc720492a70210d7b"
     },
     {
       "path": "ops/marshal/tests/test_marshal_node_add.py",
       "mode": "0644",
-      "sha256": "31f8201c66147f008ace742ffe7a9c22f70966ca89afedfc48ff6db99e65d43e"
+      "sha256": "ab9a84efb8a9cf8f1bf82c1a871c5fb55598a70f18af38a12fedfe8d2e2fbf02"
     },
     {
       "path": "ops/marshal/tests/test_marshal_node_add_transaction.py",
       "mode": "0644",
-      "sha256": "fef3ae2ea14e90fc98f58f74562ece51a2a946e8a7669d32224a6156b080c38a"
+      "sha256": "1c1b057689607baf0f9b2895cd914d2e56d9a1fdb06b16e2f4f4bd301d040dbe"
     },
     {
       "path": "ops/marshal/tests/test_marshal_upgrade.py",
@@ -1914,12 +2254,22 @@
     {
       "path": "ops/marshal/tests/test_model_selection.py",
       "mode": "0644",
-      "sha256": "5a6c44ef8ebd21f125c54b5a3b3c53b69cc66441b26db23c78fd974a3afe02a8"
+      "sha256": "596633441e9108a8323ebe84a09eb62c3ceeb17dc3f40ad32b6b571d48207107"
     },
     {
       "path": "ops/marshal/tests/test_node_add_release.py",
       "mode": "0644",
-      "sha256": "5e5a63156b1ad073797804582720a7cc3002d14a59275f047c5450b312877941"
+      "sha256": "a5551a6f47ecb6603b393d465fdefb937e6e1519ffb9ab1252dd89d52a6bf4e8"
+    },
+    {
+      "path": "ops/marshal/tests/test_node_books.py",
+      "mode": "0644",
+      "sha256": "204353f451284f06eb63946678fc6cb9e61550763bee567a597eee489443e669"
+    },
+    {
+      "path": "ops/marshal/tests/test_node_execution_profiles.py",
+      "mode": "0644",
+      "sha256": "ae5491b0d2caca91397c9ab16bb9c71b022ae671575234ee5f496366ce39c145"
     },
     {
       "path": "ops/marshal/tests/test_node_transport_limits.py",
@@ -1934,7 +2284,7 @@
     {
       "path": "ops/marshal/tests/test_owner_backend.py",
       "mode": "0644",
-      "sha256": "2644086f782c62529a639d1bb57811cea2231bd09cec2cc4277c21358295bfe4"
+      "sha256": "f65b85ffa69d48dc5810bd3f922d8bb6576a2e0f7ab57bce971c36094af0b1b7"
     },
     {
       "path": "ops/marshal/tests/test_owner_blobstore.py",
@@ -1944,7 +2294,7 @@
     {
       "path": "ops/marshal/tests/test_owner_cli.py",
       "mode": "0644",
-      "sha256": "5fa5eb5f4c390b05dbc700caaa42d2aefb89171bfd51ff6762c0c6dcec699b77"
+      "sha256": "bb23fbcd2daf9524409a22dea2d88fe2bb3b5c8433e8d71be6a059c15c52a7d4"
     },
     {
       "path": "ops/marshal/tests/test_owner_client_gateway.py",
@@ -1964,12 +2314,17 @@
     {
       "path": "ops/marshal/tests/test_owner_protocol.py",
       "mode": "0644",
-      "sha256": "08c3ff682081a2aa6f94787e4af33e44cdcdf6141fa1f57d0b53e4ab80aa7b82"
+      "sha256": "85755d27b5c06c2e50133a3bd89df5d311c6fda0e88f04ee32e00772e7789b4e"
     },
     {
       "path": "ops/marshal/tests/test_ownerd.py",
       "mode": "0644",
       "sha256": "8e936853d01b1e6c5151a3e1d155211a29e994d8806e4c350dca3562b323828e"
+    },
+    {
+      "path": "ops/marshal/tests/test_ownerd_node_log.py",
+      "mode": "0644",
+      "sha256": "92b7202f500ad7a0d0fd54f1f6185f6c13a310cbc93a564b25e72c5ccb763ffd"
     },
     {
       "path": "ops/marshal/tests/test_package_use.py",
@@ -1979,17 +2334,17 @@
     {
       "path": "ops/marshal/tests/test_pg_test.py",
       "mode": "0644",
-      "sha256": "e0807daa86dc6bc4d62fbcdf38283c3bcfe42600d1a5c314a895e4d54c37dc90"
+      "sha256": "c3ccc185512dbd170ca1f8439007b395b3fb8ec22ee4d145cb91820cd07d8127"
     },
     {
       "path": "ops/marshal/tests/test_placement_authority.py",
       "mode": "0644",
-      "sha256": "03f48504c2fbd05b5cf2313632b9652104a87cdd4807b8ef225a4b0014b1fab3"
+      "sha256": "1758c0577872c8373e49334eca807dd55c360081d572ba41e8a2756a505f68ea"
     },
     {
       "path": "ops/marshal/tests/test_polling.py",
       "mode": "0644",
-      "sha256": "43072ebff2a03558df8123f6b5bf4377069245b64ed64b66a81c954ee94a2091"
+      "sha256": "4ffe4d99291be20cc18716978ae2919247919d3fc5bfb3aa86b3622780b2b3fa"
     },
     {
       "path": "ops/marshal/tests/test_portability.py",
@@ -1999,7 +2354,7 @@
     {
       "path": "ops/marshal/tests/test_preflight.py",
       "mode": "0644",
-      "sha256": "9a6a2998d891909ce396f52eed1da44ab39f5cf8e24cda7072186fdc77e55e33"
+      "sha256": "6e8e407f825c0a71316f4f7992590d540bed4cd732e0a45312d6116663444bb8"
     },
     {
       "path": "ops/marshal/tests/test_private_entrypoints.py",
@@ -2017,9 +2372,14 @@
       "sha256": "40a99145ebbbaddb6af55569b8a682de5d228cd631f9e50ab10e24ce7b26d798"
     },
     {
+      "path": "ops/marshal/tests/test_pro_finalization.py",
+      "mode": "0644",
+      "sha256": "38220acfe8194efeef0d323583f61f728891ebec3b627e26f7a37904401b4dd3"
+    },
+    {
       "path": "ops/marshal/tests/test_pro_relay_liveness.py",
       "mode": "0644",
-      "sha256": "a7d562a4ef1449768528b4cdd27bf93debc5f4cc2e2e1b242dc027d60f94e586"
+      "sha256": "97891abf82775b0e18ec1d465039690d8d00026efa7ab25b9e4bc9d46f73063b"
     },
     {
       "path": "ops/marshal/tests/test_pro_relay_mux.py",
@@ -2032,19 +2392,29 @@
       "sha256": "399cd6be038673a731a2f1957df9f5b6a47766a0f663b49c615ae1b3a9811e44"
     },
     {
+      "path": "ops/marshal/tests/test_pro_relay_renewal.py",
+      "mode": "0644",
+      "sha256": "15921ddc6b07333f7f95abb3968992846634978a53ba0212c70fb5ad7f41cfbf"
+    },
+    {
       "path": "ops/marshal/tests/test_pro_retention.py",
       "mode": "0644",
-      "sha256": "2c887722ebe7e1c5eb2146868af914099406a1c40fa5966f4e2fef40bb7e1d76"
+      "sha256": "0f0d3f334ed5825077196f0cd246f222c10f9783c11b4e2347ff8fcf0a598aa1"
+    },
+    {
+      "path": "ops/marshal/tests/test_pro_salvage_inventory.py",
+      "mode": "0644",
+      "sha256": "e0e9df40d2b6b614eec5825cb4040bb5275c91d6128ff8b739187268d8b4353e"
     },
     {
       "path": "ops/marshal/tests/test_pro_start_lifecycle.py",
       "mode": "0644",
-      "sha256": "54ccf9684aaa8d1e928a0ba932a63f5b44786dbf58a09afa59932eb70f2ab481"
+      "sha256": "0a784f45a60cae0b4adda726608d5c82ac60fc214ccc68995724290083774850"
     },
     {
       "path": "ops/marshal/tests/test_production_blackbox.py",
       "mode": "0644",
-      "sha256": "bf67ec47b8c440f9c59e9f18dfe33a7b03f630168f1730d9defbe4ca4b4ebae1"
+      "sha256": "0054247e3754ae5e5f351ed2c648edfd219157a86016e02389aea9dd2d29f3de"
     },
     {
       "path": "ops/marshal/tests/test_prompt_acceptance.py",
@@ -2054,7 +2424,7 @@
     {
       "path": "ops/marshal/tests/test_protocol.py",
       "mode": "0644",
-      "sha256": "fb7d16e7d7f1ff11d5712fe2b6e37315122dab4bb0f5710a30032f2d63a75ca7"
+      "sha256": "57847b802a4dce27266ca73b382b3daa1906136c4e2ce8c9b09d8550100aeab4"
     },
     {
       "path": "ops/marshal/tests/test_providers.py",
@@ -2067,9 +2437,19 @@
       "sha256": "8c07e5f7f2b697fbec45a3722dc51344de6853f8511f65e7b38e952df89d79c0"
     },
     {
+      "path": "ops/marshal/tests/test_pushed_results.py",
+      "mode": "0644",
+      "sha256": "bbcfa573431f4864dd86ff3a6847d5b144f2506dee499e231652c406d74abe65"
+    },
+    {
+      "path": "ops/marshal/tests/test_question_notice.py",
+      "mode": "0644",
+      "sha256": "649bd3d3aa9afdebef0b96c236889c6164893ee33b08e5063c480393abd3f344"
+    },
+    {
       "path": "ops/marshal/tests/test_queue.py",
       "mode": "0644",
-      "sha256": "c1aee7cc68fbcafcb74d5627359a3792323b40927c906220477d16fc9962fd8d"
+      "sha256": "d0e8498f703c0f84450f74f40a7a9ab94631fd3966245ff4d677cccc2d6540fc"
     },
     {
       "path": "ops/marshal/tests/test_read_agent_adapter.py",
@@ -2079,7 +2459,7 @@
     {
       "path": "ops/marshal/tests/test_read_agent_capability.py",
       "mode": "0644",
-      "sha256": "e8a3c558ddb905a32326fff96bdbb98a53630164aaced00756d238ff2a1b0132"
+      "sha256": "49e06c106e18b3f22e13a1bfeaad6abc9661324eee70b688d7aee3f6414c5f1a"
     },
     {
       "path": "ops/marshal/tests/test_refusal_visibility.py",
@@ -2099,12 +2479,17 @@
     {
       "path": "ops/marshal/tests/test_remote_sessions.py",
       "mode": "0644",
-      "sha256": "59b739bdd9228dbb88fea9948dab616bc53c77e4dacb6e77ccab32e577eeb69a"
+      "sha256": "b95c567b7b5076b4dca602d99ff88de17f8aa55266c1614c999a13a6c6a6bb50"
     },
     {
       "path": "ops/marshal/tests/test_remote_sources.py",
       "mode": "0644",
-      "sha256": "d99017870c3f47f32d10a9364547b8f647184863da1fcdaa95439c1d6773f0f4"
+      "sha256": "615d14d2904dadb92804656811c35dcf7232a82d3614dc5e28181c898957558e"
+    },
+    {
+      "path": "ops/marshal/tests/test_repo_add.py",
+      "mode": "0644",
+      "sha256": "df08229eb5ed2c7c7c5e3b9c24b1965ce5b698edd79982c21c5010d1501e0331"
     },
     {
       "path": "ops/marshal/tests/test_repo_hygiene.py",
@@ -2119,12 +2504,12 @@
     {
       "path": "ops/marshal/tests/test_result_gc.py",
       "mode": "0644",
-      "sha256": "f3e47e1b12e09fbf62223be9d6e91bc057c91fc9864131e21ad2e66871f8103b"
+      "sha256": "289b7d8320e165e62cc80b33a2b685a54ed4a94e4f28a2031472fd76c456f184"
     },
     {
       "path": "ops/marshal/tests/test_result_streaming.py",
       "mode": "0644",
-      "sha256": "fdb6d132ce38da582c6779ef30a16606606d357ffa6fee289b67a88af7e88948"
+      "sha256": "cf29996a708f579d6c724b0ce5abdb6c6684388a99c9abf2734fa5ee875bf656"
     },
     {
       "path": "ops/marshal/tests/test_results.py",
@@ -2134,12 +2519,17 @@
     {
       "path": "ops/marshal/tests/test_roles.py",
       "mode": "0644",
-      "sha256": "e0daf550c1ee2bba4545600fb9fa3262df5009d8b8c84b16697bc1fdc8ab5947"
+      "sha256": "0e035487bc7dd40cff62e443ecb13d6b5cc0be629ce9a936cb7005c24faec96d"
     },
     {
       "path": "ops/marshal/tests/test_route_execution.py",
       "mode": "0644",
-      "sha256": "a887e0cf57a2b670239f82158017593e9d5d491e2614343a1be1045f0f7868e3"
+      "sha256": "c470df173d954c2518d4fce21760ac849a21f65a8c52e5742f96736d59b90a67"
+    },
+    {
+      "path": "ops/marshal/tests/test_salvage_base_pin.py",
+      "mode": "0644",
+      "sha256": "993b0f8b7432a2ec08f7041e3681b4435bbed55b73784bee6ee2ecc0b81ba037"
     },
     {
       "path": "ops/marshal/tests/test_scan_values.py",
@@ -2149,7 +2539,7 @@
     {
       "path": "ops/marshal/tests/test_scheduler.py",
       "mode": "0644",
-      "sha256": "a4f9c050183adde883f803ca9fab1bc46a1bcc971b05a3f8536bce4e85dec19d"
+      "sha256": "912e76e9d1b2b56c02b1f5e8795ab32437ac6d92b7b45ee06badda9d6bc0a09e"
     },
     {
       "path": "ops/marshal/tests/test_session_names.py",
@@ -2157,29 +2547,39 @@
       "sha256": "dff38104f71ab731526e996bc7b0949941f55f919d3d751a554e450a4acf7ba2"
     },
     {
+      "path": "ops/marshal/tests/test_shadow_reports.py",
+      "mode": "0644",
+      "sha256": "d850edf3fcc4375190b9b369270ee04f7a66bdd8e20d54ac8442a768c077f826"
+    },
+    {
       "path": "ops/marshal/tests/test_source_fetch_recovery.py",
       "mode": "0644",
-      "sha256": "78117bfcffdfcb3faa17d781ee55f75d4570087f988eb58c90d82acee54d3f13"
+      "sha256": "2de8282f5e14821edd7e3ee73ea86fc29239130ef82a37623d14c06e426874e9"
     },
     {
       "path": "ops/marshal/tests/test_source_snapshot_round2.py",
       "mode": "0644",
-      "sha256": "a03a8927c1fce29a7e2409ade16d041e5baca4a5e4133abcc03c4219bd3b2770"
+      "sha256": "e904eca48e7abfd906db86e6b1e10f7a07e5cd7bdbf48b502d17ea2432acae78"
     },
     {
       "path": "ops/marshal/tests/test_spark_apply.py",
       "mode": "0644",
-      "sha256": "675256b37df1f02a5f7fa5102d47f4142c8ffe9c74c9468dc2e5b4b71e40c59b"
+      "sha256": "8e8af6757e4e7b7a84428b1dddbcde84998ff7a284ae6c01e55ba971f0c5ba37"
     },
     {
       "path": "ops/marshal/tests/test_sparse_review.py",
       "mode": "0644",
-      "sha256": "9cfbc75b6b8b4aac5fd5b29af71d57a924587b40b87e1f4fef89616c948a5a0c"
+      "sha256": "c8a640035a38a0529e817af164c625e8099b15208505e3d8390bea2096ce3d65"
+    },
+    {
+      "path": "ops/marshal/tests/test_start_process_budget.py",
+      "mode": "0644",
+      "sha256": "affe1fa2224daf5c6236d429c922c5186b2f3d33ba2e8f8ee60c81986ad435b3"
     },
     {
       "path": "ops/marshal/tests/test_stuck_recovery.py",
       "mode": "0644",
-      "sha256": "ee085dcf892e9397d317f28e3f09198253798b6b6c23396efc662d94f5bdd6cf"
+      "sha256": "a229fc19246288b3c2053380e80d9b8ec9279938c78f36faa906a34da72f63f9"
     },
     {
       "path": "ops/marshal/tests/test_task_inputs.py",
@@ -2194,17 +2594,17 @@
     {
       "path": "ops/marshal/tests/test_terminal_capability_replay.py",
       "mode": "0644",
-      "sha256": "3242677828f8b9c93b711c988dc741583abe95777c824ff273d6a2f8c6939a1c"
+      "sha256": "651c02932776ba063135c7dd8ef36123f91e1ba3c995f837d99042430e660c33"
     },
     {
       "path": "ops/marshal/tests/test_terminal_cleanup.py",
       "mode": "0644",
-      "sha256": "f2fff4f89978380892b0a9a8b26e5f6358f4eec924acb2a6c68c917e9b2c33d2"
+      "sha256": "6d3f5cbb4aaa805dcbd21dd2bdee84da541419cb548c9996e2c97fb36def1b93"
     },
     {
       "path": "ops/marshal/tests/test_test_policy.py",
       "mode": "0644",
-      "sha256": "8f6a9fb0a1c52896486df0fe94e31d2c6a23251d7551006eb806cd07b7907997"
+      "sha256": "57ab8d1bc1f93287c5064ef8bf4eec81d2611f677bc24d5d51b6565dc3bef7a3"
     },
     {
       "path": "ops/marshal/tests/test_uninstall.py",
@@ -2214,7 +2614,7 @@
     {
       "path": "ops/marshal/tests/test_watch_any.py",
       "mode": "0644",
-      "sha256": "bfdde9528f442426f77b587ef94106d1431b96e6d87861e10f8fc68860948b4f"
+      "sha256": "034ec293a6b76ff9ef375b2c480a9d1557b88863c0d5bfd215043b6c54491c8c"
     },
     {
       "path": "ops/marshal/tests/test_wrapper_pins.py",

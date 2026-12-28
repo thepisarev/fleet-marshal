@@ -10,11 +10,13 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from .node_contract import NODE_AGENTS as LINUX_AGENTS
 from .core_profile import PROFILE
 from .profiles.public import PROFILE as PUBLIC_PROFILE
 from .util import canonical_json, sha256
 
 CATALOG_PATH = Path("/etc/ai-link/linux-nodes.json")
+QUALIFICATIONS = CATALOG_PATH.parent / "node-qualifications"
 PENDING_CATALOG_PATH = Path("/var/lib/marshal-install/node-add/pending-catalog.json")
 LINUX_HELPER = "ai-link-linux-node-transport"
 LINUX_GATE = "ai-link-linux-node-ssh"
@@ -43,6 +45,10 @@ class NodeAgentRoute:
     # The old transport files contain root-only configuration. Unprivileged
     # readers can establish that the installation exists but cannot read it.
     ssh: dict | None
+
+    @property
+    def forced_command(self) -> str:
+        return f"ai-link-{self.agent}-linux-task"
 
     @property
     def endpoint_id(self) -> str:
@@ -178,7 +184,7 @@ def _parse_node(name: str, entry, schema_version: int) -> LinuxNode:
     if platform not in ("linux", "macos") or not valid_ssh_host(host):
         raise ValueError("invalid node platform or SSH host")
     if (not isinstance(agents, list) or not agents
-            or any(not isinstance(agent, str) or not NODE_NAME_RE.fullmatch(agent)
+            or any(agent not in LINUX_AGENTS
                    for agent in agents) or len(agents) != len(set(agents))):
         raise ValueError("invalid node agent list")
     if not isinstance(routes, dict) or set(routes) != set(agents):
@@ -280,13 +286,14 @@ def _check_directory(descriptor, owner, path):
         raise ValueError(f"unsafe Linux node catalog directory: {path}")
 
 
-def _check_file(info, owner, mode, limit, path):
+def _check_file(info, owner, mode, limit, path, *, group=None):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1
+            or (group is not None and info.st_gid != group)
             or stat.S_IMODE(info.st_mode) != mode or not 0 < info.st_size <= limit):
-        raise ValueError(f"unsafe Linux node catalog file: {path}")
+        raise ValueError(f"unsafe configuration file: {path}")
 
 
-def _read_config(root, path, *, owner, mode, limit, metadata_only=False):
+def _read_config(root, path, *, owner, mode, limit, metadata_only=False, group=None):
     """Open beneath the trusted root without following any directory or file link."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(root, flags)
@@ -299,15 +306,17 @@ def _read_config(root, path, *, owner, mode, limit, metadata_only=False):
             _check_directory(parent, owner, path.parent)
         if metadata_only:
             info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-            _check_file(info, owner, mode, limit, path)
+            _check_file(info, owner, mode, limit, path, group=group)
             return None
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
-            _check_file(os.fstat(stream.fileno()), owner, mode, limit, path)
+            _check_file(os.fstat(stream.fileno()), owner, mode, limit, path, group=group)
             data = stream.read(limit + 1)
         if len(data) > limit:
             raise ValueError(f"oversized Linux node catalog file: {path}")
-        return json.loads(data, object_pairs_hook=_unique_object)
+        # Only UTF-8: the writers emit UTF-8, and a wider encoding would let a
+        # rewrite of the same content outgrow the size limit.
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
     finally:
         os.close(parent)
 
@@ -351,6 +360,14 @@ def load_candidate_catalog(path: Path) -> dict[str, LinuxNode]:
     ))
 
 
+def node_agent_for_endpoint(nodes: dict[str, LinuxNode], endpoint: str) -> tuple[LinuxNode, NodeAgentRoute]:
+    for node in nodes.values():
+        for route in node.routes.values():
+            if route.endpoint_id == endpoint:
+                return node, route
+    raise ValueError("endpoint is not an installed node route")
+
+
 def codex_node_for_endpoint(
     nodes: dict[str, LinuxNode], endpoint: str
 ) -> LinuxNode:
@@ -364,3 +381,28 @@ def linux_node_for_endpoint(nodes: dict[str, LinuxNode], endpoint: str) -> Linux
     if not node.serves_linux_codex:
         raise ValueError("endpoint is not an installed Linux node route")
     return node
+
+
+def qualified_claude_route(pair, *, root=Path("/"), owner=0):
+    """Step A catalog records have credentials but no verified runtime."""
+    from .node_contract import CLAUDE_CLI_VERSIONS
+
+    if pair.agent != "claude":
+        return False
+    try:
+        record = _read_config(root, QUALIFICATIONS / (pair.endpoint_id + ".json"),
+                              owner=owner, mode=0o644, limit=4096)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return any(record == {"route_digest": pair.route_digest, "cli_version": version,
+                          "protocol": "claude-linux-v1"} for version in CLAUDE_CLI_VERSIONS)
+
+
+def project_nodes(catalog):
+    """Nodes that receive a new project from here.
+
+    The original node is served only the checkouts its owner prepared: base
+    commits are not sent to it.
+    """
+    return {name: node for name, node in catalog.items()
+            if name != LEGACY_HOST and node.platform == "linux" and {"claude", "codex"} & set(node.agents)}

@@ -1,5 +1,7 @@
 """Remote identity is configured by the server, never claimed in a packet."""
+import base64
 import copy
+import datetime as dt
 import json
 import os
 import socket
@@ -18,7 +20,8 @@ from fleet_marshal.agent_client import (
     SESSION_LAUNCHER, AgentClient, remote_client_session, transport_unavailable, _remote_ancestors,
 )
 from fleet_marshal.agent_protocol import build_request
-from fleet_marshal.agent_capability import claims_for_state, mint, verify
+from fleet_marshal.agent_capability import claims_for_standing_submitter, claims_for_state, mint, verify
+from fleet_marshal.control_compaction import compact_control
 from fleet_marshal.core_profile import CODEX_LINUX, CODEX_MAC, COORDINATOR
 from fleet_marshal.delegation import MAC_CODEX
 from fleet_marshal.errors import AiLinkError, ForbiddenError
@@ -177,9 +180,7 @@ class RemoteSessionTests(TempCase):
     def test_partner_result_implement_attests_existing_macos_commit_without_coordinator_fetch(self):
         self.assert_partner_result_followup('implement')
 
-    def assert_partner_result_followup(self, mode):
-        # The endpoint result fixture pins OTHER_SHA on the macOS node.
-        # The coordinator clone supplied only BASE_SHA and has never fetched the result.
+    def completed_remote_root(self):
         root = self.submit(mode='implement', execution_profile='sol6-apply-v1',
                            scope=['ops/marshal'], prompt='Implement bounded result file output.')['task']['task_id']
         backend = inherited.StoreRunnerBackend(self.store, self.key)
@@ -194,6 +195,120 @@ class RemoteSessionTests(TempCase):
         result = engine.execute(root,
             inherited.InheritedAuthorityTests.codex_implement_executor(self, engine, root))
         self.assertEqual(result.status, 'completed', result.detail)
+        return root, engine, backend
+
+    def compact_remote_tasks(self, count):
+        report = compact_control(self.root / 'remote.sqlite3', execute=True,
+                                 now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8))
+        self.assertTrue(report['executed'], report)
+        self.assertEqual(report['compacted_tasks'], count, report)
+
+    def fail_before_execution(self, task_id):
+        self.store.append(event='task_failed', task_id=task_id, idempotency_key='fixture-failure',
+                          peer_uid=0, role='runner', payload={
+                              'reason': 'fixture', 'stage': 'provider-start',
+                              'exit_code': 69, 'result_id': None, 'attempt': 0})
+
+    def test_compacted_standing_family_reads_and_new_work(self):
+        root, engine, _ = self.completed_remote_root()
+        token = mint(claims_for_standing_submitter(self.store.agent_state(root), session_nonce='c' * 64), self.key)
+        intent = dict(parent_task_id=root, mode='review', target_agent='codex', target_host=CODEX_MAC,
+                      execution_profile='sol6-investigate-v1', scope=['ops/marshal'], prompt='Review changes')
+        self.compact_remote_tasks(1)
+        states = {root: self.store.agent_state(root)}
+        reader = verify(token, self.key, states=states, principal=REMOTE_PRINCIPAL, read_only=True)
+        self.assertEqual(reader['task_id'], root)
+        with self.assertRaises(ForbiddenError):
+            verify(token, self.key, states=states, principal=REMOTE_PRINCIPAL)
+        with self.assertRaises(ForbiddenError):
+            verify(token, self.key, states=states, principal='claude@other', read_only=True)
+        for nonce, flags in [('a' * 64, {}), ('b' * 64, {'all_mine': True})]:
+            request = {'task_id': root, **flags}
+            status = self.call('family_status', request, nonce=nonce)
+            self.assertTrue(status['ok'], status)
+            summary = status['task']
+            self.assertEqual(summary['status'], 'completed')
+            self.assertTrue(summary['compacted'])
+            self.assertIs(summary['prompt_available'], False)
+            self.assertIs(summary['result_available'], False)
+            page = self.call('family_result', {**request, 'part': 'stdout', 'offset': 0}, nonce=nonce)
+            self.assertTrue(page['ok'], page)
+            self.assertEqual(page['task_id'], root)
+            self.assertIsNone(page['result'])
+            self.assertEqual(page['task'], summary)
+            self.assertTrue(self.call('family_messages', request, nonce=nonce)['ok'])
+            for filters in ({}, {'prefix': root, 'submitted_by_caller': True}):
+                listing = self.call('children', {'own_session': True, **flags, **filters}, nonce=nonce)
+                self.assertEqual([row['task_id'] for row in listing['children']], [root])
+        wrong_session = self.call('family_status', {'task_id': root}, nonce='b' * 64)
+        self.assertFalse(wrong_session['ok'])
+        for operation, body in [('family_status', {'task_id': root}), ('family_result', {'task_id': root}),
+                                ('family_messages', {'task_id': root})]:
+            frame = {'op': operation, 'request': {**body, 'all_mine': True}, 'server_session_namespace': 'd' * 64}
+            with self.assertRaises(ForbiddenError):
+                self.store.remote_request(frame, peer_uid=777, principal='claude@other', key=self.key)
+        listed = self.store.remote_request({'op': 'children', 'server_session_namespace': 'd' * 64,
+            'request': {'own_session': True, 'all_mine': True}}, peer_uid=777, principal='claude@other', key=self.key)
+        self.assertEqual(listed['children'], [])
+        refused = self.call('submit_prepared', {'request_id': 'new-child', 'intent': intent})
+        self.assertFalse(refused['ok'])
+        self.assertRegex(refused['error'], r'(?i)compact|сжата')
+        with self.assertRaisesRegex(AiLinkError, r'(?i)compact|сжата'):
+            engine.retry(root, 'Retry archived task')
+
+    def test_compacted_descendant_can_be_read_but_cannot_anchor_delegation(self):
+        root = self.submit()['task']['task_id']
+        intent = dict(parent_task_id=root, mode='review', target_agent='codex', target_host=CODEX_MAC,
+                      execution_profile='sol6-investigate-v1', scope=['src'], prompt='Review child')
+        child = self.call('submit_prepared', {'request_id': 'child', 'intent': intent})['task']['task_id']
+        for task in (child, root):
+            self.fail_before_execution(task)
+        self.compact_remote_tasks(2)
+        for nonce, flags in [('a' * 64, {}), ('b' * 64, {'all_mine': True})]:
+            status = self.call('family_status', {'task_id': child, **flags}, nonce=nonce)
+            self.assertTrue(status['ok'], status)
+            self.assertEqual(status['task']['parent_task_id'], root)
+            children = self.call('children', {'task_id': root, **flags}, nonce=nonce)
+            self.assertEqual([item['task_id'] for item in children['children']], [child])
+        refused = self.call('submit_prepared', {'request_id': 'grandchild', 'intent': {
+            **intent, 'parent_task_id': child}})
+        self.assertFalse(refused['ok'])
+        self.assertRegex(refused['error'], r'(?i)compact|сжата')
+
+    def test_compacted_root_rotates_exact_expired_bearer_for_reads_only(self):
+        intent = dict(mode='review', execution_profile='sol6-investigate-v1', target_agent='codex',
+                      target_host=CODEX_MAC, scope=['src'], repo='demo', base_sha=BASE_SHA,
+                      prompt='Review changes.', standing_root=True)
+        with mock.patch('fleet_marshal.agent_capability.time.time', return_value=1_000):
+            response = self.store.agent_submit_prepared({'request_id': 'relay-root', 'intent': intent},
+                peer_uid=777, claims=None, key=self.key, source_principal=REMOTE_PRINCIPAL,
+                manual_session_namespace='a' * 64)
+        root = response['task']['task_id']
+        old = response['agent_capability']
+        self.fail_before_execution(root)
+        self.compact_remote_tasks(1)
+        with self.assertRaisesRegex(ForbiddenError, 'expired'):
+            self.server._agent_claims({'capability': old, 'op': 'family_status'}, self.store,
+                                      self.key, principal=REMOTE_PRINCIPAL)
+        request = {'task_id': root}
+        with self.assertRaises(ForbiddenError):
+            self.store.agent_renew(request, key=self.key, principal='claude@other', old_capability=old)
+        rotated = self.store.agent_renew(request, key=self.key, principal=REMOTE_PRINCIPAL, old_capability=old)
+        with self.assertRaises(ForbiddenError):
+            self.store.agent_renew(request, key=self.key, principal=REMOTE_PRINCIPAL, old_capability=old)
+        frame = {'capability': base64.b64encode(rotated).decode('ascii')}
+        claims = self.server._agent_claims({**frame, 'op': 'family_status'}, self.store,
+                                          self.key, principal=REMOTE_PRINCIPAL)
+        self.assertTrue(self.store.agent_family_read('family_status', request, claims)['task']['compacted'])
+        for operation in ('submit_prepared', 'family_rescue', 'family_cancel', 'family_tell'):
+            with self.subTest(operation=operation), self.assertRaises(ForbiddenError):
+                self.server._agent_claims({**frame, 'op': operation}, self.store,
+                                          self.key, principal=REMOTE_PRINCIPAL)
+
+    def assert_partner_result_followup(self, mode):
+        # The endpoint result fixture pins OTHER_SHA on the macOS node.
+        # The coordinator clone supplied only BASE_SHA and has never fetched the result.
+        root, engine, backend = self.completed_remote_root()
         self.store.agent_source_attestor = None
         intent = dict(parent_task_id=root, mode=mode, target_agent='codex', target_host=CODEX_MAC,
                       execution_profile='sol6-apply-v1' if mode == 'implement' else 'sol6-investigate-v1',
@@ -402,6 +517,7 @@ class RemoteSessionTests(TempCase):
                 with self.assertRaises(AiLinkError) as raised:
                     client.call('ping')
                 self.assertEqual(transport_unavailable(str(raised.exception)), expected)
+                self.assertEqual(raised.exception.exit_code, 69 if expected else 65)
 
     def test_runner_forwards_nonce_without_interpreting_arguments(self):
         home = self.root / 'runner-home'

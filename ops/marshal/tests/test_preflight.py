@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fleet_marshal.core_profile import COORDINATOR
 from fleet_marshal.delegation import COORDINATOR_CLAUDE
@@ -17,11 +20,11 @@ from fleet_marshal.gitpreflight import (
     run_preflight,
 )
 from fleet_marshal.naming import assert_safe_branch, task_branch, task_worktree
-from fleet_marshal.provision import plan_worktree
+from fleet_marshal.provision import WorktreeProvisioner, plan_worktree
 from fleet_marshal.registry import canonical_remote, load_registry
 from fleet_marshal.util import hash_object, new_task_id, real_path
 
-from .harness import BASE_SHA, OTHER_SHA, REMOTE_HTTPS, REMOTE_SSH, TempCase
+from .harness import BASE_SHA, OTHER_SHA, REMOTE_HTTPS, REMOTE_SSH, GitRepoCase, TempCase, configure_owner_checkout
 
 
 EXAMPLE_CHECKOUT = "/home/agent/workspaces/sample-project"
@@ -46,7 +49,7 @@ class RemoteIdentityTests(unittest.TestCase):
         for remote in (
             f"https://{userinfo}@github.com/example/demo.git",
             "file:///tmp/demo",
-            "ext::sh -c 'evil'",
+            "ext::sh -c 'unexpected-command'",
             "https://gitlab.com/example/demo.git",
             "git@github.com:example/demo/extra.git",
         ):
@@ -384,6 +387,47 @@ class ProvisionTests(TempCase):
                 worktree=taken,
                 base_sha=BASE_SHA,
             )
+
+
+class RegisteredWorktreeTests(GitRepoCase):
+    def test_provision_refuses_an_oversized_base_before_creating_the_branch(self):
+        task_id = new_task_id()
+        plan = plan_worktree(mode="implement", repo_path=self.checkout, branch=task_branch(task_id),
+                             worktree=task_worktree(task_id, self.worktree_root), base_sha=self.base_sha)
+        with patch("fleet_marshal.host_git.MAX_CHECKOUT_BYTES", 4096):
+            with self.assertRaisesRegex(AiLinkError, "checkout exceeds"):
+                WorktreeProvisioner().create(plan)
+        self.assertFalse(plan.worktree.exists())
+        self.assertEqual(self.git("branch", "--list", plan.branch), "")
+
+    def test_reachability_uses_read_only_loose_and_packed_objects(self):
+        admin = self.checkout / ".git"
+        git = SubprocessGit()
+        for packed in (False, True):
+            with self.subTest(packed=packed):
+                if packed:
+                    subprocess.run(["git", "-C", self.checkout, "gc"], check=True)
+                mode = admin.stat().st_mode
+                admin.chmod(0o555)
+                try:
+                    with patch("fleet_marshal.host_git.os.link",
+                               side_effect=PermissionError("source must stay read-only")):
+                        self.assertTrue(git.source_base_reachable(self.checkout, self.base_sha))
+                finally:
+                    admin.chmod(mode)
+
+    def test_provision_and_remove_with_owner_config(self):
+        witness = configure_owner_checkout(self.checkout, self.root / "hooks")
+        task_id = new_task_id()
+        plan = plan_worktree(mode="implement", repo_path=self.checkout, branch=task_branch(task_id),
+                             worktree=task_worktree(task_id, self.worktree_root), base_sha=self.base_sha)
+        provisioner = WorktreeProvisioner()
+        with patch.dict(os.environ, HOME=str(self.test_home)):
+            provisioner.create(plan)
+            self.assertTrue((plan.worktree / "README.md").is_file())
+            provisioner.remove(plan)
+        self.assertFalse(plan.worktree.exists())
+        self.assertFalse(witness.exists())
 
 
 class SubprocessGitGuardTests(unittest.TestCase):

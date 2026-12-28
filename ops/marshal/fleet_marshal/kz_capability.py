@@ -23,7 +23,8 @@ from .delegation import (
     reverse_base_transfer_allowed,
 )
 from .errors import AiLinkError
-from .execution_routes import INSTALLED_TRANSPORTS, LEGACY_ENDPOINTS
+from .lanes import lane_target
+from .linux_node_catalog import LEGACY_HOST, NodeAgentRoute
 from .memory import MemoryResult
 from .prompts import build_answer_delivery, build_envelope
 from .resultfile import execution_result_channel
@@ -34,7 +35,6 @@ from .util import READ_ONLY_MODES, SHA_RE, hash_object, new_result_id, sha256
 
 
 SCHEMA_VERSION = 1
-COORDINATOR_AGENT_TRANSPORT = INSTALLED_TRANSPORTS[LEGACY_ENDPOINTS[COORDINATOR_CLAUDE]]
 EMPTY_SHA256 = sha256(b"")
 SESSION_VERBS = frozenset(
     {"deliver", "inspect", "result", "cancel-task", "terminal-cleanup"}
@@ -209,10 +209,64 @@ def _delegated_base_binding_allowed(state: TaskState) -> bool:
     )
 
 
-def delegated_base_transfer_allowed(state: TaskState) -> bool:
+def named_linux_base_target(state: TaskState, binding: dict | None = None) -> tuple[str, str] | None:
+    target = lane_target(state.lane)
+    if target is None or target != (state.packet.get("target_agent"), state.packet.get("target_host")):
+        return None
+    agent, host = target
+    if agent not in {"claude", "codex"} or host in {LEGACY_HOST, CODEX_MAC, COORDINATOR}:
+        return None
+    endpoint = NodeAgentRoute(host, agent, None).endpoint_id
+    profile = f"{agent}-linux"
+    binding = binding if binding is not None else state.route_binding
+    if binding is not None:
+        return target if (binding.get("profile"), binding.get("endpoint")) == (profile, endpoint) else None
+    # Preflight precedes claim. Resolve the installed endpoint instead of
+    # treating the host and agent words in the packet as a route grant.
+    from .execution_routes import installed_transports
+    record = installed_transports().get(endpoint)
+    if (record is not None and record.served and record.transport == "ssh"
+            and (record.target_agent, record.host_token) == target and profile in record.profiles):
+        return target
+    return None
+
+
+def _linux_base_binding_allowed(state: TaskState, registry: Registry) -> bool:
+    target = named_linux_base_target(state)
+    if target is None or state.mode not in {"ask", "review", "implement"}:
+        return False
+    agent, host = target
+    if agent not in registry.host(state.repo, host).get("source_pack_agents", []):
+        return False
+    preflight = state.preflight or {}
+    facts = preflight.get("facts") or {}
+    # A task checked in another checkout sends nothing from here, and the project
+    # may then have no coordinator entry at all: do not look for its source.
+    if preflight.get("ok") is not True or preflight.get("host") != COORDINATOR:
+        return False
+    source = registry.source_for_packet(state.packet)
+    return (
+        source["host"] == COORDINATOR
+        and facts.get("repo_path") == source["path"]
+        and facts.get("repo") == state.repo
+        and facts.get("canonical_remote") == state.packet["repo_identity"]
+        and facts.get("base_sha") == state.packet["base_sha"]
+        and facts.get("base_sha_present") is True
+        and facts.get("mode") == state.mode
+        and facts.get("branch") == state.packet["branch"]
+    )
+
+
+def _base_binding_allowed(state: TaskState, registry: Registry | None) -> bool:
+    return _delegated_base_binding_allowed(state) or (
+        registry is not None and _linux_base_binding_allowed(state, registry)
+    )
+
+
+def delegated_base_transfer_allowed(state: TaskState, registry: Registry | None = None) -> bool:
     """Whether this state may create or stream the next exact base pack."""
     return (
-        _delegated_base_binding_allowed(state)
+        _base_binding_allowed(state, registry)
         and state.status in {"prepared", "queued"}
         and state.attempt < state.max_attempts
         and state.lease is None
@@ -240,10 +294,10 @@ def delegated_preflight_recovery_allowed(state: TaskState) -> bool:
     )
 
 
-def delegated_base_cleanup_allowed(state: TaskState) -> bool:
+def delegated_base_cleanup_allowed(state: TaskState, registry: Registry | None = None) -> bool:
     """Whether this task may retire only its ledger-derived spool pathname."""
     return (
-        _delegated_base_binding_allowed(state)
+        _base_binding_allowed(state, registry)
         and state.status in {
             "prepared", "awaiting_approval", "queued", "failed", "cancelled", "completed"
         }
@@ -417,13 +471,7 @@ def managed_generation_envelope(
 
 
 def _uses_coordinator_boundary(state: TaskState, agent: str) -> bool:
-    transports = recorded_kind(state.lane, state.route_binding).transports()
-    return bool(transports) and all(
-        record.wrapper == COORDINATOR_AGENT_TRANSPORT.wrapper
-        and record.transport == "local"
-        and record.target_agent == agent
-        for record in transports
-    )
+    return recorded_kind(state.lane, state.route_binding).agent_boundary(agent)
 
 
 def managed_session_id(
@@ -452,9 +500,9 @@ def expected_operands(state: TaskState, registry: Registry, verb: str) -> list[s
     repo, memory_checkout, workdir = execution_paths(state, registry)
     if verb in BASE_SPOOL_VERBS:
         allowed = (
-            delegated_base_transfer_allowed(state)
+            delegated_base_transfer_allowed(state, registry)
             if verb == "export-base"
-            else delegated_base_cleanup_allowed(state)
+            else delegated_base_cleanup_allowed(state, registry)
         )
         if not allowed:
             raise AiLinkError(
@@ -660,15 +708,16 @@ def validate_request(
             raise AiLinkError("coordinator base import is not authorized for this inherited task")
     elif verb in BASE_SPOOL_VERBS:
         allowed = (
-            delegated_base_transfer_allowed(state)
+            delegated_base_transfer_allowed(state, registry)
             if verb == "export-base"
-            else delegated_base_cleanup_allowed(state)
+            else delegated_base_cleanup_allowed(state, registry)
         )
         if not allowed:
             raise AiLinkError(
                 "base transfer is limited to an authorized delegated preflight"
             )
-    elif state.lane not in {COORDINATOR_CLAUDE, COORDINATOR_GROK}:
+    elif (state.lane not in {COORDINATOR_CLAUDE, COORDINATOR_GROK}
+          or not recorded_kind(state.lane, state.route_binding).agent_boundary()):
         raise AiLinkError(f"the task is not assigned to a managed {COORDINATOR_LABEL} provider lane")
     elif state.lane == COORDINATOR_GROK and verb not in {
         "preflight", "prepare-review", "grok-run", "cancel-task", "terminal-cleanup"

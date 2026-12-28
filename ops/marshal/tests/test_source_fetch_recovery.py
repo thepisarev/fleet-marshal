@@ -17,7 +17,7 @@ from urllib.parse import urlunsplit
 from fleet_marshal.core_profile import COORDINATOR
 from fleet_marshal.engine import admission_failure_detail
 from fleet_marshal.errors import AiLinkError
-from .harness import BASE_SHA, PACKAGE_ROOT, TempCase
+from .harness import BASE_SHA, PACKAGE_ROOT, TempCase, configure_owner_checkout
 
 
 REPO_IDENTITY = "github.com/example-org/demo"
@@ -47,6 +47,13 @@ def load_session(root):
     (root / "session.json").write_text(json.dumps(profile))
     return load_script(PACKAGE_ROOT / "bin" / "ai-link-session", "source_session_fixture",
                        profile_dir=root)
+
+
+def write_source_pack(endpoint, checkout, stream, base):
+    with endpoint.host_git.source_history(
+        checkout.path, binary=endpoint.GIT_BIN, env=endpoint._pack_environment(),
+    ) as (history_git, _):
+        endpoint._write_exact_pack(checkout, stream.fileno(), base, history_git)
 
 
 class SourceFetchRecoveryTests(TempCase):
@@ -99,13 +106,13 @@ class SourceFetchRecoveryTests(TempCase):
         self.endpoint.fetch_source(self.source, 'main', base)
         checkout = self.endpoint.pin_directory(str(self.clone), 'test source')
         try:
-            snapshot = self.endpoint._source_export_snapshot(checkout, 'export-base', base, REPO_IDENTITY)
+            snapshot = self.endpoint._source_export_snapshot(checkout, 'export-base', REPO_IDENTITY)
             (self.clone / '.git/HEAD').write_text('ref: refs/heads/.invalid\n')
             self.git('-C', str(self.clone), 'update-ref', '-d', 'refs/heads/main')
             self.endpoint.fetch_source(self.source, 'main', base)
-            self.assertEqual(snapshot, self.endpoint._source_export_snapshot(checkout, 'export-base', base, REPO_IDENTITY))
+            self.assertEqual(snapshot, self.endpoint._source_export_snapshot(checkout, 'export-base', REPO_IDENTITY))
             with (self.root / 'base.pack').open('w+b') as stream:
-                self.endpoint._write_exact_pack(checkout, stream.fileno(), base)
+                write_source_pack(self.endpoint, checkout, stream, base)
                 self.assertGreater(stream.tell(), 0)
         finally:
             checkout.close()
@@ -114,6 +121,25 @@ class SourceFetchRecoveryTests(TempCase):
         self.assertEqual(self.git('-C', str(self.clone), 'symbolic-ref', 'HEAD'), 'refs/heads/main')
         self.assertEqual(list(self.clone.iterdir()), [self.clone / '.git'])
         self.endpoint.fetch_source(self.source, None, base)
+
+    def test_export_from_registered_checkout_with_owner_config(self):
+        base = self.prepare_real_clone()
+        self.endpoint.fetch_source(self.source, 'main', base)
+        self.git('-C', str(self.clone), 'read-tree', '-u', '--reset', base)
+        marker = configure_owner_checkout(self.clone, self.root / 'hooks')
+        checkout = self.endpoint.pin_directory(str(self.clone), 'test source')
+        try:
+            head, _, (status, _) = self.endpoint._source_export_snapshot(
+                checkout, 'export-base', REPO_IDENTITY
+            )
+            self.assertEqual((head, status), (base, b''))
+            with (self.root / 'base.pack').open('w+b') as stream:
+                write_source_pack(self.endpoint, checkout, stream, base)
+                stream.seek(0)
+                self.assertEqual(stream.read(4), b'PACK')
+        finally:
+            checkout.close()
+        self.assertFalse(marker.exists())
 
     def test_head_repair_checks_both_git_exit_codes(self):
         base = self.prepare_real_clone()
@@ -189,7 +215,7 @@ elif '--verify' in args:
                         if sys.platform.startswith('linux'):
                             try:
                                 state = Path(f'/proc/{pid}/stat').read_text().split(') ', 1)[1]
-                            except FileNotFoundError:
+                            except (FileNotFoundError, ProcessLookupError):  # gone before or during the read
                                 state = ''
                                 break
                             if state.startswith('Z'):

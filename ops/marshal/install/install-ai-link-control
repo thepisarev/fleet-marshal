@@ -456,6 +456,8 @@ declare -a state_metadata_before=()
 # change. Snapshot both dimensions before touching a byte; a first-install
 # failure must not leave newly enabled sockets/services behind.
 managed_units=(
+  ai-link-control-compaction.timer
+  ai-link-control-compaction.service
   ai-link-control.service
   ai-link-model-report.timer
   ai-link-blob.socket
@@ -556,7 +558,8 @@ quiesce_clients() {
   # Drain with RPC available, then close socket activation before control.
   # Otherwise an incoming owner RPC can cancel the control stop job.
   local unit index
-  for unit in ai-link-runner.service ai-link-telegram-owner.service \
+  for unit in ai-link-control-compaction.timer ai-link-control-compaction.service \
+              ai-link-runner.service ai-link-telegram-owner.service \
               ai-link-owner.socket ai-link-blob.socket \
               ai-link-owner.service ai-link-blob.service; do
     for (( index=0; index<${#managed_units[@]}; index++ )); do
@@ -572,7 +575,7 @@ resume_clients() {
   for (( index=0; index<${#managed_units[@]}; index++ )); do
     unit="${managed_units[$index]}"
     case "$unit" in
-      ai-link-blob.service|ai-link-owner.service|ai-link-runner.service|ai-link-telegram-owner.service)
+      ai-link-blob.service|ai-link-owner.service|ai-link-runner.service|ai-link-telegram-owner.service|ai-link-control-compaction.timer)
         case "${unit_active_before[$index]:-inactive}" in
           active|activating|reloading) run systemctl start "$unit" || return ;;
         esac ;;
@@ -662,9 +665,12 @@ ensure_directory() {
 
 snapshot_fresh_tree_roots() {
   local logical physical contract
-  local -a transport_directories=()
+  local -a transport_directories=() marshal_directories=()
   if [[ -n "${linux_node_transport_json:-}" ]]; then
     transport_directories+=("$config_dir/transports")
+  fi
+  if [[ -n "$center_checkpoint" ]]; then
+    marshal_directories=("$deployment_root_prefix/etc/marshal" "$deployment_root_prefix/var/lib/marshal-install")
   fi
   for logical in \
     /var/lib/ai-link \
@@ -695,6 +701,7 @@ snapshot_fresh_tree_roots() {
     "$owner_home/rpc" "$owner_home/backend-rpc" "$owner_home/client" \
     "$runner_state" "$runner_state/memory-snapshots" \
     "$lib_dir" "$libexec_dir" "$config_dir" "$signing_dir" \
+    ${marshal_directories[@]+"${marshal_directories[@]}"} \
     ${transport_directories[@]+"${transport_directories[@]}"} \
     "$public_signers_dir" "$runtime_dir" \
     "$deployment_root_prefix/var/lib/ai-link-memory-publications" \
@@ -1584,6 +1591,8 @@ else
   [[ ! -e "$package_staged" && ! -L "$package_staged" && ! -e "$package_backup" && ! -L "$package_backup" ]] \
     || { echo "stale package deployment staging path" >&2; exit 70; }
   cp -R "$package_root/$package_name" "$package_staged"
+  # Only what is compiled below may run: a cache from the source can be stale.
+  find "$package_staged" -name '__pycache__' -type d -prune -exec rm -rf {} +
   chown -R root:root "$package_staged"
   # cp -R preserves source modes.  A release archive may live below a private
   # 0700 staging root (or be unpacked under umask 0077), but the service UID
@@ -1592,8 +1601,9 @@ else
   # inheriting the transport's incidental modes.
   find "$package_staged" -type d -exec chmod 0755 {} +
   find "$package_staged" -type f -exec chmod 0644 {} +
-  python3 -m compileall -q "$package_staged"
-  find "$package_staged" -name '__pycache__' -type d -prune -exec rm -rf {} +
+  # Also a syntax check. The caches stay: every transport command is a new
+  # interpreter, and nobody else may write them here. They name the final path.
+  (umask 022; python3 -m compileall -q -s "$package_staged" -p "$lib_dir/$package_name" "$package_staged")
   activate_path "$package_staged" "$lib_dir/$package_name" "$package_backup"
 fi
 test_failure_checkpoint after-package-activation
@@ -1620,6 +1630,10 @@ activate_profile_file --runtime "$config_dir/deployment.json" root "$service_gro
 if [[ -n "$center_checkpoint" ]]; then
   activate_file "$center_checkpoint/coordinator-install.json" \
     "$config_dir/coordinator-install.json" root root 0600 json
+  ensure_directory root root 0755 "$deployment_root_prefix/etc/marshal"
+  ensure_directory root root 0700 "$deployment_root_prefix/var/lib/marshal-install"
+  activate_file "$center_checkpoint/marshal-release.tar" "$lib_dir/marshal-release.tar" root root 0644
+  activate_file "$center_checkpoint/node-add.json" "$deployment_root_prefix/etc/marshal/node-add.json" root root 0644 json
   if [[ -d "$center_checkpoint/extension" ]]; then
     ensure_directory root root 0755 "$config_dir/center-upgrade"
     for extension_file in coordinator-extension.sh coordinator.sudoers \
@@ -1641,6 +1655,10 @@ fi
 # authority that the new build removed.  It contains no secret or local policy,
 # so every validated deployment replaces it atomically with the reviewed map.
 activate_profile_file "$here/ai-link-roles.json" "$config_dir/roles.json" root "$service_group" 0640
+if [[ ! -e "$config_dir/dot-policy.json" && ! -L "$config_dir/dot-policy.json" ]]; then
+  activate_file <(printf '%s\n' '{"auto_categories": ["reference"]}') \
+    "$config_dir/dot-policy.json" root "$service_group" 0640
+fi
 activate_file <(printf '%s\n' "$registry_generation") "$config_dir/registry.json" root root 0644
 
 # Family capabilities are public bearer claims scoped to one task family, but
@@ -1684,7 +1702,7 @@ fi
 # existing keys. Rotation is explicit: stop control, replace one private key,
 # run this installer, deploy the matching public line, then restart control.
 remote_signing_hosts=("$mac_host")
-if [[ -z "$named_linux_nodes" ]]; then
+if [[ -z "$named_linux_nodes" || -n "$private_module" ]]; then
   remote_signing_hosts+=("$linux_host")
 fi
 for host in "${remote_signing_hosts[@]}"; do
@@ -1742,6 +1760,10 @@ if [[ -n "$linux_nodes_json" ]]; then
   activate_file "$package_root/bin/ai-link-linux-node-ssh" \
     "$libexec_dir/ai-link-linux-node-ssh" root root 0755 python
   if [[ ! -e "$config_dir/linux-nodes.json" && ! -L "$config_dir/linux-nodes.json" ]]; then
+    if [[ -n "$named_linux_nodes" ]]; then
+      linux_nodes_json="$(python3 -B "$here/coordinator_profile.py" "${profile_args[@]}" \
+        --render-named-catalog "${deployment_root_prefix:-/}")"
+    fi
     activate_file <(printf '%s\n' "$linux_nodes_json") \
       "$config_dir/linux-nodes.json" root root 0644 json
   fi
@@ -1872,7 +1894,7 @@ JSON
 fi
 
 echo "[8/10] units"
-for unit in ai-link-control.service ai-link-model-report.service ai-link-model-report.timer \
+for unit in ai-link-control.service ai-link-control-compaction.timer ai-link-control-compaction.service ai-link-model-report.service ai-link-model-report.timer \
             ai-link-blob.service ai-link-blob.socket ai-link-owner.service ai-link-owner.socket \
             ${private_units[@]+"${private_units[@]}"}; do
   activate_profile_file "$here/$unit" "$unit_dir/$unit" root root 0644

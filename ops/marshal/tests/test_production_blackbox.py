@@ -71,15 +71,14 @@ from fleet_marshal.prompts import build_envelope, build_review_packet
 from fleet_marshal.util import canonical_json, hash_object, new_result_id, now_iso
 
 from .harness import (
-    BASE_SHA, FAKE_PATCH, OTHER_SHA, PACKAGE_ROOT, require_owner_setgid,
+    BASE_SHA, CODEX_RESULT_PURPOSES, FAKE_PATCH, OTHER_SHA, PACKAGE_ROOT, require_owner_setgid, terminal_reply,
 )
 
 
 def terminal_identity(command) -> tuple[str, str, str]:
-    """Return task/attempt/payload from legacy get or versioned manifest."""
-    if "manifest" in command.argv:
-        index = command.argv.index("manifest")
-        _project, task_id, attempt, payload_sha = command.argv[index + 1:index + 5]
+    """Return task/attempt/payload from a Codex transfer or Grok get."""
+    if command.purpose in CODEX_RESULT_PURPOSES:
+        task_id, attempt, payload_sha = command.argv[5:8]
         return task_id, attempt, payload_sha
     return tuple(command.argv[-3:])
 
@@ -421,6 +420,9 @@ class Topology:
                 "stop": stop,
                 "resolve_uid": lambda _connection, value=uid: value,
                 "role_map": role_map,
+                # Service replay derives its operands from the same registry
+                # as the scheduler, just as it does in the installed center.
+                "registry": self.registry,
                 # Managed provider launches receive a task-family capability
                 # minted by the same control process in production.  Keep that
                 # authority enabled even though this legacy topology fixture
@@ -1528,11 +1530,12 @@ class ProductionBlackBoxTests(unittest.TestCase):
         )
 
         def completed_handler(command):
-            if command.purpose != "codex-get":
+            if command.purpose not in CODEX_RESULT_PURPOSES:
                 return None
             bound_task, attempt, payload_sha = terminal_identity(command)
-            value = {
-                "meta": {
+            return terminal_reply(
+                command,
+                meta={
                     "task_id": bound_task,
                     "attempt": int(attempt),
                     "payload_sha256": payload_sha,
@@ -1557,12 +1560,8 @@ class ProductionBlackBoxTests(unittest.TestCase):
                     "finalizer_preserved_patch": True,
                     "diff_sha256": hashlib.sha256(b"").hexdigest(),
                 },
-                "final": "Handoff finished once.",
-                "stdout": "",
-                "stderr": "",
-                "patch": "",
-            }
-            return CommandOutcome(0, canonical_json(value))
+                final="Handoff finished once.",
+            )
 
         second_executor = FakeExecutor(handler=completed_handler)
         self.assertEqual(
@@ -1571,7 +1570,7 @@ class ProductionBlackBoxTests(unittest.TestCase):
         )
         self.assertEqual(
             [call.purpose for call in second_executor.calls],
-            ["codex-get"],
+            ["codex-get", "codex-result-chunk", "codex-result-chunk"],
             "a poll of an accepted attempt must not prepare, restore, or start again",
         )
         restored_events = [
@@ -1678,7 +1677,8 @@ class ProductionBlackBoxTests(unittest.TestCase):
                 get_purpose = "codex-get" if agent == "codex" else "grok-remote-get"
 
                 def completed(command, provider=agent, expected_task=task_id):
-                    if command.purpose != get_purpose:
+                    purposes = CODEX_RESULT_PURPOSES if provider == "codex" else {get_purpose}
+                    if command.purpose not in purposes:
                         return None
                     bound_task, attempt, payload_sha = terminal_identity(command)
                     self.assertEqual(bound_task, expected_task)
@@ -1690,29 +1690,23 @@ class ProductionBlackBoxTests(unittest.TestCase):
                         "exit_code": 0,
                     }
                     if provider == "codex":
-                        value = {
-                            "meta": meta,
-                            "final": "Recovered Codex result.",
-                            "stdout": "",
-                            "stderr": "",
-                        }
-                    else:
-                        value = {
-                            "meta": meta,
-                            "stdout": json.dumps(
-                                {
-                                    "text": "Recovered Grok result.",
-                                    "stopReason": "stop",
-                                    "sessionId": "grok-blackbox",
-                                }
-                            ),
-                            "stderr": "",
-                        }
-                    return CommandOutcome(0, canonical_json(value))
+                        return terminal_reply(command, meta=meta, final="Recovered Codex result.")
+                    return CommandOutcome(0, canonical_json({
+                        "meta": meta,
+                        "stdout": json.dumps({
+                            "text": "Recovered Grok result.",
+                            "stopReason": "stop",
+                            "sessionId": "grok-blackbox",
+                        }),
+                        "stderr": "",
+                    }))
 
                 after = FakeExecutor(handler=completed)
                 self.assertEqual(restarted.execute(task_id, after).status, "completed")
-                self.assertEqual([call.purpose for call in after.calls], [get_purpose])
+                expected_calls = [get_purpose]
+                if agent == "codex":
+                    expected_calls += ["codex-result-chunk", "codex-result-chunk"]
+                self.assertEqual([call.purpose for call in after.calls], expected_calls)
                 fetched = next(call for call in after.calls if call.purpose == get_purpose)
                 self.assertEqual(
                     terminal_identity(fetched),
@@ -1882,7 +1876,8 @@ class ProductionBlackBoxTests(unittest.TestCase):
                 # The old executor is fenced immediately, even when it now has
                 # a perfectly formed late provider result to offer.
                 def late_result(command):
-                    if command.purpose != get:
+                    purposes = CODEX_RESULT_PURPOSES if agent == "codex" else {get}
+                    if command.purpose not in purposes:
                         return None
                     bound_task, attempt, payload_sha = terminal_identity(command)
                     meta = {
@@ -1893,24 +1888,18 @@ class ProductionBlackBoxTests(unittest.TestCase):
                         "exit_code": 0,
                     }
                     if agent == "codex":
-                        payload = {
-                            "meta": meta,
-                            "final": "This result arrived too late.",
-                            "stdout": "",
-                            "stderr": "",
-                        }
-                    else:
-                        payload = {
-                            "meta": meta,
-                            "stdout": json.dumps(
-                                {
-                                    "text": "This Grok result arrived too late.",
-                                    "stopReason": "stop",
-                                    "sessionId": "grok-cancel-race",
-                                }
-                            ),
-                            "stderr": "",
-                        }
+                        return terminal_reply(command, meta=meta, final="This result arrived too late.")
+                    payload = {
+                        "meta": meta,
+                        "stdout": json.dumps(
+                            {
+                                "text": "This Grok result arrived too late.",
+                                "stopReason": "stop",
+                                "sessionId": "grok-cancel-race",
+                            }
+                        ),
+                        "stderr": "",
+                    }
                     return CommandOutcome(0, canonical_json(payload))
 
                 with self.assertRaises(Exception):

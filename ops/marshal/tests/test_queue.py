@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import time
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -287,6 +288,9 @@ class QueueAcceptanceTests(TempCase):
             queued.task_id,
             [state.task_id for state in engine.preflightable(MAC_CODEX)],
         )
+
+        self.target_preflight(engine, queued)
+        self.assertEqual(engine.task(queued.task_id).status, "queued")
 
     def test_authorization_gap_fence_does_not_hide_legacy_prepared_work(self):
         engine = self.engine()
@@ -770,6 +774,22 @@ class QueueAcceptanceTests(TempCase):
         self.assertEqual(second.status, "failed")
         keys = engine.task(retried.task_id).idempotency_keys
         self.assertEqual(len([key for key in keys if key.startswith("target-preflight-fail:1:")]), 2)
+
+    def test_identical_target_refusal_can_fail_each_retry_before_claim(self):
+        engine = self.engine()
+        task = self.submit(engine, mode="implement", source_host=COORDINATOR,
+                           target_agent="codex", target_host=CODEX_MAC).task
+        receipt = json.loads(mac_preflight_receipt(engine, task, base_present=True))
+        receipt["checks"]["branch_available"] = False
+        receipt["ok"] = False
+        executor = FakeExecutor(responses={
+            "codex-target-preflight": CommandOutcome(0, canonical_json(receipt)),
+        })
+        for retry in range(3):
+            self.assertEqual(engine.target_preflight(task.task_id, executor).status, "failed")
+            self.assertEqual(engine.task(task.task_id).attempt, 0)
+            if retry < 2:
+                self.assertEqual(engine.retry(task.task_id, "retry refusal").task.status, "prepared")
 
     def test_base_pack_receipt_accepts_a_stable_source_head_different_from_base(self):
         task_id = "task-ae000000-0000-4000-8000-00000000d140"
@@ -1805,7 +1825,7 @@ class LeaseRecoveryTests(TempCase):
         claimed = self.claimed(engine)
         self.write_result_file(claimed)
 
-        def unavailable(_task_id):
+        def unavailable(_task_id, *, generation):
             raise UnavailableError("broker reply was lost")
 
         engine._renew_lease = unavailable  # type: ignore[method-assign]
@@ -1815,6 +1835,40 @@ class LeaseRecoveryTests(TempCase):
         self.assertIn("lost its heartbeat", str(raised.exception))
         self.assertEqual(engine.task(claimed.task_id).status, "running")
         self.assertEqual(engine.task(claimed.task_id).results, {})
+
+    def test_delayed_heartbeat_cannot_fence_next_poll_of_same_lease(self):
+        engine = self.engine()
+        claimed = self.claimed(engine)
+        entered, release = threading.Event(), threading.Event()
+        old_workers = []
+        generations = []
+        join = threading.Thread.join
+
+        def delayed(task_id, *, generation):
+            old_workers.append(threading.current_thread())
+            generations.append(generation)
+            entered.set()
+            release.wait(5)
+            raise UnavailableError("late reply from old poll")
+
+        def first_poll(*args):
+            self.assertTrue(entered.wait(2))
+
+        def next_poll(state, *args):
+            release.set()
+            join(old_workers[0], 2)
+            self.assertFalse(old_workers[0].is_alive())
+            engine._validate_execution_state(state)
+            with self.assertRaisesRegex(ConflictError, "execution changed"):
+                engine._renew_lease(state.task_id, generation=generations[0])
+
+        with patch.dict("os.environ", {"AI_LINK_HEARTBEAT_SECONDS": "0.001"}), \
+                patch.object(engine, "_renew_lease", side_effect=delayed), \
+                patch.object(engine, "_drive", side_effect=first_poll), \
+                patch.object(threading.Thread, "join", return_value=None):
+            engine.execute(claimed.task_id, self.coordinator_executor())
+        with patch.object(engine, "_drive", side_effect=next_poll):
+            engine.execute(claimed.task_id, self.coordinator_executor())
 
     def test_an_invalid_heartbeat_interval_is_refused(self):
         engine = self.engine()
@@ -1975,6 +2029,21 @@ class RetryTests(TempCase):
         self.assertIsNone(outcome.task.terminal_cleanup)
         reclaimed = engine.claim(COORDINATOR_CLAUDE)
         self.assertEqual(reclaimed.attempt, 2)
+
+    def test_local_retries_requeue_after_repeated_failures_before_claim(self):
+        engine = self.engine()
+        task = self.approved(engine).task
+        for retry in range(3):
+            with engine.ledger.transaction(True) as txn:
+                txn.append("task_failed", task.task_id, {
+                    "reason": "pre-claim refusal", "stage": "target_preflight",
+                    "exit_code": None, "result_id": None, "attempt": 0,
+                }, f"fixture:failed:{retry}")
+            engine.retry(task.task_id, "retry after refusal")
+            replayed = self.engine().task(task.task_id)
+            self.assertEqual(replayed.status, "queued")
+            self.assertEqual(replayed.attempt, 0)
+            self.assertEqual(replayed.retry_count, retry + 1)
 
     def test_a_retry_beyond_the_budget_is_refused(self):
         engine = self.engine()

@@ -72,10 +72,12 @@ from fleet_marshal.remote_capability import expected_remote_request
 from fleet_marshal.results import Artifact, ResultStore
 from fleet_marshal.registry import load_registry
 from fleet_marshal.roles import FAMILY_AUTHORITY, authorize
-from fleet_marshal.state import QUESTION_UNANSWERED, project
+from fleet_marshal.state import QUESTION_UNANSWERED, extend_projection, project
 from fleet_marshal.util import canonical_json, hash_object, new_task_id, now_iso, sha256, sha256_text
 
-from .harness import BASE_SHA, FAKE_PATCH, OTHER_SHA, PACKAGE_ROOT, TempCase
+from .harness import (
+    BASE_SHA, CODEX_RESULT_PURPOSES, FAKE_PATCH, OTHER_SHA, PACKAGE_ROOT, TempCase, terminal_reply,
+)
 from .test_endpoints import (
     AGENT_GATEWAY,
     _CodexStartFixture as _EndpointCodexFixture,
@@ -322,61 +324,58 @@ class InheritedAuthorityTests(TempCase):
 
     def codex_implement_executor(self, engine, task_id):
         patch_bytes = FAKE_PATCH.encode("utf-8")
+        launch = None
 
         def handler(command):
+            nonlocal launch
             if command.purpose == "codex-health":
                 return CommandOutcome(0, b'{"codex_rc":0,"busy":false}')
             if command.purpose == "codex-prepare":
                 return CommandOutcome(0, b"{}")
             if command.purpose == "codex-start":
-                return CommandOutcome(
-                    0, canonical_json(self.codex_acceptance(engine, task_id))
-                )
-            if command.purpose == "codex-get":
-                state = engine.task(task_id)
                 launch = self.codex_acceptance(engine, task_id)
+                return CommandOutcome(0, canonical_json(launch))
+            if command.purpose in CODEX_RESULT_PURPOSES:
+                state = engine.task(task_id)
+                if launch is None:
+                    launch = self.codex_acceptance(engine, task_id)
                 from fleet_marshal.investigator import MODEL_PROFILES
                 profile = state.packet.get("execution_profile")
                 model_identity = ({"execution_profile": profile, "model": MODEL_PROFILES[profile]}
                                   if profile in MODEL_PROFILES else {})
-                return CommandOutcome(
-                    0,
-                    canonical_json(
-                        {
-                            "meta": {
-                                **model_identity,
-                                "task_id": state.task_id,
-                                "attempt": state.attempt,
-                                "payload_sha256": launch["payload_sha256"],
-                                "acceptance_token": launch["acceptance_token"],
-                                "state": "done",
-                                "exit_code": 0,
-                                "mode": "write",
-                                "base": state.packet["base_sha"],
-                                "base_is_ancestor": True,
-                                "worktree_dirty": False,
-                                "commit": OTHER_SHA,
-                                "branch": state.packet["branch"],
-                                "branch_matches": True,
-                                "commit_count": 1,
-                                "single_non_merge_commit": True,
-                                "exact_base_parent": True,
-                                "scope_ok": True,
-                                "scope_violations": [],
-                                "changed_paths": ["ops/marshal/fleet_marshal/cli.py"],
-                                "changed_paths_complete": True,
-                                "changed_path_count": 1,
-                                "committed_generated_paths": [],
-                                "recovery_patch_complete": True,
-                                "finalizer_preserved_patch": True,
-                                "diff_sha256": hashlib.sha256(patch_bytes).hexdigest(),
-                            },
-                            "final": "Codex committed the exact scoped implementation.",
-                            "stdout": "provider output remains endpoint-private",
-                            "stderr": "",
-                            "patch": FAKE_PATCH,
-                        }
-                    ),
+                return terminal_reply(
+                    command,
+                    meta={
+                        **model_identity,
+                        "task_id": state.task_id,
+                        "attempt": state.attempt,
+                        "payload_sha256": launch["payload_sha256"],
+                        "acceptance_token": launch["acceptance_token"],
+                        "state": "done",
+                        "exit_code": 0,
+                        "mode": "write",
+                        "base": state.packet["base_sha"],
+                        "base_is_ancestor": True,
+                        "worktree_dirty": False,
+                        "commit": OTHER_SHA,
+                        "branch": state.packet["branch"],
+                        "branch_matches": True,
+                        "commit_count": 1,
+                        "single_non_merge_commit": True,
+                        "exact_base_parent": True,
+                        "scope_ok": True,
+                        "scope_violations": [],
+                        "changed_paths": ["ops/marshal/fleet_marshal/cli.py"],
+                        "changed_paths_complete": True,
+                        "changed_path_count": 1,
+                        "committed_generated_paths": [],
+                        "recovery_patch_complete": True,
+                        "finalizer_preserved_patch": True,
+                        "diff_sha256": hashlib.sha256(patch_bytes).hexdigest(),
+                    },
+                    final="Codex committed the exact scoped implementation.",
+                    patch=FAKE_PATCH,
+                    transport_stderr=b"provider output remains endpoint-private",
                 )
             raise AssertionError(command.purpose)
 
@@ -1482,6 +1481,104 @@ class InheritedAuthorityTests(TempCase):
         self.assertEqual(cancelled.status, "cancelled")
         self.assertNotIn(legacy.task_id, engine.task(parent.task_id).children)
 
+    def test_refusal_interrupted_before_failure_notifies_parent_once(self):
+        from fleet_marshal.scheduler import Scheduler
+
+        engine = self.engine()
+        parent = self.make_root(engine)
+        child = self.child(engine, parent)
+        with mock.patch.object(engine, "_finish_refusal", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                engine.target_preflight(child.task_id, FakeExecutor(responses={
+                    "codex-target-preflight": CommandOutcome(0, b"{}"),
+                }))
+        refused = engine.task(child.task_id)
+        self.assertFalse(refused.target_preflight["ok"])
+        with self.assertRaises(ConflictError):
+            engine.recover_target_preflight(child.task_id, expected_digest="0" * 64)
+        scheduler = Scheduler(engine, lanes=[child.lane])
+        scheduler.tick()
+        scheduler.tick()
+        self.assertEqual(engine.task(child.task_id).failure["stage"], "target_preflight")
+        self.assertEqual(engine.task(parent.task_id).children[child.task_id]["status"], "failed")
+        self.assertEqual(engine.recoverable_target_preflights(child.lane), [])
+        self.assertEqual(sum(r["event"] == "task_child_completed"
+                             for r in engine.ledger.read_verified()), 1)
+
+    def test_rescue_reopens_parent_in_full_and_incremental_replay(self):
+        self._check_rescue_delivery(success=True)
+
+    def test_failed_rescue_closes_parent_without_duplicate_completion(self):
+        self._check_rescue_delivery(success=False)
+
+    def _check_rescue_delivery(self, *, success):
+        engine = self.engine()
+        parent = self.make_root(engine)
+        child = self.child(engine, parent, mode="implement")
+        self.target_preflight(engine, child)
+        engine.claim(child.lane, task_id=child.task_id)
+        executor = self.codex_implement_executor(engine, child.task_id)
+
+        def park(command):
+            if command.purpose == "codex-get":
+                return CommandOutcome(75, b"", b"terminal snapshot freeze is busy; retry transfer only\n")
+            return executor.run(command)
+
+        engine.execute(child.task_id, FakeExecutor(handler=park))
+        engine.reconcile_terminal_transfer(child.task_id, FakeExecutor(), retry_attempts=20)
+        prefix = engine.ledger.read_verified()
+        before = project(prefix)
+        failed = before[child.task_id]
+        self.assertEqual(before[parent.task_id].children[child.task_id]["status"], "failed")
+        engine._append(child.task_id, "remote_terminal_transfer_pending",
+                       dict(failed.terminal_transfer), "transfer-rescue:1")
+        parked = engine.ledger.read_verified()
+        reopened = extend_projection(before, parked[len(prefix):])
+        self.assertEqual(reopened, project(parked))
+        self.assertIsNone(reopened[parent.task_id].children[child.task_id]["completed_at"])
+        self.assertIsNotNone(before[parent.task_id].children[child.task_id]["completed_at"])
+        outcome = engine.reconcile_terminal_transfer(
+            child.task_id, executor,
+            retry_attempts=0 if success else 20,
+        )
+        self.assertEqual(engine.repair_child_completions(), [])
+        records = engine.ledger.read_verified()
+        self.assertEqual(sum(r["event"] == "task_child_completed" for r in records), 1)
+        delivered = extend_projection(reopened, records[len(parked):])
+        self.assertEqual(delivered, project(records))
+        link = delivered[parent.task_id].children[child.task_id]
+        self.assertEqual(link["status"], "completed" if success else "failed")
+        self.assertIsNotNone(link["completed_at"])
+        self.assertEqual(link["result_id"], outcome.result_id)
+        self.assertEqual(link["result_sha256"], delivered[child.task_id].completion_link_sha256())
+        self.assertIsNone(reopened[parent.task_id].children[child.task_id]["completed_at"])
+        return engine, parent.task_id, child.task_id
+
+    def test_retry_after_receipt_crash_and_queued_neighbor_both_progress(self):
+        from fleet_marshal.scheduler import Scheduler, TickReport
+
+        engine = self.engine()
+        parent, child = self.queued_child(engine)
+        claimed = engine.claim(child.lane, task_id=child.task_id)
+        with engine.ledger.transaction(True) as txn:
+            txn.append("task_failed", child.task_id, {
+                "reason": "fixture", "stage": "execution", "exit_code": 1,
+                "result_id": None, "attempt": claimed.attempt,
+            }, "failed-first")
+        retried = engine.retry(child.task_id, "retry first attempt", priority=9).task
+        with mock.patch.object(engine, "_ready_transition", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.target_preflight(engine, retried)
+        self.assertTrue(engine.task(child.task_id).target_preflight["ok"])
+        neighbor = self.child(engine, parent, index=2)
+        self.target_preflight(engine, neighbor)
+        scheduler = Scheduler(engine, lanes=[child.lane])
+        with mock.patch.object(scheduler, "_execute") as execute:
+            scheduler._drain_lane(child.lane, TickReport(started_at=now_iso()))
+        self.assertIn("target-preflight-requeue:2:1", engine.task(child.task_id).idempotency_keys)
+        self.assertEqual(engine.task(neighbor.task_id).status, "claimed")
+        self.assertEqual(execute.call_args.args[0], neighbor.task_id)
+
     def test_retry_reopens_parent_completion_for_the_next_exact_attempt(self):
         engine = self.engine()
         parent, child = self.queued_child(engine)
@@ -1740,46 +1837,41 @@ class InheritedAuthorityTests(TempCase):
                 return CommandOutcome(0, b"{}")
             if command.purpose == "codex-start":
                 return CommandOutcome(0, canonical_json(acceptance()))
-            if command.purpose == "codex-get":
+            if command.purpose in CODEX_RESULT_PURPOSES:
                 state = engine.task(child.task_id)
                 launch = acceptance()
-                return CommandOutcome(
-                    0,
-                    canonical_json(
-                        {
-                            "meta": {
-                                "task_id": state.task_id,
-                                "attempt": state.attempt,
-                                "payload_sha256": launch["payload_sha256"],
-                                "acceptance_token": launch["acceptance_token"],
-                                "state": "done",
-                                "exit_code": 0,
-                                "mode": "write",
-                                "base": BASE_SHA,
-                                "base_is_ancestor": True,
-                                "worktree_dirty": False,
-                                "commit": OTHER_SHA,
-                                "branch": state.packet["branch"],
-                                "branch_matches": True,
-                                "commit_count": 1,
-                                "single_non_merge_commit": True,
-                                "exact_base_parent": True,
-                                "scope_ok": True,
-                                "scope_violations": [],
-                                "changed_paths": ["ops/marshal/fleet_marshal/cli.py"],
-                                "changed_paths_complete": True,
-                                "changed_path_count": 1,
-                                "committed_generated_paths": [],
-                                "recovery_patch_complete": True,
-                                "finalizer_preserved_patch": True,
-                                "diff_sha256": hashlib.sha256(patch_bytes).hexdigest(),
-                            },
-                            "final": "Codex committed the exact scoped implementation.",
-                            "stdout": "provider output remains endpoint-private",
-                            "stderr": "",
-                            "patch": FAKE_PATCH,
-                        }
-                    ),
+                return terminal_reply(
+                    command,
+                    meta={
+                        "task_id": state.task_id,
+                        "attempt": state.attempt,
+                        "payload_sha256": launch["payload_sha256"],
+                        "acceptance_token": launch["acceptance_token"],
+                        "state": "done",
+                        "exit_code": 0,
+                        "mode": "write",
+                        "base": BASE_SHA,
+                        "base_is_ancestor": True,
+                        "worktree_dirty": False,
+                        "commit": OTHER_SHA,
+                        "branch": state.packet["branch"],
+                        "branch_matches": True,
+                        "commit_count": 1,
+                        "single_non_merge_commit": True,
+                        "exact_base_parent": True,
+                        "scope_ok": True,
+                        "scope_violations": [],
+                        "changed_paths": ["ops/marshal/fleet_marshal/cli.py"],
+                        "changed_paths_complete": True,
+                        "changed_path_count": 1,
+                        "committed_generated_paths": [],
+                        "recovery_patch_complete": True,
+                        "finalizer_preserved_patch": True,
+                        "diff_sha256": hashlib.sha256(patch_bytes).hexdigest(),
+                    },
+                    final="Codex committed the exact scoped implementation.",
+                    patch=FAKE_PATCH,
+                    transport_stderr=b"provider output remains endpoint-private",
                 )
             raise AssertionError(command.purpose)
 
@@ -4214,8 +4306,14 @@ class ManagedProviderResultTests(TempCase):
                 },
             },
         }
+        # Bind the subprocess to this checkout. An older system package can
+        # otherwise fail at import and leave the test waiting on accept().
+        listener.settimeout(10)
         process = subprocess.Popen(
-            [sys.executable, str(PACKAGE_ROOT / "bin" / "ai-link-family-mcp")],
+            [sys.executable, "-c",
+             "import fleet_marshal, runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')",
+             str(PACKAGE_ROOT / "bin" / "ai-link-family-mcp")],
+            cwd=PACKAGE_ROOT,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -5960,6 +6058,29 @@ class AgentBackendStandingRootTests(TempCase):
             )
         self.assertEqual([record["event"] for record in store.records()], ["task_prepared"])
 
+    def test_dot_standing_root_normalizes_repository_before_signing(self):
+        registry = json.loads(self.registry_path.read_text())
+        registry["aliases"] = {"project": "demo"}
+        self.registry_path.write_text(json.dumps(registry))
+        controld = load_controld()
+        store = controld.ControlStore(
+            self.root / "standing-dot.sqlite3", registry=load_registry(self.registry_path)
+        )
+        self.addCleanup(store.close)
+        request = {
+            "intent": {
+                "mode": "dot", "target_agent": "codex", "prompt": "Личный вопрос?",
+                "repo": "PROJECT", "base_sha": BASE_SHA, "standing_root": True,
+            },
+            "request_id": "areq-" + "1" * 32,
+        }
+        kwargs = dict(peer_uid=1001, claims=None, key=b"k" * 32, source_principal=CODEX_PRINCIPAL)
+        first = store.agent_submit_prepared(request, **kwargs)
+        request["intent"]["repo"] = "demo"
+        replay = store.agent_submit_prepared(request, **kwargs)
+        self.assertEqual(first["task"]["repo"], "demo")
+        self.assertEqual(first["task"]["task_id"], replay["task"]["task_id"])
+
     def test_standing_root_returns_one_replay_stable_capability_off_ledger(self):
         controld = load_controld()
         store = controld.ControlStore(
@@ -6589,11 +6710,13 @@ class AgentBackendStandingRootTests(TempCase):
         import ast
         controld = load_controld()
         tree = ast.parse(Path(controld.__file__).read_text())
+        from fleet_marshal.investigator import matches_model
         helpers = [node for node in ast.walk(tree)
-                   if isinstance(node, ast.FunctionDef) and node.name == 'changed_fields']
-        self.assertEqual(len(helpers), 1)
+                   if isinstance(node, ast.FunctionDef) and node.name in {'owned_packet', 'changed_fields'}]
+        self.assertEqual(len(helpers), 2)
         connection = mock.Mock()
         namespace = {'json': json, 'states': {}, 'packet': {'prompt_sha256': 'new'},
+                     'matches_model': matches_model, 'model': None,
                      'self': SimpleNamespace(connection=connection)}
         exec(compile(ast.Module(body=helpers, type_ignores=[]), str(controld.__file__), 'exec'), namespace)
         for raw in (None, '{broken', '[1]', '"text"', '42', '{}'):
@@ -6760,6 +6883,23 @@ class AgentBackendStandingRootTests(TempCase):
             1,
         )
 
+        # The live parent protects the terminal child's admission history.
+        from fleet_marshal.control_compaction import compact_control
+        later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8)
+        plan = compact_control(store.path, execute=True, now=later)
+        self.assertEqual(plan["recovery_tasks"][child_id], "retained_family")
+        self.assertFalse(plan["executed"])
+        self.assertEqual(store.agent_family_read("children", recovery, claims)["children"][0]
+                         ["submission_request_id"], "areq-" + "b" * 32)
+        with mock.patch.object(controld, "SubprocessGit", side_effect=lambda: self.fake_git()):
+            replay = store.agent_submit_prepared(
+                {"intent": intent, "request_id": "areq-" + "e" * 32},
+                peer_uid=1001, claims=claims, key=key, source_principal=CLAUDE_PRINCIPAL,
+            )
+        self.assertFalse(replay["created"])
+        self.assertEqual(replay["task"]["task_id"], child_id)
+        self.assertEqual(replay["task"]["status"], "failed")
+
         changed = {**intent, "prompt": "Different bytes under the sticky identity."}
         with mock.patch.object(controld, "SubprocessGit", side_effect=lambda: self.fake_git()):
             with self.assertRaisesRegex(ForbiddenError, "different content") as conflict:
@@ -6840,6 +6980,18 @@ class AgentBackendStandingRootTests(TempCase):
         self.assertEqual(
             {task["task_id"] for task in visible["children"]},
             set(created),
+        )
+        # A terminal root must still authenticate the submitting session for its live children.
+        store.append(event="task_failed", task_id=root_id, payload={
+            "reason": "fixture failure", "stage": "provider", "exit_code": 70,
+            "result_id": None, "attempt": 0,
+        }, idempotency_key="terminal-root", peer_uid=0, role="runner")
+        from fleet_marshal.control_compaction import compact_control
+        later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8)
+        plan = compact_control(store.path, execute=True, now=later)
+        self.assertEqual(plan["recovery_tasks"][root_id], "retained_family")
+        standing_claims = controld._agent_claims(
+            {"capability": encoded}, store, key, principal=CODEX_PRINCIPAL,
         )
         leaf = store.agent_family_read(
             "family_status", {"task_id": created[-1]}, standing_claims

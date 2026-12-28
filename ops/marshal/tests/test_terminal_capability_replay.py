@@ -23,10 +23,12 @@ class TerminalCapabilityReplayTests(unittest.TestCase):
         )
         self.state = SimpleNamespace(
             task_id=task, status="REMOTE_TERMINAL_TRANSFER_PENDING", cancellation=None,
+            lane=MAC_CODEX, route_binding=None,
             prompt_accepted=True, session={"adapter": "heavy-codex"},
             terminal_transfer={"attempt": 1}, packet_sha256="b" * 64, repo="demo", attempt=1,
-            packet={"repo_identity": "github.com/example-org/demo", "delegation_authority": {
-                "policy": "domestic-inherited-v1", "root_task_id": task}},
+            packet={"repo_identity": "github.com/example-org/demo", "target_agent": "codex",
+                    "target_host": CODEX_MAC, "delegation_authority": {
+                        "policy": "domestic-inherited-v1", "root_task_id": task}},
             active_provider_identity=lambda: ("codex", CODEX_MAC),
         )
         self.token = mint(self.claims, self.key)
@@ -113,7 +115,6 @@ class TerminalCapabilityReplayTests(unittest.TestCase):
 
     def test_presession_replay_requires_terminal_pending_cleanup_not_model_authority(self):
         self.state.status = 'failed'
-        self.state.lane = MAC_CODEX
         self.state.session = None
         self.state.prompt_accepted = False
         self.state.terminal_cleanup = dict(state='pending', attempt=1,

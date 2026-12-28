@@ -10,6 +10,9 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from dataclasses import replace
+
+from fleet_marshal.adapters.codex_pro import NodeAgentAdapter
 from fleet_marshal.errors import AiLinkError
 from fleet_marshal.execution_routes import installed_transports
 from fleet_marshal.linux_node_catalog import (
@@ -22,6 +25,8 @@ from fleet_marshal.linux_node_catalog import (
     LINUX_HELPER,
     MACOS_FORCED_COMMAND,
     ROUTE_DIGEST_ENV,
+    QUALIFICATIONS,
+    qualified_claude_route,
     catalog_document,
     codex_node_for_endpoint,
     linux_node_for_endpoint,
@@ -102,13 +107,110 @@ class LinuxCatalogTests(unittest.TestCase):
         self.assertEqual(claude.ssh, {**self.route("claude", 2222), "host": self.route_a["host"]})
         self.assertEqual(nodes["forge-a"].route("codex"), node.route("codex"))
         self.assertEqual(nodes["forge-a"].route_digest, node.route_digest)
-        self.assertNotIn(claude.endpoint_id, installed_transports(linux_nodes=updated))
+        self.assertFalse(installed_transports(linux_nodes=updated)[claude.endpoint_id].served)
+        from fleet_marshal.node_contract import CLAUDE_CLI_VERSION
+        marker = self.root / QUALIFICATIONS.relative_to("/") / (claude.endpoint_id + ".json")
+        qualification = {"route_digest": claude.route_digest, "cli_version": CLAUDE_CLI_VERSION,
+                         "protocol": "claude-linux-v1"}
+        self.write(marker, qualification, 0o644)
+        self.assertTrue(qualified_claude_route(claude, root=self.root, owner=os.getuid()))
+        self.write(marker, {**qualification, "route_digest": "0" * 64}, 0o644)
+        self.assertFalse(qualified_claude_route(claude, root=self.root, owner=os.getuid()))
         with self.assertRaises(ValueError):
             linux_node_for_endpoint(updated, claude.endpoint_id)
 
         entry["routes"]["claude"]["identity"] = entry["routes"]["codex"]["identity"]
         with self.assertRaisesRegex(ValueError, "distinct transport identity"):
             parse_linux_nodes(document)
+
+    def test_unknown_agent_with_a_well_formed_route_is_refused(self):
+        self.install()
+        document = catalog_document(self.load())
+        entry = document["nodes"]["forge-a"]
+        entry["agents"] = ["experimental"]
+        entry["routes"] = {"experimental": entry["routes"]["codex"]}
+        with self.assertRaisesRegex(ValueError, "invalid node agent list"):
+            parse_linux_nodes(document)
+
+    def test_node_protocol_is_bound_to_each_pair(self):
+        self.install()
+        doc = catalog_document(self.load())
+        entry = doc["nodes"]["forge-a"]
+        for agent in ("claude", "antigravity"):
+            entry["agents"].append(agent)
+            entry["routes"][agent] = {k: v for k, v in self.route(agent, 22).items() if k != "host"}
+        nodes = parse_linux_nodes(doc)
+        table = installed_transports(linux_nodes=nodes)
+        remote = runpy.run_path(str(BIN / "ai-link-remote"))
+        helper = runpy.run_path(str(BIN / "ai-link-node-transport"))["read_frame"]
+        for agent, pair in nodes["forge-a"].routes.items():
+            record = table[pair.endpoint_id]
+            with self.subTest(agent=agent):
+                self.assertEqual(record.served, agent == "codex")
+                # Exercise the transport contract independently of live admission.
+                with mock.patch("fleet_marshal.adapters.codex_pro.transport_for",
+                                return_value=replace(record, served=True, **(
+                                    {"supported_modes": frozenset({"review"})} if agent != "codex" else {}))):
+                    adapter = NodeAgentAdapter(agent, pair.endpoint_id, "review")
+                    self.assertEqual(adapter.health().argv[1:3], (agent, pair.endpoint_id))
+                    task = "task-00000000-0000-4000-8000-000000000000"
+                    args = ["project", task, "1", "a" * 64]
+                    command = adapter.fetch_manifest("project", task, 1, "a" * 64)
+                    self.assertEqual(list(command.argv[3:]), ["manifest", *args, "1"])
+                    remote["validate"](agent, "manifest", [*args, "1"], record.protocol)
+                    remote["validate"](agent, "get", args, record.protocol)
+                    self.assertEqual(remote["verbs_for"](agent, record.protocol), remote["VERBS"]["codex"])
+                with mock.patch("fleet_marshal.adapters.codex_pro.transport_for",
+                                return_value=replace(record, served=True, protocol="read-agent-v1")):
+                    with self.assertRaises(AiLinkError):
+                        NodeAgentAdapter(agent, pair.endpoint_id, "review")
+
+                frame = dict(provider=agent, host="forge-a", endpoint=pair.endpoint_id, verb="health",
+                             capability=None, operands=[], payload_bytes=0, payload_sha256=sha256(b""))
+                def parse(frame):
+                    stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(frame).encode() + b"\n"))
+                    with mock.patch.object(sys, "stdin", stdin):
+                        return helper(nodes)
+                self.assertEqual(parse(frame)[0], frame)
+                self.assertEqual(helper.__globals__["ALLOWED_SIGNERS"], pair.allowed_signers)
+                with self.assertRaises(SystemExit), mock.patch.object(sys, "stderr", io.StringIO()):
+                    parse({**frame, "provider": "another-agent"})
+
+                key = self.root / f"{agent}-signing"
+                subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key],
+                               check=True)
+                principal = "forge-a" if agent == "codex" else pair.lane_id
+                allowed = self.root / pair.allowed_signers.name
+                allowed.write_text(f"ai-link-control:{principal} " + key.with_suffix(".pub").read_text())
+                claims = dict(schema_version=1, provider=agent, host="forge-a", verb="start",
+                              endpoint=pair.endpoint_id, task_id=task, attempt=1, packet_sha256="a" * 64,
+                              operands_sha256=hash_object(args), payload_sha256="a" * 64,
+                              lease_id="lease", lease_owner="runner",
+                              node_execution_profile="strict", node_execution_profile_sha256="b" * 64)
+                checked = verify(mint(claims, key), allowed, provider=agent, host="forge-a",
+                                 endpoint=pair.endpoint_id, verb="start", operands=args,
+                                 payload_sha256="a" * 64, project_operands=True)
+                self.assertEqual(checked["node_execution_profile_sha256"], "b" * 64)
+
+    def test_pack_streams_for_each_node_protocol(self):
+        main = runpy.run_path(str(BIN / "ai-link-remote"))["main"]
+        task = "task-00000000-0000-4000-8000-000000000000"
+        prefix = ["project", task, "1", "a" * 64, "c" * 40, "github.com/example/demo"]
+        for agent in ("codex", "claude", "antigravity"):
+            endpoint = agent + "-fixture"
+            rows = {endpoint: {"provider": agent, "host": "forge", "protocol": f"{agent}-linux-v1",
+                               "gate": ("/usr/bin/sudo", "pinned-helper")}}
+            imported, exported = mock.Mock(return_value=0), mock.Mock(return_value=0)
+            with (self.subTest(agent=agent),
+                  mock.patch.dict(main.__globals__, ENDPOINT_TRANSPORTS=rows,
+                                  stream_import=imported, run_transport=exported,
+                                  remote_capability=mock.Mock(return_value="token")),
+                  mock.patch.object(Path, "exists", return_value=True)):
+                self.assertEqual(main([agent, endpoint, "import-base", *prefix, "9", "b" * 64]), 0)
+                _, frame, size, digest = imported.call_args.args
+                self.assertEqual((frame["provider"], size, digest), (agent, 9, "b" * 64))
+                self.assertEqual(main([agent, endpoint, "export-base", *prefix]), 0)
+                self.assertEqual(exported.call_args.args[-1], main.__globals__["MAX_EXPORT_STDOUT"])
 
     def test_macos_has_a_read_only_darwin_route(self):
         self.install()
@@ -183,10 +285,10 @@ class LinuxCatalogTests(unittest.TestCase):
         self.install()
         document = catalog_document(self.load())
         entry = document["nodes"]["forge-a"]
-        entry["agents"] = ["extra-codex"]
-        entry["routes"]["extra-codex"] = entry["routes"].pop("codex")
-        document["nodes"]["forge-a-extra"] = document["nodes"].pop("forge-b")
-        with self.assertRaisesRegex(ValueError, "forge-a-extra-codex"):
+        entry["agents"] = ["claude"]
+        entry["routes"]["claude"] = entry["routes"].pop("codex")
+        document["nodes"]["forge-a-claude"] = document["nodes"].pop("forge-b")
+        with self.assertRaisesRegex(ValueError, "forge-a-claude"):
             parse_linux_nodes(document)
 
     def test_refuses_collisions_and_names_that_cannot_fit_a_lane(self):

@@ -111,7 +111,18 @@ PY
   else
     (( enabled_linger == 0 )) || loginctl disable-linger "$executor" >/dev/null 2>&1 || true
     (( started_manager == 0 )) || systemctl stop "user@$executor_uid.service" >/dev/null 2>&1 || true
-    if (( created_account )); then userdel --remove "$executor" >/dev/null 2>&1 || true
+    if (( created_account )); then
+      local effective_rc=0 real_rc=0
+      usermod --shell /usr/sbin/nologin "$executor" || return 75
+      pgrep -u "$executor_uid" >/dev/null || effective_rc=$?
+      pgrep -U "$executor_uid" >/dev/null || real_rc=$?
+      if (( effective_rc == 1 && real_rc == 1 )); then
+        if [[ ! -e "$executor_home" && ! -L "$executor_home" ]] || rmdir -- "$executor_home"; then
+          userdel "$executor" || echo "executor account retained after failed rollback" >&2
+        else
+          echo "executor acquired home data during install; retaining the account" >&2
+        fi
+      fi
     elif [[ -n "$original_shell" ]]; then usermod --shell "$original_shell" "$executor" >/dev/null 2>&1 || true; fi
   fi
   rm -f "$system_metadata"
@@ -144,7 +155,7 @@ else
   else
     [[ ! -e "$executor_home" && ! -L "$executor_home" ]] || { echo "account absent but executor home already exists" >&2; exit 70; }
     getent group "$executor" >/dev/null && { echo "account absent but primary group already exists" >&2; exit 70; }
-    useradd --system --create-home --home-dir "$executor_home" --shell /usr/sbin/nologin --user-group "$executor"
+    useradd --system --no-create-home --home-dir "$executor_home" --shell /usr/sbin/nologin --user-group "$executor"
     created_account=1; executor_uid="$(id -u "$executor")"; executor_gid="$(id -g "$executor")"; original_shell=/usr/sbin/nologin
   fi
   groups="$(id -Gn "$executor" | tr ' ' '\n' | LC_ALL=C sort | paste -sd, -)"

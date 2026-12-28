@@ -18,6 +18,22 @@ example values live in this directory.
 | Linux executor | `install-ai-link-linux-node` | `uninstall-ai-link-linux-node` | `linux-node-install.example.json` |
 | Owner workstation | `install-ai-link-owner-workstation` | | `owner-workstation.example.json` |
 
+On the Linux node, drain Claude tasks and run
+`sudo /usr/local/libexec/ai-link/uninstall-ai-link-claude` to remove that pair.
+See [Claude enrollment and removal](CLAUDE-NODE.md#remove-the-claude-pair)
+for older installations and unfinished enrollments. The installer records files,
+directories, the original clone tree and the account, linger and user-manager
+changes in `/etc/ai-link/claude-pair-install.json`. Removal refuses acquired
+HOME data, including a login session, extra project files and local CLI tools.
+Move those items to protected storage first. To also remove the administrator's
+`/etc/ai-link/claude-credentials`, pass `--purge-token`.
+
+An active installation made before pair receipts requires manual reconciliation.
+Preserve its HOME and checkout, compare the installed Claude-specific files
+with the original release, and establish the account, linger and service
+pre-state from the node's administrative records before retiring it.
+Enroll again on a clean Claude pair to establish its removal receipt.
+
 The coordinator defaults to `/etc/marshal/coordinator-install.json`. The public
 example reads the operator's registry source from `/etc/marshal/registry-source.json`
 and publishes the installed registry at `/etc/ai-link/registry.json`. For a
@@ -89,13 +105,38 @@ For an Ubuntu cloud login on port `2222`, set `NODE_HOST` to the reachable
 address and use the following command.
 
 ```sh
-marshal node add build --host "$NODE_HOST" --port 2222 --login ubuntu
+cd /path/to/your/project
+marshal node add build --host "$NODE_HOST" --port 2222 --login ubuntu --allow-source-history
+marshal repo add
 ```
 
 For an IPv6 literal, pass it without brackets in `--host`, for example
 `2001:db8::10`. The pin for port `2222` uses `[2001:db8::10]:2222`. The cloud
 administrator needs noninteractive sudo for enrollment. Tasks on
 `build-codex` run under the separate `ai-link-codex` account.
+
+Add `--agent codex --install-cli` to install the pinned Linux Codex executable
+at `/usr/local/bin/codex`. When enrollment asks for authorization, run
+`marshal node codex-login build` from the coordinator and complete device
+sign-in. Rerun the original enrollment command to publish the lane. If the
+coordinator already knows the node through Claude, omit `--host` to reuse its
+address and host pin. Supply the usual source checkout or explicitly authorize
+source transfer when the Codex account needs a project checkout.
+
+Linux Codex and Claude enrollments install one daily sweep timer per executor.
+It removes attempt directories and worktrees older than three days when their
+task locks are clear. The service journal records removed paths and byte counts.
+Run `marshal node status build` on the coordinator to see the last sweep summary
+for each executor. Uninstall disables and removes that executor's timer.
+
+For a dedicated Linux test stand, add `--test-stand-min-mem MIB` when enrolling
+Codex or Claude. Use an integer of at least 256 MiB. Enrollment prints a
+test-stand warning and writes `min_mem_available_mib` to
+`/etc/ai-link/node-execution-capabilities/NODE.AGENT.resources.json` on the node
+as a root-owned file with mode `0644`. Node health reports the effective floor
+under the same key. The default is 1024 MiB of `MemAvailable`. The resource
+declaration is local configuration retained across executor upgrades and
+uninstalls. Remove the declaration to restore the default.
 
 Enrollment publishes the node's platform, address, agent list and per-agent
 SSH settings in the coordinator's node catalog. Concurrent task capacity
@@ -521,3 +562,56 @@ Keep the extension available for removal with the same profile.
   endpoint pin before switching an existing installation to the public profile.
 - The installation profile does not migrate inventory IDs that were signed
   under a previous profile.
+
+## Первое сжатие журнала центра
+
+1. Проверь ночные резервные копии за период хранения и сделай свежую согласованную
+   копию SQLite через установленный помощник
+   `sudo -u ai-link-control /usr/local/libexec/ai-link/ai-link-control-backup`.
+   Сохрани копию отдельно до проверки нового сегмента. В промежуточной
+   версии ff07da6a запуск службы копирования вызывает обрезку через
+   ExecStartPost. На время обновления этой версии установи флаг
+   `/etc/ai-link/disable-retention`. В файловой установке сохрани исходный JSONL при остановленных писателях.
+2. Установи обновление, перезапусти controld, планировщик и долгоживущие клиенты
+   брокера с новым кодом. До первой ручной обрезки центр продолжает работать с v3.
+   Старый запущенный controld проверяет версию при входе в транзакцию записи
+   и откажет в записи после перехода на v5. База с прежними сводками v4 также
+   переходит на v5 при публикации сокращённых сводок. Старый клиент ждёт непрерывную
+   последовательность с прежнего курсора и при чтении нового сегмента получит
+   ошибку последовательности или неизвестного события. Старый файловый читатель
+   также отвергнет журнал, который начинается с checkpoint. Файловый читатель
+   fd4c4d35 уже поддерживает checkpoint, но отвергает его новое поле `format_version`.
+   Для отката к нему сохрани JSONL до ручной публикации сегмента этого релиза.
+3. Убедись, что служба копирования уже обновлена, затем сними временно
+   установленный флаг, когда будешь готов включить обрезку. Проверь копию командой
+   `python3 /usr/local/lib/ai-link/controld.py --compact-ledger --dry-run --store /path/to/copy.sqlite3`.
+   В отчёте указаны число задач и событий, байты сериализованного журнала,
+   число исторических нестандартных ключей и задачи, оставленные для восстановления.
+   Поля `payload_bytes_before` и `payload_bytes_after` показывают объём JSON событий в байтах.
+   В `retained_tasks_by_reason` и `retained_events_by_reason` приведена разбивка по причинам сохранения.
+   Для сохранённых событий можно отдельно сравнить исходный payload и его размер в новом сегменте
+   по полям `retained_payload_bytes_original` и `retained_payload_bytes_after`.
+   Размер файла SQLite после удаления строк зависит от свободных страниц.
+   У старой терминальной задачи статус получает метку `compacted`. Сохраняются итоговые поля
+   и ключи защиты от дублей. Текст задания и результаты можно будет восстановить только из отдельной копии.
+   Запросы и повторы уборки не продлевают семь дней хранения. Центр сохраняет полную историю
+   при незавершённой передаче результата, заблокированной уборке или нехватке данных для сводки.
+   Причина видна в `recovery_tasks`, подробности ошибки сводки — в `summary_errors`.
+   Если хотя бы одной задаче нужна полная история, центр сохраняет всю семью делегирования.
+4. Запусти `sudo -u ai-link-control python3 /usr/local/lib/ai-link/controld.py --compact-ledger --execute --store /var/lib/ai-link/control.sqlite3`.
+   Дождись `"executed": true`. При пустом отборе повтори ручной запуск, когда
+   появится подходящая задача. При изменении головы повтори команду со свежим снимком.
+   Для файлового центра используй `ai-link compact-ledger --dry-run --json`, затем
+   `ai-link compact-ledger --execute --json`.
+5. Проверь холодное чтение истории и статус живой и сжатой задач обновлённым
+   клиентом. Затем включи таймер командой
+   `sudo systemctl enable --now ai-link-control-compaction.timer`. Вывод и
+   причину отказа показывает `journalctl -u ai-link-control-compaction.service`.
+   При обновлении формата уже включённый таймер ждёт ручной публикации сегмента через `--execute`.
+   Это правило действует и для файлового планировщика, который запускает проверку раз в сутки.
+
+Для приостановки обрезки и других операций retention создай `/etc/ai-link/disable-retention`. Для возврата
+к старому формату понадобятся остановка писателей и восстановление копии,
+сделанной до первой обрезки. Отдельно сохрани и сверь события, принятые позднее.
+Экспериментальные v4-сегменты из ff07da6a без хеша полного списка исходных
+событий также требуют восстановления из проверенной исходной истории.

@@ -28,7 +28,9 @@ from __future__ import annotations
 import re
 from typing import Any, Callable
 
+from .node_contract import PROFILE_BINDING_FIELDS, PROFILE_NAME_RE
 from .core_profile import CODEX_MAC
+from .dot import DOT_FIELDS, DOT_MODE_FIELD, DOT_MODES, DOT_NOTICES, options as dot_options
 from .errors import AiLinkError
 from .util import (
     CHALLENGE_ID_RE,
@@ -190,6 +192,8 @@ PACKET_FIELDS = {
     "created_at",
     "mode",
     "execution_profile",
+    "model",
+    *PROFILE_BINDING_FIELDS,
     "test_policy",
     "repo",
     "repo_identity",
@@ -221,8 +225,13 @@ PACKET_FIELDS = {
     "delegation_submitter_task_id",
     "result_channel",
 }
+PACKET_FIELDS |= DOT_FIELDS | {DOT_MODE_FIELD}
 PACKET_OPTIONAL_FIELDS = {
+    *DOT_FIELDS,
+    DOT_MODE_FIELD,
     "execution_profile",
+    "model",
+    *PROFILE_BINDING_FIELDS,
     "test_policy",
     "handoff_expected_sha256",
     "delegated_implement_intent",
@@ -280,12 +289,30 @@ def validate_packet(packet: Any, field: str = "packet") -> dict[str, Any]:
         raise AiLinkError(f"{field}.task_id is not a valid task id")
     parse_iso(packet["created_at"], f"{field}.created_at")
     mode = check_choice(packet["mode"], f"{field}.mode", MODES)
+    if any(key in packet for key in PROFILE_BINDING_FIELDS):
+        name = packet.get("node_execution_profile")
+        if not isinstance(name, str) or not PROFILE_NAME_RE.fullmatch(name):
+            raise AiLinkError(f"{field}.node_execution_profile is malformed")
+        check_hex64(packet.get("node_execution_profile_sha256"), f"{field}.node_execution_profile_sha256")
+        if packet.get("fallback_lanes"):
+            raise AiLinkError("node execution profiles are bound to a single target")
     if "test_policy" in packet:
         validate_test_policy(
             packet["test_policy"], mode, packet.get("execution_profile", "packet-review"),
             f"{field}.test_policy",
         )
-    from .investigator import validate_profile_contract
+    from .investigator import validate_model, validate_profile_contract
+    if "model" in packet and packet["model"] is None:
+        raise AiLinkError("model cannot be null")
+    model = packet.get("model")
+    if packet["target_agent"] == "claude" and model is not None:
+        from .node_contract import CLAUDE_PROFILES, valid_claude_model
+
+        if ("node_execution_profile" not in packet or not valid_claude_model(model)
+                or packet.get("execution_profile", "packet-review") not in CLAUDE_PROFILES):
+            raise AiLinkError("an exact Claude model requires a Claude node execution profile")
+    else:
+        validate_model(packet.get("execution_profile", "packet-review"), model)
     validate_profile_contract(
         packet.get("execution_profile", "packet-review"),
         mode=mode,
@@ -299,7 +326,7 @@ def validate_packet(packet: Any, field: str = "packet") -> dict[str, Any]:
         field=f"{field}.execution_profile",
     )
     if "effect_class" in packet:
-        expected_effect = "repo_write_scoped" if mode == "implement" else "repo_read_only"
+        expected_effect = {"implement": "repo_write_scoped", "dot": "personal_message"}.get(mode, "repo_read_only")
         if packet["effect_class"] != expected_effect:
             raise AiLinkError(f"{field}.effect_class differs from its task mode")
     if "delegation_submitter_role" in packet:
@@ -354,7 +381,9 @@ def validate_packet(packet: Any, field: str = "packet") -> dict[str, Any]:
         raise AiLinkError(f"{field}.scope must be sorted and unique")
 
     policy = check_choice(packet["memory_policy"], f"{field}.memory_policy", MEMORY_POLICIES)
-    if target != "claude" and policy != "clean":
+    # Packet replay precedes route binding. Only the built-in checkout can bind memory.
+    from .topology import recorded_kind
+    if policy != "clean" and not recorded_kind(lane).coordinator_checkout():
         raise AiLinkError(f"{field}: only a Claude target may bind project memory")
     if mode in ("review", "build") and policy != "clean":
         raise AiLinkError(
@@ -365,6 +394,26 @@ def validate_packet(packet: Any, field: str = "packet") -> dict[str, Any]:
     prompt = check_text(
         packet["prompt"], f"{field}.prompt", max_bytes=prompt_limit, allow_newlines=mode != "build"
     )
+    if mode == "dot":
+        if (
+            not DOT_FIELDS.issubset(packet)
+            or (target, packet["target_host"], lane) != ("codex", CODEX_MAC, MAC_CODEX)
+            or scope or packet["fallback_lanes"] or policy != "clean"
+            or packet["max_attempts"] != 1 or packet.get("delegated_implement_intent")
+            or packet.get("effect_class") != "personal_message"
+            or packet.get("execution_profile", "packet-review") != "packet-review"
+            or any(key in packet for key in PROFILE_BINDING_FIELDS)
+            or not re.fullmatch(r"[0-9a-f]{8}", str(packet["dot_session"]))
+        ):
+            raise AiLinkError("invalid Dot task contract")
+        check_hex64(packet["dot_request_sha256"], f"{field}.dot_request_sha256")
+        if DOT_MODE_FIELD in packet:
+            check_choice(packet[DOT_MODE_FIELD], f"{field}.{DOT_MODE_FIELD}", DOT_MODES)
+        # Replay pre-existing approvals with their original wait and packet hash.
+        dot_options(prompt, packet["dot_wait"], packet["dot_reply_to"], packet["dot_category"],
+                    legacy=DOT_MODE_FIELD not in packet, stored=True)
+    elif (DOT_FIELDS | {DOT_MODE_FIELD}).intersection(packet):
+        raise AiLinkError("Dot fields require Dot mode")
     if packet["prompt_sha256"] != sha256_text(prompt):
         raise AiLinkError(f"{field}.prompt_sha256 does not match the prompt")
 
@@ -1455,7 +1504,7 @@ def _validate_requeued(payload: dict[str, Any]) -> None:
     check_text(payload["reason"], "payload.reason", max_bytes=MAX_TEXT_BYTES, allow_newlines=True)
     if payload["requested_by"] != "owner":
         raise AiLinkError("only the owner retries a failed task")
-    check_int(payload["attempt"], "payload.attempt", minimum=2, maximum=MAX_ATTEMPTS_LIMIT)
+    check_int(payload["attempt"], "payload.attempt", minimum=1, maximum=MAX_ATTEMPTS_LIMIT)
     check_lane_name(payload["lane"], "payload.lane")
     check_int(payload["priority"], "payload.priority", minimum=0, maximum=9)
 
@@ -1538,6 +1587,30 @@ def _validate_terminal_cleanup_requested(payload: dict[str, Any]) -> None:
     check_choice(payload["terminal_status"], "payload.terminal_status", tuple(TERMINAL_STATES))
 
 
+def validate_salvage_archives(archives, attempt):
+    if not isinstance(archives, list) or not 1 <= len(archives) <= attempt:
+        raise AiLinkError("invalid salvage archive count")
+    seen = set()
+    for archive in archives:
+        check_keys(archive, "archive", {"attempt", "archive_path", "archive_size", "archive_sha256"})
+        index = check_int(archive["attempt"], "archive.attempt", minimum=1, maximum=attempt)
+        if index in seen:
+            raise AiLinkError("duplicate salvage attempt")
+        seen.add(index)
+        path = check_text(archive["archive_path"], "archive.archive_path", max_bytes=1024)
+        if not path.startswith("/") or ".." in path.split("/"):
+            raise AiLinkError("invalid salvage archive path")
+        check_hex64(archive["archive_sha256"], "archive.archive_sha256")
+        check_int(archive["archive_size"], "archive.archive_size", minimum=1, maximum=2**63-1)
+
+
+def _validate_terminal_cleanup_salvaged(payload):
+    check_keys(payload, "payload", {"attempt", "request_seq", "archives"})
+    check_int(payload["attempt"], "attempt", minimum=1, maximum=MAX_ATTEMPTS_LIMIT)
+    check_int(payload["request_seq"], "request_seq", minimum=1, maximum=2**63-1)
+    validate_salvage_archives(payload["archives"], payload["attempt"])
+
+
 def _validate_terminal_cleanup_deferred(payload: dict[str, Any]) -> None:
     check_keys(
         payload,
@@ -1577,6 +1650,12 @@ def _validate_terminal_cleanup_completed(payload: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------
 
 
+from .compaction import (
+    CHECKPOINT, SUMMARY, RETAINED, LINK, PART, validate_part, validate_checkpoint, validate_summary,
+    validate_retained, validate_link,
+)
+
+
 class EventSpec:
     __slots__ = ("name", "sources", "target", "validate")
 
@@ -1605,15 +1684,39 @@ _TERMINAL_TRANSFER_PARKABLE = frozenset(
     {"queued", "claimed", "running", "waiting", "needs_finalize", "cancelling", "failed"}
 )
 
+def _validate_dot_empty(payload: dict[str, Any]) -> None:
+    check_keys(payload, "payload", set())
+
+
+def _validate_dot_policy_queued(payload: dict[str, Any]) -> None:
+    check_keys(payload, "payload", {"packet_sha256"})
+    check_hex64(payload["packet_sha256"], "payload.packet_sha256")
+
+def _validate_dot_notice(payload: dict[str, Any]) -> None:
+    check_keys(payload, "payload", {"notice"})
+    check_choice(payload["notice"], "payload.notice", DOT_NOTICES)
+
+
 EVENT_SPECS: dict[str, EventSpec] = {
     spec.name: spec
     for spec in (
+        _spec(PART, (), None, validate_part),
+        _spec(CHECKPOINT, (), None, validate_checkpoint),
+        _spec(SUMMARY, (), None, validate_summary),
+        _spec(RETAINED, (), None, validate_retained),
+        _spec(LINK, (), None, validate_link),
         _spec("task_prepared", None, "prepared", _validate_prepared),
         _spec("task_input_recorded", INPUT_STATES, None, validate_input),
         _spec("task_live_updated", {"running", "waiting", "cancelling", "needs_finalize"}, None, validate_live),
         _spec(
             "approval_requested", {"prepared"}, "awaiting_approval", _validate_approval_requested
         ),
+        _spec("dot_policy_queued", {"prepared"}, "queued", _validate_dot_policy_queued),
+        _spec("dot_approval_expired", {"awaiting_approval"}, "cancelled", _validate_dot_empty),
+        _spec("dot_sent", {"running"}, None, _validate_dot_empty),
+        _spec("dot_wait_observed", {"running"}, None, _validate_dot_notice),
+        _spec("dot_lookup_requested", {"completed"}, None, _validate_dot_empty),
+        _spec("dot_lookup_finished", {"completed"}, None, _validate_dot_empty),
         _spec("task_run_authorized", {"prepared"}, None, _validate_run_authorized),
         _spec(
             "task_delegated_authorized",
@@ -1704,7 +1807,7 @@ EVENT_SPECS: dict[str, EventSpec] = {
         ),
         _spec(
             "run_result_recorded",
-            frozenset({"claimed", *_RUNNING_OR_WAITING, "REMOTE_TERMINAL_TRANSFER_PENDING"}),
+            frozenset({"claimed", *_RUNNING_OR_WAITING, "REMOTE_TERMINAL_TRANSFER_PENDING", "completed"}),
             None,
             _validate_run_result,
         ),
@@ -1731,6 +1834,7 @@ EVENT_SPECS: dict[str, EventSpec] = {
             "terminal_cleanup_requested", TERMINAL_STATES, None,
             _validate_terminal_cleanup_requested,
         ),
+        _spec("terminal_cleanup_salvaged", TERMINAL_STATES, None, _validate_terminal_cleanup_salvaged),
         _spec(
             "terminal_cleanup_deferred", TERMINAL_STATES, None,
             _validate_terminal_cleanup_deferred,

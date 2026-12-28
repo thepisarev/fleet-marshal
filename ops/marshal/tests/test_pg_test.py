@@ -529,7 +529,7 @@ class DisposablePostgresTests(unittest.TestCase):
 
     def test_process_environment_has_no_inherited_credentials_or_loader_hooks(self):
         with patch('fleet_marshal.pg_test.os.geteuid', return_value=501), \
-             patch.dict('os.environ', {'PGPASSWORD': 'secret', 'DYLD_INSERT_LIBRARIES': '/tmp/evil'}):
+             patch.dict('os.environ', {'PGPASSWORD': 'secret', 'DYLD_INSERT_LIBRARIES': '/tmp/injected'}):
             cluster = Cluster()
         self.assertEqual(set(cluster.env), {'PATH', 'LC_ALL'})
         cluster.stop()

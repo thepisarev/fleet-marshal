@@ -1,11 +1,13 @@
 """Inventory version 2: nodes carry agents, and a lane is node x agent."""
 
 import copy
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -136,6 +138,34 @@ class StagingSchemaTwoTests(TempCase):
         self.assertEqual(json.loads(self.live.read_text())["schema_version"], 1)
         self.assertEqual(self.live.read_bytes(), render(original))
 
+    def test_activation_sets_both_authority_files_to_the_profile_group(self):
+        spec = importlib.util.spec_from_file_location("stage_inventory", STAGE_TOOL)
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        source = self.write("candidate.json", to_agents_document(legacy_projection()))
+        socket = self.root / "ai-link-blob.socket"
+        socket.write_text("[Socket]\nSocketGroup=custom-blob\n")
+        floor = self.root / "floor.json"
+        gid = os.getgid()
+        argv = [
+            "--live", str(self.live), "--inventory-dir", str(self.inventory_dir),
+            "--identity-floor", str(floor), "--activation-journal", str(self.root / "journal.json"),
+            "--state-dir", str(self.state_dir), "activate", str(source),
+        ]
+        with (
+            patch.multiple(stage, SYSTEM_INVENTORY_PATH=self.live, BLOB_SOCKET=socket),
+            patch.object(stage, "_assert_writers_stopped"),
+            patch.object(stage.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=gid)) as group,
+            patch.object(os, "fchown", wraps=os.fchown) as set_owner,
+            patch("sys.stdout"),
+        ):
+            self.assertEqual(stage.main(argv), 0)
+        group.assert_called_once_with("custom-blob")
+        self.assertEqual([call.args[2] for call in set_owner.call_args_list if call.args[2] != -1], [gid, gid])
+        for path in (self.live, floor):
+            self.assertEqual(path.stat().st_gid, gid)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+
     def test_migrating_a_canonical_generation_restages_the_same_file(self):
         original = legacy_projection()
         canonical = self.root / "v1.json"
@@ -242,7 +272,8 @@ class ProfileTests(unittest.TestCase):
     def test_profile_is_derived_from_agent_and_platform(self):
         for entry in PROFILE.node_profiles:
             with self.subTest(agent=entry["agent"], platform=entry["platform"]):
-                self.assertEqual(profile_for(entry["agent"], entry["platform"]), entry["name"])
+                transport = "ssh" if entry["name"] in {"claude-linux", "antigravity-linux"} else None
+                self.assertEqual(profile_for(entry["agent"], entry["platform"], transport), entry["name"])
                 if entry["platform"] == "any" and not any(
                     other["agent"] == entry["agent"] and other["platform"] == "linux"
                     for other in PROFILE.node_profiles

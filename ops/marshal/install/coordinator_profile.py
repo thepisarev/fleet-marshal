@@ -22,8 +22,9 @@ from .host_lanes import (
     SCHEMA_VERSION as SERVED_LANES_SCHEMA, SYSTEM_SERVED_LANES_PATH, host_served_lanes, parse_served_lanes,
 )
 from .linux_node_catalog import (
-    LEGACY_HOST, catalog_installed, load_linux_nodes, parse_linux_nodes, valid_ssh_host,
+    LEGACY_HOST, catalog_document, catalog_installed, load_linux_nodes, parse_linux_nodes, valid_ssh_host,
 )
+from .node_add import parse_repo
 
 ROLE = "coordinator"
 ACCOUNTS = {
@@ -82,7 +83,7 @@ def validate_settings(config, *, fixture=False):
     allowed = {
         "schema_version", "role", "accounts", "homes", "hosts", "registry_source",
         "runner_lanes", "local_lanes", "private_module", "relay_key_comment", "runner_extra_write_path",
-        "linux_node", "named_linux_nodes", *DR_LABELS,
+        "linux_node", "named_linux_nodes", "node_add_repo", *DR_LABELS,
     }
     if set(config) - allowed:
         raise ValueError("unknown coordinator installation profile field")
@@ -127,8 +128,13 @@ def validate_settings(config, *, fixture=False):
     named_linux_nodes = config.get("named_linux_nodes", False)
     if type(named_linux_nodes) is not bool:
         raise ValueError("named_linux_nodes must be a boolean")
-    if named_linux_nodes and (config.get("private_module") or "linux_node" in config):
-        raise ValueError("named_linux_nodes requires a standalone public coordinator profile")
+    if named_linux_nodes and "linux_node" in config:
+        raise ValueError("named_linux_nodes and linux_node select different initial catalogs")
+    if "node_add_repo" in config:
+        spec = config["node_add_repo"]
+        if not isinstance(spec, str):
+            raise ValueError("node_add_repo must be NAME=HTTPS_URL@COMMIT")
+        parse_repo(spec)
     result["named_linux_nodes"] = "1" if named_linux_nodes else ""
     if named_linux_nodes:
         result["linux_nodes_json"] = json.dumps({"schema_version": 1, "nodes": {}})
@@ -279,6 +285,7 @@ def main():
     group.add_argument("--render", type=Path)
     group.add_argument("--render-manifest", type=Path)
     group.add_argument("--render-served-lanes", type=Path, metavar="ROOT")
+    group.add_argument("--render-named-catalog", type=Path, metavar="ROOT")
     args = parser.parse_args()
     try:
         values = settings(args.profile, test_mode=args.test_mode)
@@ -296,6 +303,11 @@ def main():
             installed = host_served_lanes(root / SYSTEM_SERVED_LANES_PATH.relative_to("/"))
             expected_uid = os.geteuid() if args.test_mode else 0
             print(json.dumps(served_lanes_document(values, root, installed, expected_uid=expected_uid)))
+        elif args.render_named_catalog:
+            expected_uid = os.geteuid() if args.test_mode else 0
+            print(json.dumps(catalog_document(load_linux_nodes(
+                root=args.render_named_catalog, expected_uid=expected_uid,
+            ))))
         else:
             print(render(args.render.read_text(encoding="utf-8"), values), end="")
     except (AiLinkError, OSError, ValueError, KeyError) as error:

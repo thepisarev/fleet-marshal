@@ -36,6 +36,17 @@ class HostListTests(TempCase):
                          [MAC_CODEX, "mac2-codex"])
         self.assertEqual(served_now(LANES, path), [MAC_CODEX])
 
+    def test_step_a_reads_only_original_host_lanes(self):
+        path = self.write({"schema_version": 1, "lanes": [MAC_CODEX]})
+        extended = path.with_name("node-agent-lanes.json")
+        extended.write_text(json.dumps({"schema_version": 1, "lanes": ["forge-claude"]}))
+        extended.chmod(0o644)
+        with (patch("fleet_marshal.host_lanes.installation_visible", return_value=True),
+              patch("fleet_marshal.host_lanes.SYSTEM_SERVED_LANES_PATH", path),
+              patch("fleet_marshal.host_lanes.NODE_AGENT_LANES_PATH", extended)):
+            self.assertEqual(host_served_lanes(path), (MAC_CODEX,))
+            self.assertEqual(host_served_lanes(), (MAC_CODEX, "forge-claude"))
+
     def test_a_malformed_or_writable_list_is_a_refusal_not_the_default(self):
         cases = {
             "not an agent-on-host": {"schema_version": 1, "lanes": ["frankfurt"]},

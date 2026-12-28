@@ -46,6 +46,7 @@ from .util import (
     canonical_json,
     check_hex64,
     check_int,
+    check_name,
     check_keys,
     check_text,
     now_iso,
@@ -93,12 +94,12 @@ NODE_OBSERVATIONS = frozenset({"node_observe_health"})
 
 MUTATIONS = frozenset(
     {
-        "submit_draft", "approve", "answer", "cancel", "retry", "cleanup_retry", "upload_handoff", "tell", "interrupt", "accept_result",
+        "submit_draft", "approve", "answer", "cancel", "retry", "cleanup_retry", "salvage", "upload_handoff", "tell", "interrupt", "accept_result",
     }
 ) | NODE_MUTATIONS | NODE_OBSERVATIONS
 READS = frozenset(
     {
-        "ping", "status", "children", "list", "queue", "lanes", "watch", "get", "artifacts",
+        "ping", "status", "children", "list", "cleanup_blocked", "queue", "lanes", "watch", "get", "artifacts",
         "artifact", "receipt", "node_list", "node_status", "node_topology", "messages",
     }
 )
@@ -118,6 +119,8 @@ DRAFT_FIELDS = frozenset(
     {
         "mode",
         "execution_profile",
+        "model",
+        "node_execution_profile",
         "test_policy",
         "repo",
         "target_host",
@@ -610,10 +613,10 @@ def _validate_operation(operation: str, args: Any, body: bytes, spec: BodySpec) 
             raise OwnerProtocolError("request.args.question_id is malformed")
         check_text(args["text"], "request.args.text", max_bytes=64 * 1024, allow_newlines=True)
         return
-    if operation == "cleanup_retry":
+    if operation in {"cleanup_retry", "salvage"}:
         _task_cas(args)
         if args["expected_status"] not in {"completed", "failed", "cancelled"}:
-            raise OwnerProtocolError("cleanup_retry requires a terminal expected_status")
+            raise OwnerProtocolError(f"{operation} requires a terminal expected_status")
         return
     if operation in {"cancel", "retry"}:
         _task_cas(args, extra={"reason"})
@@ -634,6 +637,11 @@ def _validate_operation(operation: str, args: Any, body: bytes, spec: BodySpec) 
         _check_task(args["task_id"])
         if not isinstance(args["recursive"], bool):
             raise OwnerProtocolError("request.args.recursive must be boolean")
+        return
+    if operation == "cleanup_blocked":
+        check_keys(args, "request.args", set(), {"after"})
+        if "after" in args:
+            _check_task(args["after"])
         return
     if operation == "list":
         check_keys(args, "request.args", set(), {"state", "lane", "include_terminal"})
@@ -878,6 +886,10 @@ def _validate_submission_envelope(value: Any) -> None:
         str(draft["mode"]),
         "draft.draft.execution_profile",
     )
+    if "model" in draft:
+        check_text(draft["model"], "draft.draft.model", max_bytes=128)
+    if "node_execution_profile" in draft:
+        check_name(draft["node_execution_profile"], "draft.draft.node_execution_profile")
     if "test_policy" in draft:
         validate_test_policy(
             draft["test_policy"], str(draft["mode"]), execution_profile,
@@ -890,11 +902,13 @@ def _validate_submission_envelope(value: Any) -> None:
         or (lane_for("codex", CODEX_MAC) if (target_agent, target_host) == ("codex", CODEX_MAC)
             else "")
     )
+    from .topology import recorded_kind
     memory_policy = str(
         draft.get("memory_policy")
         or (
             "project_readonly"
-            if target_agent == "claude" and draft["mode"] == "implement"
+            if recorded_kind(lane or lane_for(target_agent, target_host)).coordinator_checkout()
+            and draft["mode"] == "implement"
             else "clean"
         )
     )

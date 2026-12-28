@@ -12,7 +12,9 @@ import os
 import re
 import json
 import stat
+import sys
 import hashlib
+import threading
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
@@ -200,6 +202,23 @@ class Registry:
             )
         return entry
 
+    def cleanup_project(self, state, host: str) -> str:
+        """Operand for a terminal Codex cleanup, fenced by the endpoint's attempt identity."""
+        self.ensure_packet_repository(state.packet)
+        if self.canonical_name(state.repo) in self.repositories:
+            return Path(self.host(state.repo, host)["path"]).name
+        session = state.session or {}
+        if session.get("adapter") == "heavy-codex" and session.get("session_id") == state.task_id:
+            project = session.get("workdir", "")
+            if isinstance(project, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", project):
+                return project
+        preflight = state.target_preflight or {}
+        if preflight.get("attempt") == state.attempt and preflight.get("target_host") == host:
+            project = (preflight.get("receipt") or {}).get("project")
+            if isinstance(project, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", project):
+                return project
+        return state.repo
+
     def memory_checkout(self, repo: str, host: str) -> Path:
         """Claude's original project path, when it differs from the Git root.
 
@@ -268,6 +287,7 @@ class Registry:
 
     @staticmethod
     def _lazy_name(identity):
+        """A checkout of this name is created by the node itself on its first task."""
         return "p-" + identity.rsplit("/", 1)[1][:40] + "-" + hashlib.sha256(identity.encode()).hexdigest()[:12]
 
     def _hydrate_lazy(self, policy, identity, name):
@@ -414,8 +434,11 @@ def prepare_control_registry_upgrade(reviewed: Path, current: Path, *, node_host
                         for name, entry in incoming.repositories.items()}
         node_hosts = frozenset(node_hosts)
         for name, entry in installed.repositories.items():
+            # A project added with `marshal repo add` exists only here: keep its
+            # source checkout together with its nodes.
+            added = name not in repositories and not node_hosts.isdisjoint(entry["hosts"])
             for host, location in entry["hosts"].items():
-                if host in node_hosts:
+                if host in node_hosts or added:
                     repositories.setdefault(name, {"hosts": {}})["hosts"].setdefault(host, location)
         incoming = parse_registry({**incoming.raw, "repositories": repositories,
                                    "agents": installed.raw.get("agents", {})}, reviewed)
@@ -434,6 +457,45 @@ def load_registry(path: Path | None = None, *, require_authority: bool = False) 
     source = path or registry_path()
     value = _authority_json(source) if require_authority else read_json_file(source)
     return parse_registry(value, source)
+
+
+class LiveRegistry:
+    """The registry of a long-running service: a project added to the file is served at once.
+
+    A file that cannot be read or parsed leaves the last good one in force. The
+    agents section is authority fixed at start, so a change there waits for a restart.
+    """
+
+    def __init__(self, path: Path, *, require_authority: bool = False) -> None:
+        self._path, self._require_authority = path, require_authority
+        self._lock = threading.Lock()
+        self._seen = self._signature()
+        self._current = load_registry(path, require_authority=require_authority)
+
+    def _signature(self) -> tuple[int, ...] | None:
+        try:
+            info = os.stat(self._path)
+        except OSError:
+            return None
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+    def _follow(self) -> Registry:
+        if self._signature() != self._seen:
+            with self._lock:
+                seen = self._signature()
+                if seen != self._seen:
+                    self._seen = seen
+                    try:
+                        fresh = load_registry(self._path, require_authority=self._require_authority)
+                        if fresh.agents != self._current.agents:
+                            raise AiLinkError("registry.agents changed; restart the services to apply it")
+                        self._current = fresh
+                    except (AiLinkError, OSError, ValueError) as error:
+                        print(f"registry kept unchanged: {error}", file=sys.stderr, flush=True)
+        return self._current
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._follow(), name)
 
 
 def parse_registry(value: object, source: Path) -> Registry:
@@ -455,11 +517,16 @@ def parse_registry(value: object, source: Path) -> Registry:
             context = f"repository {name}.hosts.{host}"
             check_name(host, f"host name in repository {name}")
             if not isinstance(location, dict) or not set(location).issubset(
-                {"path", "remote", "memory_path"}
+                {"path", "remote", "memory_path", "source_pack_agents"}
             ) or not {"path", "remote"}.issubset(location):
                 raise AiLinkError(
-                    f"{context} must declare path and remote, with optional memory_path"
+                    f"{context} must declare path and remote, with optional memory_path and source_pack_agents"
                 )
+            agents = location.get("source_pack_agents", [])
+            if (not isinstance(agents, list)
+                    or any(agent not in ("claude", "codex") for agent in agents)
+                    or len(set(agents)) != len(agents)):
+                raise AiLinkError(f"{context}.source_pack_agents must list distinct Linux executors")
             raw_path = location["path"]
             remote = location["remote"]
             if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():

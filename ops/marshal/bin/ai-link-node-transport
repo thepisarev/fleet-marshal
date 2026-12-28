@@ -44,6 +44,7 @@ for package_root in (Path(__file__).resolve().parent.parent, Path("/usr/local/li
         sys.path.insert(0, str(package_root))
         break
 
+from .host_git import PRO_IMPORT_TIMEOUT
 from .errors import AiLinkError  # noqa: E402
 from .linux_node_catalog import (  # noqa: E402
     LEGACY_ENDPOINT as LINUX_LEGACY_ENDPOINT,
@@ -53,11 +54,11 @@ from .linux_node_catalog import (  # noqa: E402
     PENDING_HEALTH_ENV,
     ROUTE_DIGEST_ENV,
     _read_config,
-    codex_node_for_endpoint,
+    node_agent_for_endpoint,
     load_candidate_catalog,
     load_linux_nodes,
 )
-from .remote_capability import mint_health, verify  # noqa: E402
+from .remote_capability import SALVAGE_TIMEOUT_SECONDS, mint_health, verify  # noqa: E402
 from .result_transfer import (  # noqa: E402
     MAX_CHUNK_BYTES,
     MAX_TRANSFER_BYTES,
@@ -150,6 +151,7 @@ def read_frame(linux_nodes=None) -> tuple[dict, bytes | None]:
             or not isinstance(header["operands"], list):
         die("transport header has unexpected fields")
     global HOST, ENDPOINT, ALLOWED_SIGNERS, ENDPOINT_GATES
+    provider = "codex"
     if linux_nodes is None:
         header.setdefault("endpoint", LEGACY_ENDPOINT)
     else:
@@ -161,14 +163,15 @@ def read_frame(linux_nodes=None) -> tuple[dict, bytes | None]:
                     raise ValueError("pending health requires exactly one staged node")
                 linux_nodes.clear()
                 linux_nodes.update(staged)
-            node = codex_node_for_endpoint(linux_nodes, header["endpoint"])
+            node, pair = node_agent_for_endpoint(linux_nodes, header["endpoint"])
         except (OSError, ValueError) as error:
             die(str(error), 65)
         HOST = node.host_id
-        ENDPOINT = endpoint_path(node.forced_command)
-        ALLOWED_SIGNERS = node.allowed_signers
-        ENDPOINT_GATES = {node.endpoint_id: str(LIBEXEC / LINUX_GATE)}
-    if (header["provider"] != "codex" or header["host"] != HOST
+        provider = pair.agent
+        ENDPOINT = endpoint_path(node.forced_command if provider == "codex" else pair.forced_command)
+        ALLOWED_SIGNERS = pair.allowed_signers
+        ENDPOINT_GATES = {pair.endpoint_id: str(LIBEXEC / LINUX_GATE)}
+    if (header["provider"] != provider or header["host"] != HOST
             or not isinstance(header["verb"], str) or header["verb"] not in VERBS):
         die("transport route is not served", 65)
     if not isinstance(header["endpoint"], str) or header["endpoint"] not in ENDPOINT_GATES:
@@ -227,6 +230,8 @@ def run_endpoint(command, environment, timeout, stdout_limit, blocks, source=Non
 def run_control(command: list[str], payload: bytes, environment: dict[str, str]) -> int:
     verb = command[2]
     timeout = 120 if ENDPOINT.endswith("/ai-link-codex-task") and verb == "prepare" else 30
+    if verb == "health" and command[3:] == ["enrollment"]:
+        timeout = 60  # The pinned Claude API smoke is bounded at 45s inside the endpoint.
     stdout_limit = MAX_TRANSFER_BYTES if verb == "get" else MAX_TRANSPORT_CONTROL_STDOUT
     if verb == "chunk":
         if (len(command) != 12 or not re.fullmatch(r"[0-9]{1,7}", command[-1])
@@ -238,11 +243,12 @@ def run_control(command: list[str], payload: bytes, environment: dict[str, str])
     return run_endpoint(command, environment, timeout, stdout_limit, iter((payload,)))
 
 
-def stream_to_endpoint(command: list[str], size: int, digest: str, environment: dict[str, str]) -> int:
+def stream_to_endpoint(command: list[str], size: int, digest: str, environment: dict[str, str],
+                       *, timeout: int = 3600) -> int:
     """Forward one verified-capability pack without materialising it in RAM."""
     with nonblocking_input(sys.stdin.buffer) as source:
         return run_endpoint(
-            command, environment, 3600, MAX_TRANSPORT_CONTROL_STDOUT,
+            command, environment, timeout, MAX_TRANSPORT_CONTROL_STDOUT,
             verified_pack_blocks(source, size, digest), source,
         )
 
@@ -333,6 +339,8 @@ def main() -> int:
         if capability is not None or header["operands"] or payload:
             die("health must be an empty unprivileged probe")
         command = [gate, gate_target, "health"]
+        if linux and header.get("pending_health") and header["provider"] == "claude":
+            command.append("enrollment")
         if linux and catalog[HOST].serves_macos_codex:
             try:
                 command.append(signed_health(catalog[HOST]))
@@ -353,7 +361,8 @@ def main() -> int:
                 claims = verify(
                     capability,
                     policy,
-                    provider="codex",
+                    provider=header["provider"],
+                    project_operands=True,
                     host=HOST,
                     verb=verb,
                     endpoint=header["endpoint"],
@@ -384,7 +393,9 @@ def main() -> int:
         "LC_ALL": "C.UTF-8",
     }
     if linux:
-        environment[ROUTE_DIGEST_ENV] = catalog[HOST].route_digest
+        node = catalog[HOST]
+        environment[ROUTE_DIGEST_ENV] = (node.route_digest if header["provider"] == "codex"
+                                         else node.route(header["provider"]).route_digest)
         if header.get("pending_health"):
             environment[PENDING_HEALTH_ENV] = "1"
     if verb == "import-base":
@@ -394,9 +405,12 @@ def main() -> int:
             int(header["payload_bytes"]),
             str(header["payload_sha256"]),
             environment,
+            timeout=PRO_IMPORT_TIMEOUT if linux and catalog[HOST].serves_macos_codex else 3600,
         )
     if verb == "export-base":
         return stream_from_endpoint(command, environment)
+    if verb == "cleanup" and "salvage" in claims:
+        return run_endpoint(command, environment, SALVAGE_TIMEOUT_SECONDS, MAX_TRANSPORT_CONTROL_STDOUT, iter((b"",)))
     return run_control(command, payload or b"", environment)
 
 

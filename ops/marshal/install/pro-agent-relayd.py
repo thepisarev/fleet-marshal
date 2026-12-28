@@ -56,6 +56,7 @@ sys.path.insert(0, str(_source_root))
 
 if PACKAGE_NAME == "ai_link":
     from ai_link.agent_protocol import (
+        ATTEMPT_RESULT, ATTEMPTS_SHADOW,
         MAX_REQUEST_BYTES,
         MAX_RESPONSE_BYTES,
         build_request,
@@ -63,10 +64,12 @@ if PACKAGE_NAME == "ai_link":
     )
     from ai_link.codex_records import expire_managed_reservations
     from ai_link.errors import AiLinkError, UnavailableError
-    from ai_link.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES
+    from ai_link.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES, validate_model
+    from ai_link.node_books import NodeBooks, ProcessInfo as _ProcessInfo, publish
     from ai_link.util import TASK_ID_RE, canonical_json, sha256
 else:
     from fleet_marshal.agent_protocol import (
+        ATTEMPT_RESULT, ATTEMPTS_SHADOW,
         MAX_REQUEST_BYTES,
         MAX_RESPONSE_BYTES,
         build_request,
@@ -74,7 +77,8 @@ else:
     )
     from fleet_marshal.codex_records import expire_managed_reservations
     from fleet_marshal.errors import AiLinkError, UnavailableError
-    from fleet_marshal.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES
+    from fleet_marshal.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES, validate_model
+    from fleet_marshal.node_books import NodeBooks, ProcessInfo as _ProcessInfo, publish
     from fleet_marshal.util import TASK_ID_RE, canonical_json, sha256
 
 def _admission_was_refused(response: object) -> bool:
@@ -110,6 +114,7 @@ DEFAULT_REGISTER_SOCKET = Path("/usr/local/var/run/ai-link-agent/register.sock")
 DEFAULT_MANAGED_SOCKET_ROOT = Path("/usr/local/var/run/ai-link-agent/tasks")
 MAX_REGISTER_BYTES = 2 * 1024 * 1024
 MAX_BINDINGS = 64
+LOCAL_FRAME_TIMEOUT = 10.0
 STOP = threading.Event()
 
 
@@ -212,16 +217,6 @@ def load_config(path: Path, *, allow_current_owner: bool = False) -> RelayConfig
         family_principal=value["family_principal"],
         manual_session_domain=value["manual_session_domain"],
     )
-
-
-class _ProcessInfo(ctypes.Structure):
-    # macOS SDK sys/proc_info.h: struct proc_bsdinfo, PROC_PIDTBSDINFO.
-    _fields_ = [(name, ctypes.c_uint32) for name in (
-        "flags", "status", "xstatus", "pid", "ppid", "uid", "gid", "ruid",
-        "rgid", "svuid", "svgid", "reserved")]
-    _fields_ += [("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)]
-    _fields_ += [(name, ctypes.c_uint32) for name in ("nfiles", "pgid", "jobc", "tdev", "tpgid")]
-    _fields_ += [("nice", ctypes.c_int32), ("seconds", ctypes.c_uint64), ("microseconds", ctypes.c_uint64)]
 
 
 _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True) if sys.platform == "darwin" else None
@@ -634,6 +629,16 @@ def _read_line(connection: socket.socket, maximum: int, *, deadline: float | Non
     raise AiLinkError("relay frame is absent, unterminated or oversized")
 
 
+def _send_local(connection: socket.socket, response: bytes) -> None:
+    # sendall applies the timeout to the entire frame. Give it a fresh budget
+    # even if the last read used almost all of its deadline.
+    try:
+        connection.settimeout(LOCAL_FRAME_TIMEOUT)
+        connection.sendall(response)
+    except OSError:
+        pass
+
+
 def _response(value: dict[str, Any]) -> bytes:
     raw = canonical_json(value) + b"\n"
     if len(raw) > MAX_RESPONSE_BYTES + 1:
@@ -811,6 +816,21 @@ def forward(command: tuple[str, ...], frame: bytes) -> bytes:
     if not isinstance(value, dict) or not isinstance(value.get("ok"), bool):
         raise AiLinkError("fixed family gateway response has no status")
     return raw
+
+
+def report_attempts(config: RelayConfig, state_dir: Path) -> None:
+    def log(kind):
+        syslog.syslog(syslog.LOG_WARNING, "ai-link attempt publisher: " + kind)
+
+    try:
+        books = NodeBooks(state_dir / "node-books.sqlite3", config.endpoint_tasks_root)
+        try:
+            publish(books, lambda frame: forward(config.gateway_command, frame), STOP, log)
+        finally:
+            books.close()
+    except Exception as error:
+        # The auxiliary observer cannot take down either local relay socket.
+        log(type(error).__name__)
 
 
 def _managed_token(
@@ -1159,16 +1179,22 @@ class RelayStore:
                 (task_id,),
             ).fetchone()
 
-    def rotate_managed(self, task_id: str, old_token: str, new_token: str) -> sqlite3.Row:
+    def rotate_managed(self, binding: sqlite3.Row, new_token: str) -> sqlite3.Row:
+        # Release and a new bind can overtake SSH, even for the same launch.
+        task_id = binding["task_id"]
         with self.lock, self.connection:
             cursor = self.connection.execute(
                 "UPDATE managed_bindings SET token=?,token_sha256=?"
-                " WHERE task_id=? AND state='active' AND token_sha256=?",
+                " WHERE task_id=? AND state='active' AND token_sha256=?"
+                " AND attempt=? AND payload_sha256=? AND project=?"
+                " AND provider_pid=? AND provider_start=?",
                 (
                     new_token,
                     sha256(new_token.encode("ascii")),
                     task_id,
-                    sha256(old_token.encode("ascii")),
+                    sha256(binding["token"].encode("ascii")),
+                    binding["attempt"], binding["payload_sha256"], binding["project"],
+                    binding["provider_pid"], binding["provider_start"],
                 ),
             )
             row = self.managed(task_id)
@@ -1502,12 +1528,17 @@ class Relay:
             syslog.syslog(syslog.LOG_WARNING,
                 'ai-link database reconciliation failed: ' + type(error).__name__)
 
-    @contextmanager
     def _task_registration(self, task_id: str, *, blocking: bool = True):
-        """Serialize one task from verification through its binding outcome."""
+        return self._binding_lock(task_id, blocking=blocking)
+
+    @contextmanager
+    def _binding_lock(self, key: str, *, blocking: bool = True):
+        """Serialize one binding operation. Renewals use separate keys so a
+        stalled network request cannot stall release or registration.
+        """
         with self.registration_lock_guard:
-            lock, users = self.registration_locks.get(task_id, (threading.RLock(), 0))
-            self.registration_locks[task_id] = (lock, users + 1)
+            lock, users = self.registration_locks.get(key, (threading.RLock(), 0))
+            self.registration_locks[key] = (lock, users + 1)
         acquired = False
         try:
             acquired = lock.acquire(blocking=blocking)
@@ -1518,11 +1549,11 @@ class Relay:
             if acquired:
                 lock.release()
             with self.registration_lock_guard:
-                _, users = self.registration_locks[task_id]
+                _, users = self.registration_locks[key]
                 if users == 1:
-                    del self.registration_locks[task_id]
+                    del self.registration_locks[key]
                 else:
-                    self.registration_locks[task_id] = (lock, users - 1)
+                    self.registration_locks[key] = (lock, users - 1)
 
     def verify_endpoint(
         self,
@@ -1535,6 +1566,7 @@ class Relay:
         write: bool,
         read_only_base: str | None,
         execution_profile: str = "packet-review",
+        model: str | None = None,
     ) -> None:
         if not capability or len(capability) > 8192 or not capability.replace("_", "a").replace("-", "a").replace(".", "a").isalnum():
             raise AiLinkError("endpoint capability is malformed")
@@ -1548,6 +1580,9 @@ class Relay:
             argv.extend(["--read-only-base", read_only_base])
         if execution_profile != "packet-review":
             argv.append(execution_profile)
+        validate_model(execution_profile, model)
+        if model is not None:
+            argv.append(model)
         with subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
@@ -1623,6 +1658,8 @@ class Relay:
             "attempt", "payload_sha256", "write", "read_only_base",
         }
         profile_field = {"execution_profile"} if "execution_profile" in value else set()
+        if value.get("model") is not None:
+            profile_field.add("model")
         if operation == "admit":
             if set(value) != common | profile_field | {"launch"}:
                 raise AiLinkError("managed admission fields are not exact")
@@ -1669,6 +1706,7 @@ class Relay:
             capability, project=project, task_id=task_id, attempt=attempt,
             payload=payload, write=write, read_only_base=read_only_base,
             execution_profile=execution_profile,
+            model=value.get("model"),
         )
         self._registration_available(deadline)
         if operation == "admit":
@@ -1864,8 +1902,11 @@ class Relay:
                 )
                 if audit_task != str(row["task_id"]):
                     raise AiLinkError("relay peer audit session differs from its managed task")
-                raw = _read_line(connection, MAX_REQUEST_BYTES)
+                raw = _read_line(connection, MAX_REQUEST_BYTES,
+                                 deadline=time.monotonic() + LOCAL_FRAME_TIMEOUT)
                 request = parse_request(raw)
+                if request["op"] in {ATTEMPTS_SHADOW, ATTEMPT_RESULT}:
+                    raise AiLinkError("node observations are reserved for the node relay")
                 if request["op"] == "provider_live" and peer_pid != int(row["provider_pid"]):
                     raise AiLinkError("live transport is reserved for the bound supervisor process")
                 if request.get("capability") is not None:
@@ -1885,10 +1926,7 @@ class Relay:
                     except Exception as error:
                         detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
                         response = _response({"ok": False, "error": "test database: " + detail})
-                    try:
-                        connection.sendall(response)
-                    except OSError:
-                        pass
+                    _send_local(connection, response)
                     return
                 row = self._renew_managed(row)
                 if request["op"] == "submit_prepared":
@@ -1904,12 +1942,9 @@ class Relay:
                     request["request"] = {**body, "intent": intent}
                 request["capability"] = row["token"]
                 response = forward(self.config.gateway_command, canonical_json(request) + b"\n")
-            except AiLinkError as error:
+            except (AiLinkError, OSError) as error:
                 response = _response({"ok": False, "error": str(error)})
-            try:
-                connection.sendall(response)
-            except OSError:
-                pass
+            _send_local(connection, response)
 
     def _rotate(
         self, *, token: str, task_id: str, purpose: str
@@ -1942,9 +1977,12 @@ class Relay:
         return rotated
 
     def _renew_managed(self, row: sqlite3.Row) -> sqlite3.Row:
-        with self.lock:
+        with self._binding_lock(f"renew:managed:{row['task_id']}"):
             current = self.store.managed(str(row["task_id"]))
-            if current is None:
+            if current is None or any(
+                current[field] != row[field]
+                for field in ("attempt", "payload_sha256", "project", "provider_pid", "provider_start")
+            ):
                 raise AiLinkError("managed relay binding disappeared")
             token = str(current["token"])
             rotated = self._rotate(
@@ -1953,17 +1991,15 @@ class Relay:
                 purpose="managed-provider",
             )
             if rotated != token:
-                current = self.store.rotate_managed(
-                    str(current["task_id"]), token, rotated
-                )
+                current = self.store.rotate_managed(current, rotated)
             return current
 
     def _renew_manual(
         self, row: sqlite3.Row, *, uid: int, sid: int, start: str
     ) -> sqlite3.Row:
-        with self.lock:
+        with self._binding_lock(f"renew:manual:{uid}:{sid}:{start}"):
             current = self.store.manual(uid, sid, start)
-            if current is None:
+            if current is None or current["root_task_id"] != row["root_task_id"]:
                 raise AiLinkError("manual relay binding disappeared")
             token = str(current["token"])
             rotated = self._rotate(
@@ -2061,53 +2097,61 @@ class Relay:
                 start=start,
                 audit_session=audit_session,
             )
-            if binding is not None:
-                return self._recover_manual_root(binding, raw, uid=peer_uid)
-            # Refuse capacity before the the coordinator authority can mint a root; a bind
-            # failure after forwarding would orphan that family.
-            self.store.ensure_manual_capacity(
-                uid=peer_uid, audit_session=audit_session
-            )
-            namespace = self.store.manual_session_namespace(
-                uid=peer_uid, audit_session=audit_session
-            )
-            response = forward(
-                self.config.gateway_command,
-                inject_server_session_namespace(raw, namespace),
-            )
-            value = json.loads(response)
-            if value.get("admission_pending") is True:
-                # Endpoint evidence is still durable on the coordinator. Keep the local
-                # session unbound and let the exact request retry finish it.
-                return _response(value)
-            token = value.pop("agent_capability", None)
-            task = value.get("task")
-            if value.get("ok") is True and _admission_was_refused(value):
-                # Refused admissions mint no family. Relay the server's primary
-                # reason instead of a binding error that only describes its
-                # consequence, and leave this session unbound.
-                value["server_bound_refused"] = True
-                return _response(value)
-            if (
-                value.get("ok") is not True
-                or not isinstance(token, str)
-                or not isinstance(task, dict)
-            ):
-                raise AiLinkError(
-                    "standing root response omitted its private family binding"
+            if binding is None:
+                return self._admit_manual_root(
+                    raw=raw, peer_uid=peer_uid, sid=sid, start=start, audit_session=audit_session,
                 )
-            root = str(task.get("task_id") or "")
-            self.store.bind_manual(
-                uid=peer_uid,
-                sid=sid,
-                start=start,
-                audit_session=audit_session,
-                task_id=root,
-                token=token,
-                standing_request_sha256=standing_request_sha256(raw),
-            )
-            value["server_bound"] = True
+        return self._recover_manual_root(binding, raw, uid=peer_uid)
+
+    def _admit_manual_root(
+        self, *, raw: bytes, peer_uid: int, sid: int, start: str, audit_session: int,
+    ) -> bytes:
+        """Called under manual_admission_lock only for a new binding."""
+        # Refuse capacity before the coordinator authority can mint a root; a bind
+        # failure after forwarding would orphan that family.
+        self.store.ensure_manual_capacity(
+            uid=peer_uid, audit_session=audit_session
+        )
+        namespace = self.store.manual_session_namespace(
+            uid=peer_uid, audit_session=audit_session
+        )
+        response = forward(
+            self.config.gateway_command,
+            inject_server_session_namespace(raw, namespace),
+        )
+        value = json.loads(response)
+        if value.get("admission_pending") is True:
+            # Endpoint evidence is still durable on the coordinator. Keep the local
+            # session unbound and let the exact request retry finish it.
             return _response(value)
+        token = value.pop("agent_capability", None)
+        task = value.get("task")
+        if value.get("ok") is True and _admission_was_refused(value):
+            # Refused admissions mint no family. Relay the server's primary
+            # reason instead of a binding error that only describes its
+            # consequence, and leave this session unbound.
+            value["server_bound_refused"] = True
+            return _response(value)
+        if (
+            value.get("ok") is not True
+            or not isinstance(token, str)
+            or not isinstance(task, dict)
+        ):
+            raise AiLinkError(
+                "standing root response omitted its private family binding"
+            )
+        root = str(task.get("task_id") or "")
+        self.store.bind_manual(
+            uid=peer_uid,
+            sid=sid,
+            start=start,
+            audit_session=audit_session,
+            task_id=root,
+            token=token,
+            standing_request_sha256=standing_request_sha256(raw),
+        )
+        value["server_bound"] = True
+        return _response(value)
 
     def manual_connection(self, connection: socket.socket) -> None:
         with connection:
@@ -2136,8 +2180,11 @@ class Relay:
                     start=start,
                     audit_session=audit_session,
                 )
-                raw = _read_line(connection, MAX_REQUEST_BYTES)
+                raw = _read_line(connection, MAX_REQUEST_BYTES,
+                                 deadline=time.monotonic() + LOCAL_FRAME_TIMEOUT)
                 request = parse_request(raw)
+                if request["op"] in {ATTEMPTS_SHADOW, ATTEMPT_RESULT}:
+                    raise AiLinkError("node observations are reserved for the node relay")
                 if request.get("server_session_namespace") is not None:
                     raise AiLinkError(
                         "manual provider cannot supply a server session namespace"
@@ -2170,7 +2217,7 @@ class Relay:
                         response = self._recover_manual_root(
                             binding, raw, uid=peer_uid
                         )
-                        connection.sendall(response)
+                        _send_local(connection, response)
                         return
                     binding = self._renew_manual(
                         binding,
@@ -2193,10 +2240,7 @@ class Relay:
                     response = forward(self.config.gateway_command, canonical_json(request) + b"\n")
             except (AiLinkError, OSError, ValueError) as error:
                 response = _response({"ok": False, "error": str(error)})
-            try:
-                connection.sendall(response)
-            except OSError:
-                pass
+            _send_local(connection, response)
 
 
 def _bind_listener(path: Path, *, mode: int, uid: int = 0, gid: int = -1) -> socket.socket:
@@ -2353,6 +2397,11 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         try:
+            try:
+                threading.Thread(target=report_attempts, args=(config, args.store.parent),
+                                 name="relay-shadow-attempts", daemon=True).start()
+            except RuntimeError as error:
+                syslog.syslog(syslog.LOG_WARNING, "ai-link shadow reports: " + type(error).__name__)
             serve(
                 relay,
                 manual_socket=args.manual_socket,

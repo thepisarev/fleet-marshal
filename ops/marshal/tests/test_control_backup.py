@@ -124,7 +124,7 @@ class ControlBackupUnitTests(unittest.TestCase):
         )
         self.assertNotRegex(unit, r"(?m)^ExecStart=/usr/bin/sqlite3")
         self.assertNotIn("cp /var/lib/ai-link/control.sqlite3", unit)
-        self.assertNotIn("ExecStartPost=", unit)
+        self.assertNotIn("ExecStartPost", unit)
         self.assertIn("User=ai-link-control", unit)
         installer = INSTALLER.read_text(encoding="utf-8")
         extension = (INSTALLER.parent / "private/coordinator-extension.sh").read_text(encoding="utf-8")
@@ -133,6 +133,20 @@ class ControlBackupUnitTests(unittest.TestCase):
             'activate_file "$here/control-backup.py" "$libexec_dir/ai-link-control-backup" root root 0755 python',
             extension,
         )
+
+
+class CompactionTimerTests(unittest.TestCase):
+    def test_separate_bounded_oneshot_and_opt_in_timer(self):
+        service = UNIT.with_name("ai-link-control-compaction.service").read_text()
+        timer = UNIT.with_name("ai-link-control-compaction.timer").read_text()
+        self.assertIn("Type=oneshot", service)
+        self.assertIn(" --compact-ledger --scheduled --execute ", service)
+        self.assertRegex(service, r"(?m)^MemoryMax=[1-9]\d*M$")
+        self.assertIn("StandardError=journal", service)
+        self.assertIn("OnCalendar=", timer)
+        installer = INSTALLER.read_text()
+        self.assertIn("ai-link-control-compaction.timer ai-link-control-compaction.service", installer)
+        self.assertNotRegex(installer, r"systemctl enable[^\n]*ai-link-control-compaction")
 
 
 if __name__ == "__main__":

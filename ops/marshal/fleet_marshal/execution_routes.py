@@ -17,14 +17,22 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Iterable
 
 from .core_profile import PROFILE as _PROFILE
+from .node_contract import NODE_AGENTS
 from .errors import AiLinkError
-from .linux_node_catalog import LEGACY_ENDPOINT, LEGACY_HOST, LINUX_GATE, load_linux_nodes
+from .linux_node_catalog import LEGACY_ENDPOINT, LEGACY_HOST, LINUX_GATE, load_linux_nodes, qualified_claude_route
 
 #: The protocol of a read-only agent endpoint (`ADAPTER-CONTRACT.md`).  A
 #: transport record with this protocol is driven by the shared
 #: `adapters.read_agent.ReadAgentEndpointAdapter`; nothing in the engine names
 #: the agent behind it.
 READ_AGENT_PROTOCOL = "read-agent-v1"
+NODE_MODES = frozenset({"ask", "review", "implement"})
+
+
+def node_protocol(provider: str, protocol: str) -> bool:
+    """Only Codex's shipped routes may omit the project-operand protocol."""
+    return (provider == "codex" and not protocol or
+            provider in NODE_AGENTS and protocol == f"{provider}-linux-v1")
 
 
 SCHEMA_VERSION = 1
@@ -64,6 +72,13 @@ class TransportRecord:
     protocol: str = ""
     owner_read_only: ClassVar[bool] = False
 
+    @property
+    def modes(self) -> frozenset[str]:
+        if (self.served and self.transport == "ssh" and self.target_agent == "codex"
+                and node_protocol(self.target_agent, self.protocol)):
+            return NODE_MODES - {"implement"} if self.owner_read_only else NODE_MODES
+        return frozenset()
+
     def describe(self) -> dict[str, Any]:
         # Keep the public transport projection byte-compatible with Mobility
         # v2. Profile compatibility is an execution fence, not a new field in
@@ -78,6 +93,16 @@ class TransportRecord:
             "served": self.served,
             "description": self.description,
         }
+
+
+@dataclass(frozen=True)
+class NodeAgentTransport(TransportRecord):
+    # A new driver must explicitly qualify every mode before publication.
+    supported_modes: frozenset[str] = frozenset()
+
+    @property
+    def modes(self) -> frozenset[str]:
+        return self.supported_modes if self.served else frozenset()
 
 
 @dataclass(frozen=True)
@@ -122,6 +147,16 @@ def installed_transports(*, linux_nodes=None) -> dict[str, TransportRecord]:
         # transport configuration supplies the endpoint.
         records.pop(LEGACY_ENDPOINT)
     for node in nodes.values():
+        for agent, pair in node.routes.items():
+            if agent in NODE_AGENTS and agent != "codex" and node.platform == "linux":
+                served = qualified_claude_route(pair)
+                records[pair.endpoint_id] = NodeAgentTransport(
+                    endpoint=pair.endpoint_id, target_agent=agent, transport="ssh",
+                    host_token=node.host_id, wrapper=f"/usr/local/libexec/ai-link/{LINUX_GATE}",
+                    profiles=(f"{agent}-linux",), protocol=f"{agent}-linux-v1", served=served,
+                    supported_modes=NODE_MODES if served else frozenset(),
+                    description=f"{agent} on Linux" if served else f"{agent} on Linux (driver not installed)",
+                )
         if "codex" not in node.routes:
             continue
         record_type = NamedMacTransport if node.serves_macos_codex else TransportRecord
@@ -285,7 +320,7 @@ def route_for_binding(binding: Any, *, require_served: bool = True) -> Execution
             f"{', '.join(record.profiles)}, not {profile!r}"
         )
     lane = str(payload.get("lane", ""))
-    if target_agent == "codex":
+    if record.transport == "ssh" and node_protocol(target_agent, record.protocol):
         from .lanes import lane_target
 
         if lane_target(lane) != (target_agent, record.host_token):

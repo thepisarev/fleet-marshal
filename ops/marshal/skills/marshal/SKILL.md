@@ -20,15 +20,35 @@ alink children TASK-ID
 
 A consultation is read-only; delegation requests an implementation within the
 specified scope. Repeat `--scope` for separate paths. Repository consultations
-read the committed base, not uncommitted changes. Confirm the configured CLI
-supports each command with `alink --help`; public installation and route names
-are being finalized (TODO: align with the public CLI packages).
+read the committed base, not uncommitted changes. Check `alink --help` if the installed version differs.
+
+Use one model selector with an explicit `--scope`. Scoped Codex tasks default
+to Sol. With catalog selection enabled on the coordinator, `--sol`, `--astra`,
+`--terra` and new family flags such as `--nova` select the latest version in
+the Pro catalog. Use `--model gpt-6.2-astra` to request that exact ID.
+`--sol61`, `--sol6`, `--astra62`, `--astra6`, `--terra56` and `--luna` stay pinned.
+Without a snapshot, family selection uses built-in versions. Until rollout,
+the coordinator issues legacy profiles only. Astra admission applies to all
+versions for both consultation and delegation.
 
 Record the returned task ID. A queued or preflighting task is already submitted;
 watch it instead of creating another. After a lost reply, search using the same
 request or dedupe key. A refusal is a boundary, not permission to bypass it.
 
 ## Follow and retrieve
+
+For several managed tasks use `alink watch-any TASK-A TASK-B`. It returns on
+the first change. Remove settled IDs before waiting again. Answer any open
+question before including that ID again.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Completed |
+| 1 | Failed or cancelled |
+| 2 | Open question |
+| 3 | Nonterminal change, keep watching |
+| 69 | Refusal, unavailable status or unsafe wait. Check the diagnostic. `agent broker is unavailable` and `agent gateway is unavailable` are temporary: repeat the same command with the same dedupe key |
+| 124 | Stalled wait. Check the same task before resuming |
 
 ```sh
 alink watch TASK-ID

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator
 
 from .errors import AiLinkError, ConflictError, ForbiddenError
-from .state import TaskState, lane_busy
+from .state import LANE_SLOT_STATES, TaskState
 
 
 #: The events whose payload names a machine. Nothing else is placement.
@@ -40,7 +40,7 @@ class ClaimDecision:
 
 
 def in_flight_by_node(
-    states: Iterable[TaskState], lane: str, *, exclude: str | None = None
+    states: Iterable[TaskState], lane: str, *, topology=None, exclude: str | None = None
 ) -> dict[str, int]:
     """How many admitted tasks each node of `lane` is currently carrying.
 
@@ -51,14 +51,30 @@ def in_flight_by_node(
     A busy task with no binding was admitted under the legacy generation and is
     counted against no node — it is not running on one.
     """
+    # Sibling executor accounts share a physical Linux node. Project sibling
+    # occupancy onto this lane's node IDs for both admission and diagnostics.
+    peers = {}
+    if topology is not None:
+        linux_profiles = {"codex-linux", "claude-linux"}
+        for member in topology.lane_nodes(lane):
+            if member.node.profile not in linux_profiles:
+                continue
+            for other in topology.nodes.values():
+                if (other.node.host == member.node.host and other.node.profile in linux_profiles
+                        and other.node.lane != lane):
+                    peers[other.node_id] = member.node_id
     counts: dict[str, int] = {}
-    for state in lane_busy(states, lane):
+    for state in states:
+        if getattr(state, "mode", None) == "dot" or state.status not in LANE_SLOT_STATES:
+            continue
         if exclude is not None and state.task_id == exclude:
             continue
         binding = state.route_binding
         if not binding:
             continue
         node_id = str(binding.get("node_id", ""))
+        if state.lane != lane:
+            node_id = peers.get(node_id, "")
         if node_id:
             counts[node_id] = counts.get(node_id, 0) + 1
     return counts
@@ -118,6 +134,13 @@ class ClaimAuthority:
         topology = self.topology()
         state = states.get(task_id)
         existing = state.route_binding if state is not None else None
+        dot = state is not None and state.mode == "dot"
+        if dot and any(
+            peer.task_id != task_id and peer.mode == "dot"
+            and peer.status in LANE_SLOT_STATES
+            for peer in states.values()
+        ):
+            return ClaimDecision(False, "Dot room is already occupied")
 
         if topology is None or topology.legacy or not topology.nodes:
             # The shipped state: no inventory generation is staged, the lane
@@ -137,7 +160,7 @@ class ClaimAuthority:
                 )
             return ClaimDecision(True, "legacy generation records no route binding")
 
-        busy = in_flight_by_node(states.values(), lane, exclude=task_id)
+        busy = {} if dot else in_flight_by_node(states.values(), lane, topology=topology, exclude=task_id)
 
         if existing is not None:
             bound = RouteBinding.from_payload(existing)

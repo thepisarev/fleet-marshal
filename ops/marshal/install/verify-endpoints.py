@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import runpy
 import stat
 import subprocess
@@ -36,6 +37,8 @@ from linux_install_profile import (
 )
 __package__ = source_package(MANIFEST.parent.parent).name
 __spec__ = ModuleSpec(f"{__package__}.{Path(__file__).stem}", globals().get("__loader__"))
+from .adapters.codex_pro import expected_model
+from .investigator import CODEX_PROFILES, PACKET_REVIEW, PROFILES
 from .linux_node_catalog import LEGACY_HOST, NODE_NAME_RE, LinuxNode, load_linux_nodes
 
 FIELDS = ("host", "source", "target", "owner", "mode", "notes")
@@ -218,7 +221,7 @@ def source_tree(path: Path) -> dict[str, str]:
 
 
 def verify_codex_spark_contract(path: Path) -> list[str]:
-    """Prove the fixed profile-to-catalog mapping is present in endpoint bytes."""
+    """Check both the historical pins and the catalog-backed profile contract."""
     if path.name != "ai-link-codex-task":
         return []
     try:
@@ -226,13 +229,12 @@ def verify_codex_spark_contract(path: Path) -> list[str]:
     except (OSError, UnicodeError) as error:
         return [f"cannot read Codex endpoint contract {path}: {error}"]
     required = (
-        'model="gpt-5.6-sol"',
-        'spark_model="gpt-5.3-codex-spark"',
-        'astra_model="gpt-6-astra"',
-        'astra62_model="gpt-6.2-astra"',
-        'sol62-investigate-v1|sol62-apply-v1) model="gpt-6.2-sol"',
+        'codex-investigate-v1|codex-apply-v1)',
+        'snapshot["codex_models"]',
         'codex_catalog="$HOME/.codex/models_cache.json"',
-        'select_profile_model "$readonly_base"',
+        'select_profile_model "$execution_profile" "${@:11}"',
+        'select_profile_model "$readonly_base" "${@:8}"',
+        'select_profile_model "$profile_operand" "${@:9}"',
         '[[ "$readonly_base" == *-apply-v1 ]]',
         'catalog_has_model "$model"',
         'receipt["execution_profile"] = profile',
@@ -241,10 +243,26 @@ def verify_codex_spark_contract(path: Path) -> list[str]:
         '"--sandbox", sandbox, "-C", workdir, "-m", model,',
     )
     failures = [
-        f"Codex endpoint lacks fixed Spark contract {needle!r}: {path}"
+        f"Codex endpoint lacks model contract {needle!r}: {path}"
         for needle in required
         if needle not in body
     ]
+    # Read literal mappings only. Never execute shell code under verification.
+    header, _, rest = body.partition("select_profile_model() {")
+    cases = rest.partition("\n}")[0]
+    assignments = dict(re.findall(r'^(\w+)="([^"]+)"$', header, re.MULTILINE))
+    if assignments.get("model") != expected_model(PACKET_REVIEW):
+        failures.append(f"Codex endpoint default model differs from {expected_model(PACKET_REVIEW)}: {path}")
+    if 'model="$2"' not in cases:
+        failures.append(f"Codex endpoint must use the signed model operand: {path}")
+    fixed = {}
+    for patterns, value in re.findall(r'^ +([a-z0-9|-]+)\) model="([^"]+)" ;;$', cases, re.MULTILINE):
+        for profile in patterns.split("|"):
+            fixed[profile] = assignments.get(value[1:]) if value.startswith("$") else value
+    for profile in sorted(set(PROFILES) - set(CODEX_PROFILES)):
+        model = expected_model(profile)
+        if fixed.get(profile) != model:
+            failures.append(f"Codex endpoint must pin {profile} to {model}: {path}")
     # Both terminal-record writers (crash and finalizer) must carry the model
     # for every profile, otherwise one path would silently drop it. `.get`:
     # an acceptance from the previous endpoint has a profile but no model.

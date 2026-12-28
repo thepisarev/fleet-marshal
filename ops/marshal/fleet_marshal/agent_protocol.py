@@ -18,6 +18,9 @@ from .util import canonical_json
 
 
 SCHEMA_VERSION = 1
+ATTEMPTS_SHADOW = "attempts_shadow"
+ATTEMPT_RESULT = "attempt_result"
+MAX_SHADOW_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_CAPABILITY_TEXT_BYTES = 24 * 1024
@@ -27,6 +30,8 @@ SERVER_SESSION_NAMESPACE_RE = re.compile(r"^[0-9a-f]{64}$")
 OPERATIONS = frozenset(
     {
         "ping",
+        ATTEMPTS_SHADOW,
+        ATTEMPT_RESULT,
         "submit_prepared",
         "children",
         "family_status",
@@ -120,7 +125,7 @@ def parse_request(frame: bytes) -> dict[str, Any]:
         value["request_id"]
     ):
         raise AiLinkError("agent request id is malformed")
-    if value["op"] not in OPERATIONS:
+    if not isinstance(value["op"], str) or value["op"] not in OPERATIONS:
         raise AiLinkError("operation is not on the task-family surface")
     if not isinstance(value["request"], dict):
         raise AiLinkError("agent request body must be an object")

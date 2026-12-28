@@ -6,13 +6,15 @@ import subprocess
 from dataclasses import replace
 from unittest import mock
 
-from fleet_marshal.adapters import CommandOutcome
+from fleet_marshal.adapters import CommandOutcome, FakeExecutor
 from fleet_marshal.core_profile import CODEX_LINUX, CODEX_MAC, COORDINATOR
 from fleet_marshal.delegation import LINUX_CODEX, MAC_CODEX
 from fleet_marshal.errors import AiLinkError
 from fleet_marshal.execution_routes import INSTALLED_TRANSPORTS
 from fleet_marshal.inventory import new_instance_id, new_node_id, parse_inventory, profile_for, render
-from fleet_marshal.pro_retention import check_transfers, expire_attempts
+from fleet_marshal.pro_retention import (
+    check_transfers, discard_inventory, discarded_work_gone, expire_attempts, remove_discarded_files,
+)
 from fleet_marshal.remote_capability import expected_remote_request, token_claims, validate_mint_request
 from fleet_marshal.state import pro_expiry_due, pro_result_delivered, VERIFIED_PRO_STDOUT, VERIFIED_PRO_STDOUT_SHA
 from fleet_marshal.topology import build_topology, legacy_projection
@@ -22,6 +24,79 @@ from .test_endpoints import mint_request
 
 
 class ProRetentionTests(TempCase):
+    def test_salvage_replay_requires_durable_archive_before_destructive_claim(self):
+        initial = self.engine()
+        state = self.claimed(initial, mode="review", target_agent="codex", target_host=CODEX_MAC,
+                             source_host=CODEX_MAC, memory_policy="clean")
+        with initial.ledger.transaction(True) as txn:
+            txn.append("task_failed", state.task_id, dict(
+                reason="failed before start", stage="provider-start", exit_code=69,
+                result_id=None, attempt=state.attempt), "test:failed")
+        engine = self.engine(clock=lambda: initial._clock() + dt.timedelta(days=8))
+        state = engine._ensure_terminal_cleanup_requested(state.task_id)
+        refusal = (f"refusing to clean up preserved Codex work; owner salvage is required: "
+                   f"ai-link salvage {state.task_id} or use the owner console").encode()
+        engine._finish_terminal_cleanup(state, state.terminal_cleanup, CommandOutcome(69, b"", refusal))
+        requested = engine.salvage_terminal_cleanup(state.task_id, idempotency_prefix="owner-request")
+        old_wrapper = FakeExecutor(responses={"codex-health": CommandOutcome(0, b"{}")})
+        self.assertEqual(engine.reconcile_terminal_cleanup(state.task_id, old_wrapper).exit_code, 69)
+        self.assertEqual([call.purpose for call in old_wrapper.calls], ["codex-health"])
+        self.assertIs(engine.task(state.task_id).terminal_cleanup["salvage"], True)
+        replay = engine.salvage_terminal_cleanup(state.task_id, idempotency_prefix="owner-request")
+        self.assertEqual(requested.terminal_cleanup["request_seq"], replay.terminal_cleanup["request_seq"])
+        request = mint_request(expected_remote_request(replay, engine.registry, "cleanup"))
+        self.assertIs(validate_mint_request(request, replay, engine.registry)["salvage"], True)
+        self.assertGreater(engine._verified_node_cleanup_command(replay).timeout, 3300)
+        with self.assertRaises(AiLinkError):
+            validate_mint_request({**request, "salvage": [{"archive_path": "/foreign"}]}, replay, engine.registry)
+        archives = [dict(attempt=1, archive_path="/retention/attempt-1.tar", archive_sha256="a"*64, archive_size=234)]
+        receipt = dict(state="archived", task_id=state.task_id, archives=archives)
+        for field, value in (("archive_sha256", "bad"), ("archive_size", 0), ("attempt", 2)):
+            bad = dict(receipt, archives=[{**archives[0], field: value}])
+            with self.assertRaises(AiLinkError):
+                engine._finish_terminal_cleanup(replay, replay.terminal_cleanup, CommandOutcome(0, json.dumps(bad).encode()))
+        self.assertIs(engine.task(state.task_id).terminal_cleanup["salvage"], True)
+        _, store = endpoint_fixtures.RemoteCapabilityAuthorityTests._control_store(self)
+        key, _ = endpoint_fixtures.signing_material(self.root / "signing", CODEX_MAC)
+        with mock.patch.object(store, "agent_state", return_value=replay):
+            token = store.remote_mint(request, engine.registry, {CODEX_MAC: key})
+            frame = dict(request, jti=token_claims(token)["jti"],
+                         token_sha256=hashlib.sha256(token.encode()).hexdigest())
+            self.assertEqual(store.remote_admit(frame, engine.registry)["action"], "admit")
+        archive_reply = CommandOutcome(0, json.dumps(receipt).encode())
+        engine._finish_terminal_cleanup(replay, replay.terminal_cleanup, archive_reply)
+        after = self.engine().task(state.task_id)
+        self.assertEqual(engine.ledger.read_verified()[-1]["event"], "terminal_cleanup_salvaged")
+        self.assertEqual(after.terminal_cleanup["state"], "pending")
+        with mock.patch.object(store, "agent_state", return_value=after), self.assertRaisesRegex(ValueError, "revoked"):
+            store.remote_admit(frame, engine.registry)
+
+        self.assertEqual(validate_mint_request(request, after, engine.registry)["salvage"], archives)
+        self.assertEqual(engine._finish_terminal_cleanup(replay, replay.terminal_cleanup, archive_reply).exit_code, 75)
+        engine._finish_terminal_cleanup(after, after.terminal_cleanup, CommandOutcome(0, json.dumps(dict(
+            state="cleaned", identity_retained=True,
+            branch_kept=f"ai-link/{state.task_id[5:]}/attempt-1")).encode()))
+        self.assertEqual(engine.task(state.task_id).terminal_cleanup["state"], "completed")
+        retried = engine.retry_terminal_cleanup(state.task_id)
+        self.assertEqual(retried.terminal_cleanup["salvage"], archives)
+        engine._finish_terminal_cleanup(retried, retried.terminal_cleanup, CommandOutcome(0, json.dumps(dict(
+            state="cleaned", identity_retained=True,
+            branch_kept=f"ai-link/{state.task_id[5:]}/attempt-1")).encode()))
+        expiry = engine._ensure_terminal_cleanup_requested(state.task_id)
+        self.assertTrue(expiry.terminal_cleanup["expire_attempts"])
+        self.assertEqual(expiry.terminal_cleanup["salvage"], archives)
+        expiry.failure["failed_at"] = "2000-01-01T00:00:00Z"
+        claims = validate_mint_request(request, expiry, engine.registry)
+        self.assertEqual(claims["salvage"], archives)
+        self.assertIn("expire_attempts", claims)
+
+        # The ledger normally summarizes terminal rows after seven days. Keep
+        # the recovery path and digest discoverable while the archive is held.
+        engine.ledger.compact(execute=True, now=initial._clock() + dt.timedelta(days=15))
+        saved = engine.task(state.task_id)
+        self.assertFalse(saved.compacted)
+        self.assertEqual(saved.terminal_cleanup["salvage"], archives)
+
     def test_ledger_revisits_historical_receipt_and_requires_expiry_ack(self):
         initial = self.engine()
         state = self.claimed(initial, mode="review", target_agent="codex", target_host=CODEX_MAC,
@@ -223,6 +298,70 @@ process_start_identity() { [[ -n "$observed" ]] && echo "$observed"; }
             check_transfers(self.root, 2, {"1": [1], "2": [2]})
         self.assertTrue((attempt / "terminal-1").exists())
 
+    def test_discard_inventory_includes_undelivered_results_without_a_worktree(self):
+        directory = self.root / "attempt-1"
+        snapshot = directory / "terminal-2"
+        snapshot.mkdir(parents=True)
+        (directory / "meta.json").write_bytes(b"metadata")
+        (snapshot / "result.patch").write_bytes(b"patch")
+        snapshot.chmod(0o500)
+        tree = self.root / "worktree"
+        payload = "a" * 64
+
+        with self.assertRaisesRegex(ValueError, "recorded delivery"):
+            check_transfers(self.root, 1, {})
+        self.assertEqual(check_transfers(self.root, 1, {}, discard=True), ["1"])
+        self.assertEqual(discard_inventory(directory, tree, 1, payload), len(b"metadatapatch"))
+        self.assertFalse(discarded_work_gone(directory, tree, 1, payload))
+        remove_discarded_files(directory, 1, payload, [])
+        self.assertFalse((directory / "meta.json").exists())
+        self.assertFalse(snapshot.exists())
+        self.assertTrue(discarded_work_gone(directory, tree, 1, payload))
+        self.assertEqual(discard_inventory(directory, tree, 1, payload), len(b"metadatapatch"))
+
+    def test_discard_keeps_attempt_census_and_terminal_symlink_checks(self):
+        directory = self.root / "attempt-1"
+        directory.mkdir()
+        snapshot = directory / "terminal-2"
+        snapshot.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "unsafe terminal generation"):
+            check_transfers(self.root, 1, {}, discard=True)
+        snapshot.unlink()
+        (self.root / "attempt-2").mkdir()
+        with self.assertRaisesRegex(ValueError, "attempt list changed"):
+            check_transfers(self.root, 1, {}, discard=True)
+
+    def test_discard_only_removes_terminal_generations_missing_from_delivery_records(self):
+        directory = self.root / "attempt-1"
+        delivered, undelivered = directory / "terminal-1", directory / "terminal-2"
+        delivered.mkdir(parents=True)
+        undelivered.mkdir()
+        (delivered / "final.txt").write_bytes(b"delivered")
+        (undelivered / "final.txt").write_bytes(b"undelivered")
+        meta = directory / "meta.json"
+        meta.write_bytes(b"metadata")
+        payload = "a" * 64
+
+        self.assertEqual(discard_inventory(directory, self.root / "worktree", 1, payload, [1]), len(b"undelivered"))
+        remove_discarded_files(directory, 1, payload, [1])
+        self.assertFalse(undelivered.exists())
+        self.assertEqual((delivered / "final.txt").read_bytes(), b"delivered")
+        self.assertEqual(meta.read_bytes(), b"metadata")
+
+    def test_discard_removes_a_leftover_terminal_staging_directory(self):
+        directory = self.root / "attempt-1"
+        delivered, staging = directory / "terminal-1", directory / "terminal-2.tmp"
+        delivered.mkdir(parents=True)
+        staging.mkdir()
+        (delivered / "final.txt").write_bytes(b"delivered")
+        (staging / "final.txt").write_bytes(b"partial")
+        payload = "a" * 64
+
+        self.assertEqual(discard_inventory(directory, self.root / "worktree", 1, payload, [1]), len(b"partial"))
+        remove_discarded_files(directory, 1, payload, [1])
+        self.assertFalse(staging.exists())
+        self.assertEqual((delivered / "final.txt").read_bytes(), b"delivered")
+
     def test_filesystem_purge_resumes_and_stays_inside_bound_directories(self):
         task = "task-00000000-0000-4000-8000-000000000001"
         tasks = self.root / "tasks"
@@ -248,3 +387,47 @@ process_start_identity() { [[ -n "$observed" ]] && echo "$observed"; }
         expire_attempts(tasks, task, 3)
         self.assertFalse(parent.exists())
         expire_attempts(tasks, task, 3)
+
+    def test_discard_inventory_counts_owner_inaccessible_work(self):
+        directory = self.root / "attempt-1"
+        directory.mkdir()
+        tree = self.root / "worktree"
+        restricted = tree / "private"
+        restricted.mkdir(parents=True)
+        (restricted / "work").write_bytes(b"preserved work")
+        restricted.chmod(0)
+        try:
+            # A refusal leaves the inventory unwritten, so retry can count
+            # the complete contents after access is restored.
+            with mock.patch("fleet_marshal.pro_retention.os.chmod",
+                            side_effect=PermissionError("permission denied")):
+                with self.assertRaisesRegex(PermissionError, "restore owner access.*private"):
+                    discard_inventory(directory, tree, 1, "a" * 64)
+            self.assertFalse((directory / "discarded-work.json").exists())
+            self.assertEqual(discard_inventory(directory, tree, 1, "a" * 64), len(b"preserved work"))
+            self.assertTrue(restricted.stat().st_mode & 0o500 == 0o500)
+        finally:
+            restricted.chmod(0o700)
+
+    def test_retention_retries_after_a_permission_refusal_in_retired_directory(self):
+        task = "task-00000000-0000-4000-8000-000000000001"
+        tasks = self.root / "tasks"
+        parent = tasks / task
+        attempt = parent / "attempt-1"
+        restricted = attempt / "private"
+        restricted.mkdir(parents=True)
+        (attempt / "cleaned.json").write_text("{}")
+        (restricted / "work").touch()
+        restricted.chmod(0)
+        retired = parent / ".expiring-attempt-1" / restricted.name
+        try:
+            with mock.patch("fleet_marshal.pro_retention.os.chmod",
+                            side_effect=PermissionError("permission denied")):
+                with self.assertRaisesRegex(PermissionError, "restore owner access.*private"):
+                    expire_attempts(tasks, task, 1)
+            self.assertTrue(retired.is_dir())
+            expire_attempts(tasks, task, 1)
+            self.assertFalse(parent.exists())
+        finally:
+            if retired.exists():
+                retired.chmod(0o700)

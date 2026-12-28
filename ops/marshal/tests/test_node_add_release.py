@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import pwd
 from pathlib import Path
 import shlex
 import shutil
@@ -17,9 +18,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from fleet_marshal import node_add_release
+from fleet_marshal import base_import, closed_node_agent, node_add, node_add_release
+from fleet_marshal.errors import AiLinkError
 from fleet_marshal.node_add_protocol import (
-    InstallError, digest, enrollment_bytes, fingerprint, host_pin, parse_enrollment,
+    Enrollment, InstallError, digest, enrollment_bytes, fingerprint, host_pin, parse_enrollment,
     read_receipt, receipt_bytes,
 )
 from fleet_marshal.node_add_release import bootstrap_command, build_release, request_payload, restore_checkout
@@ -44,6 +46,10 @@ PIN = host_pin(HOST, PORT, HOST_KEY)
 
 def enrollment():
     return enrollment_bytes(HOST, PORT, SIGNER, TRANSPORT, node_name=NAME, release_sha=RELEASE)
+
+
+def linux_python_args(*args, **kwargs):
+    return shlex.split(bootstrap_command(*args, **kwargs))[7:]
 
 
 def load_installer():
@@ -82,18 +88,175 @@ class NamedProtocolTests(unittest.TestCase):
         with self.assertRaises(InstallError):
             enrollment_bytes(HOST, PORT, SIGNER, TRANSPORT, node_name="other", release_sha=RELEASE)
 
+    def test_linux_bootstrap_provisions_git_and_python_before_python_runs(self):
+        command = shlex.split(bootstrap_command(NAME, HOST, PORT, RELEASE, "a"*64, "b"*64, PIN, REPO))
+        self.assertEqual(command[:5], ["/usr/bin/sudo", "-n", "--", "/bin/sh", "-c"])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "debian_version").touch()
+            apt = root / "apt-get"
+            apt.write_text('#!/bin/sh\nread unexpected && exit 99\nprintf "%s\\n" "$*"\n'
+                           'if [ "$1" = install ]; then touch "$FIXTURE/git"; '
+                           'cp "$FIXTURE/fake-python" "$FIXTURE/python3"; fi\n')
+            python = root / "fake-python"
+            python.write_text('#!/bin/sh\nread payload\nprintf "python saw %s\\n" "$payload"\n')
+            for program in (apt, python):
+                program.chmod(0o755)
+            script = command[5].replace("/usr/bin/", f"{root}/").replace("/etc/debian_version", str(root / "debian_version"))
+            result = subprocess.run(["/bin/sh", "-c", script, *command[6:]], input=b"package bytes\n",
+                                    env={**os.environ, "FIXTURE": str(root)}, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b"python saw package bytes\n")
+            self.assertIn(b"install -y --no-install-recommends git python3", result.stderr)
+
     def test_bootstrap_separates_fixed_program_and_operands(self):
         raw = enrollment()
         archive = b"release fixture"
         enrollment_sha, archive_sha = digest(raw), digest(archive)
-        args = shlex.split(bootstrap_command(NAME, HOST, PORT, RELEASE, archive_sha, enrollment_sha, PIN, REPO))
-        self.assertEqual(args[:7], ["/usr/bin/sudo", "-n", "--", "/usr/bin/python3", "-I", "-B", "-c"])
-        compile(args[7], "<bootstrap>", "exec")
-        self.assertEqual(args[8:15], [NAME, HOST, str(PORT), RELEASE, archive_sha, enrollment_sha, PIN.decode()])
+        args = linux_python_args(NAME, HOST, PORT, RELEASE, archive_sha, enrollment_sha, PIN, REPO)
+        self.assertEqual(args[:3], ["-I", "-B", "-c"])
+        compile(args[3], "<bootstrap>", "exec")
+        self.assertEqual(args[4:11], [NAME, HOST, str(PORT), RELEASE, archive_sha, enrollment_sha, PIN.decode()])
         self.assertEqual(args[-1], f"{REPO[0]}={REPO[1]}@{REPO[2]}")
         body = request_payload(archive, raw)
         self.assertEqual(struct.unpack("!QQ", body[:16]), (len(archive), len(raw)))
         self.assertEqual(body[16:], archive + raw)
+
+    def test_initial_pack_creates_the_enrolled_checkout_offline(self):
+        module = load_installer()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+
+            def git(*args, path=source):
+                return subprocess.check_output(
+                    ["git", "-C", str(path), "-c", "user.name=test", "-c", "user.email=t@t",
+                     "-c", "commit.gpgsign=false", *args], text=True,
+                ).strip()
+
+            git("remote", "add", "origin", REPO[1])
+            path = source / "tracked.txt"
+            path.write_text("exact base\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            repo = (*REPO[:2], base)
+            path.write_text("dirty local source\n")
+
+            def run(command, *, input=None):
+                # Run the real Git commands locally, substituting only the
+                # installed account switch and GNU timeout wrapper.
+                if command[0] == "runuser":
+                    command = command[8:]
+                if command[0] == "timeout":
+                    command = command[3:]
+                io_options = {"stdin": input} if hasattr(input, "fileno") else {"input": input}
+                return subprocess.run(command, **io_options, capture_output=True, check=False)
+
+            installer = module.Installer(run, root)
+            installer.github_fallback = False
+            destination = root / "node"
+            account = pwd.getpwuid(os.getuid()).pw_name
+            with self.assertRaisesRegex(InstallError, "Empty node checkout"):
+                installer.clone_checkout(account, destination, repo)
+            with tempfile.TemporaryFile() as sent, tempfile.TemporaryFile() as incoming:
+                sent.write(b"already-read enrollment")
+                start = sent.tell()
+                size, digest = base_import.build_initial_pack(source, repo, sent)
+                sent.seek(start)
+                base_import.receive_initial_pack(sent, incoming, size, digest)
+                installer.project_pack = incoming
+                installer.clone_checkout(account, destination, repo)
+            self.assertEqual(git("rev-parse", "HEAD", path=destination), base)
+            self.assertEqual(git("config", "--get", "remote.origin.url", path=destination), REPO[1])
+            self.assertEqual((destination / "tracked.txt").read_text(), "exact base\n")
+            self.assertEqual(path.read_text(), "dirty local source\n")
+
+    def test_initial_pack_requires_reachability_without_alternates(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryFile() as output:
+            root = Path(directory)
+            source, other = root / "source", root / "other"
+            for checkout in (source, other):
+                subprocess.run(["git", "init", "-q", checkout], check=True)
+                subprocess.run(
+                    ["git", "-C", checkout, "-c", "user.name=test", "-c", "user.email=t@t",
+                     "commit", "--allow-empty", "-qm", checkout.name], check=True,
+                )
+            subprocess.run(["git", "-C", source, "remote", "add", "origin", REPO[1]], check=True)
+            base = subprocess.check_output(["git", "-C", other, "rev-parse", "HEAD"], text=True).strip()
+            (source / ".git/objects/info/alternates").write_text(str(other / ".git/objects") + "\n")
+            subprocess.run(["git", "-C", source, "update-ref", "refs/heads/alternate-only", base], check=True)
+            with self.assertRaisesRegex(AiLinkError, "source history"):
+                base_import.build_initial_pack(source, (*REPO[:2], base), output)
+            self.assertEqual(output.tell(), 0)
+
+    def test_pack_limit_accounts_for_the_resolved_delta(self):
+        from fleet_marshal import host_git
+        import random
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            original = random.Random(27).randbytes(65536)
+            tracked = repo / "tracked"
+            for index, data in enumerate((original, original[:-8] + b"updated!")):
+                tracked.write_bytes(data)
+                subprocess.run(["git", "-C", repo, "add", "tracked"], check=True)
+                subprocess.run(["git", "-C", repo, "-c", "user.name=test", "-c", "user.email=t@t",
+                                "commit", "-qm", f"version {index}"], check=True)
+            pack = subprocess.check_output(
+                ["git", "-C", repo, "pack-objects", "--stdout", "--revs", "--window=10", "--depth=5"],
+                input=b"HEAD\n",
+            )
+            with patch.object(host_git, "MAX_INFLATED_PACK_BYTES", len(original) * 3 // 2):
+                with self.assertRaisesRegex(host_git.BasePackLimit, "resolved byte bound"):
+                    host_git.check_pack_limits(io.BytesIO(pack), 20)
+            stream = io.BytesIO(pack)
+            host_git.check_pack_limits(stream, 20)
+            self.assertEqual(stream.tell(), 0)
+
+    def test_initial_pack_rejects_bad_digest_and_oversize(self):
+        with tempfile.TemporaryFile() as output:
+            pack_digest = digest(b"PACK")
+            for size, expected, data in (
+                (4, pack_digest, b"FAIL"),
+                (4, pack_digest, b"PACK!"),
+                (base_import.MAX_IMPORT_BYTES + 1, pack_digest, b""),
+            ):
+                with self.subTest(size=size, data=data), self.assertRaises(AiLinkError):
+                    base_import.receive_initial_pack(io.BytesIO(data), output, size, expected)
+
+    def test_failed_pair_install_reports_cause_before_rollback_and_both_errors_over_ssh(self):
+        transfer = Enrollment(HOST, PORT, SIGNER, TRANSPORT, NAME, RELEASE, agent="claude")
+        stderr = io.StringIO()
+
+        def failed_rollback():
+            self.assertEqual(stderr.getvalue(), "Fleet Marshal: clone failed\n")
+            raise subprocess.CalledProcessError(1, ["find", "stage"])
+
+        with patch.object(closed_node_agent.pair, "pair_lock"), \
+                patch.object(closed_node_agent, "trusted_directory"), \
+                patch.object(closed_node_agent.pair, "check_parent"), \
+                patch.object(closed_node_agent.pair, "PairReceipt") as receipt, \
+                patch.object(closed_node_agent, "_install", side_effect=OSError("clone\nfailed")), \
+                patch.object(os, "geteuid", return_value=0), patch.object(os.path, "lexists", return_value=False), \
+                tempfile.TemporaryDirectory() as tmp, \
+                patch.object(closed_node_agent.pair, "COMMAND", Path(tmp) / "command"), \
+                patch.object(sys, "stderr", stderr):
+            receipt.return_value.uninstall.side_effect = failed_rollback
+            with self.assertRaises(InstallError) as caught:
+                closed_node_agent.install_closed_pair(transfer, provision=object(), repo=REPO)
+
+        self.assertIn("clone failed. Rollback failed: Command", str(caught.exception))
+        # Exercise the generated bootstrap's actual exception handler.
+        program = linux_python_args(NAME, HOST, PORT, RELEASE, "a"*64, "b"*64, PIN, REPO)[3]
+        guard = program[program.rindex("\ntry:\n"):]
+        with patch.object(sys, "stderr", stderr), self.assertRaises(SystemExit) as exit_code:
+            exec(guard, {"sys": sys, "_bootstrap": Mock(side_effect=caught.exception)})
+        self.assertEqual(exit_code.exception.code, 78)
+        wire = stderr.getvalue() + "ssh warning\n" * 8
+        self.assertEqual(node_add.diagnostic(wire.encode()), f"Fleet Marshal: {caught.exception}")
 
     def test_bootstrap_installer_can_use_the_hosts_git_config_and_protocols(self):
         for tree, package in (("ai-link", "ai_link"), ("marshal", "fleet_marshal")):
@@ -121,8 +284,9 @@ class NamedProtocolTests(unittest.TestCase):
                 raw = enrollment_bytes(HOST, PORT, SIGNER, TRANSPORT, node_name=NAME, release_sha=commit)
                 expected = receipt_bytes(HOST, PORT, HOST_KEY, node_name=NAME,
                                          release_sha=commit, enrollment_sha=digest(raw))
-                program = shlex.split(bootstrap_command(
-                    NAME, HOST, PORT, commit, digest(archive), digest(raw), PIN, REPO))
+                payload = b"fixture project pack" if tree == "marshal" else b""
+                options = {"source_pack": (len(payload), digest(payload))} if payload else {}
+                program = linux_python_args(NAME, HOST, PORT, commit, digest(archive), digest(raw), PIN, REPO, **options)
                 # Run the generated isolated reader with the old transaction's
                 # sealed bytes. Substitute only the privileged node operations.
                 receipt_path = root / "receipt"
@@ -140,21 +304,49 @@ def run(command, **kwargs):
     assert "GIT_CONFIG_NOSYSTEM" not in kwargs["env"] and "GIT_ALLOW_PROTOCOL" not in kwargs["env"]
     assert pathlib.Path(command[0]).is_file()
     assert command[1:3] == ["install", "node"]
+    if PAYLOAD:
+        assert command[-1] == "--source-pack-stdin"
+        assert kwargs["stdin"].read() == PAYLOAD
     COMMANDS.write_text(command[command.index("--enrollment-sha256") + 1])
     return subprocess.CompletedProcess(command, 0)
 subprocess.run = run
 os.geteuid = lambda: 0
 """
-                program[7] = (f"from pathlib import Path\nCOMMANDS=Path({str(commands)!r})\n"
-                              f"ENTRY='ops/{tree}/bin/marshal'\n" + harness + program[7]
+                program[3] = (f"from pathlib import Path\nCOMMANDS=Path({str(commands)!r})\n"
+                              f"ENTRY='ops/{tree}/bin/marshal'\nPAYLOAD={payload!r}\n" + harness + program[3]
                               .replace('dir="/var/tmp"', f'dir={str(root)!r}')
                               .replace('"/etc/ssh/ssh_host_ed25519_key.pub"', repr(str(host_path)))
                               .replace('"/var/lib/marshal-install/node-receipt.json"', repr(str(receipt_path))))
-                result = subprocess.run([sys.executable, *program[4:]], input=request_payload(archive, raw),
+                result = subprocess.run([sys.executable, *program], input=request_payload(archive, raw) + payload,
                                         capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
                 self.assertEqual(commands.read_text(), digest(raw))
+                if tree == "marshal":
+                    claude_signer = SIGNER.replace(b"office ", b"office-claude ")
+                    old_enrollment = enrollment_bytes(
+                        HOST, PORT, claude_signer, TRANSPORT, node_name=NAME, release_sha=RELEASE, agent="claude")
+                    remove = linux_python_args(
+                        NAME, HOST, PORT, commit, digest(archive), digest(old_enrollment), PIN, REPO,
+                        agent="claude", abandon=True)
+                    remove[3] = """
+import importlib, os, types
+os.geteuid = lambda: 0
+original_import = importlib.import_module
+def remove_pair(*, enrollment):
+    assert enrollment.node_name == 'office' and enrollment.release_sha == 'a' * 40
+    return 'removed'
+def load(name):
+    if name.endswith('.claude_pair_transaction'):
+        return types.SimpleNamespace(uninstall=remove_pair)
+    return original_import(name)
+importlib.import_module = load
+""" + remove[3].replace('dir="/var/tmp"', f'dir={str(root)!r}').replace(
+                        '"/etc/ssh/ssh_host_ed25519_key.pub"', repr(str(host_path)))
+                    result = subprocess.run([sys.executable, *remove], input=request_payload(archive, old_enrollment),
+                                            capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, b"removed\n")
 
     def test_lost_receipt_recovers_from_matching_install_marker(self):
         module = load_installer()
@@ -189,6 +381,7 @@ os.geteuid = lambda: 0
             module.put_file(marker, module.json_bytes(marker_doc))
             installer = module.Installer(Mock(), state_dir)
             with patch.object(sys, "path", [str(module.HERE), *sys.path]), \
+                    patch("fleet_marshal.linux_node_sweep.install_timer"), \
                     patch.multiple(module, HERE=here, RELEASE=source, ETC=etc, HOST_KEY=host_key), \
                     patch.multiple(installer, release_commit=Mock(return_value=RELEASE), account=Mock(),
                                    clone=Mock(), script=Mock(), call=Mock(), handoff=Mock()):

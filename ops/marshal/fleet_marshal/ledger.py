@@ -8,7 +8,7 @@ Properties preserved from the MVP and extended here:
 * reads verify the entire chain, the sequence numbers, the event schemas and
   the state machine before returning anything;
 * writes take a cross-process `flock`, re-verify, append with `O_APPEND` and
-  `fsync`, and never rewrite an earlier byte;
+  `fsync`, and replace verified segments atomically during retention;
 * a duplicate idempotency key is a no-op, so a crashed executor can resume.
 """
 
@@ -17,15 +17,20 @@ from __future__ import annotations
 import datetime as dt
 import fcntl
 import json
+import logging
 import os
 import stat
+import tempfile
+import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Iterator
 
 from .errors import AiLinkError, ConflictError
+from .compaction import RETAINED, SEGMENT_EVENTS
 from .delegation import overlapping_implementations, remote_quota_full
 from .events import EVENT_SPECS
+from .retention import retention_enabled
 from .state import TaskState, project
 from .util import (
     EVENT_ID_RE,
@@ -59,6 +64,12 @@ RECORD_FIELDS = {
 
 MAX_RECORD_BYTES = 2 * 1024 * 1024
 MAX_LEDGER_BYTES = 256 * 1024 * 1024
+
+
+def record_limit(event: str) -> int:
+    # The signed original fits an ordinary line. The retained envelope adds
+    # identity fields and a bounded reference to its historical context.
+    return MAX_RECORD_BYTES + 4096 if event == RETAINED else MAX_RECORD_BYTES
 
 
 def default_state_dir() -> Path:
@@ -228,12 +239,13 @@ class Transaction:
         """Append one event. Returns None when the key was already applied."""
         if not self.exclusive:
             raise AiLinkError("append requires an exclusive ledger transaction")
+        if event in SEGMENT_EVENTS:
+            raise AiLinkError("only retention can create segment records")
         if event not in EVENT_SPECS:
             raise AiLinkError(f"unknown event: {event}")
         if not TASK_ID_RE.fullmatch(task_id):
             raise AiLinkError(f"invalid task id: {task_id}")
-        if not TOKEN_RE.fullmatch(idempotency_key):
-            raise AiLinkError("idempotency key must match " + TOKEN_RE.pattern)
+        validate_idempotency_key(idempotency_key)
         if self.has_key(task_id, idempotency_key):
             return None
         if event in ("task_claimed", "task_reclaimed"):
@@ -284,6 +296,15 @@ class Transaction:
             # a fresh projection, so an illegal transition never reaches the file
             # and never half-mutates the live projection.
             trial = project(self.records + [record])
+            from .node_execution_profiles import admission_grant, check_prepared_profile
+
+            if event == "task_prepared":
+                check_prepared_profile(payload["packet"])
+            # A grant names one immutable packet. Its first legal queue event
+            # is its consumption record under the same ledger lock.
+            current = self.states.get(task_id)
+            if admission_grant(event, current) and current.enqueued_at is not None:
+                raise ConflictError("packet approval was already consumed")
             self.ledger.write_record(record)
             self.records.append(record)
             self._previous = record["record_sha256"]
@@ -292,7 +313,12 @@ class Transaction:
             return record
 
 
-def validate_record_shape(unsigned: dict[str, Any]) -> None:
+def validate_idempotency_key(key: Any) -> None:
+    if not isinstance(key, str) or not TOKEN_RE.fullmatch(key):
+        raise AiLinkError("idempotency key must match " + TOKEN_RE.pattern)
+
+
+def validate_record_shape(unsigned: dict[str, Any], *, historical: bool = False) -> None:
     check_keys(unsigned, "record", RECORD_FIELDS)
     if unsigned["schema_version"] != SCHEMA_VERSION:
         raise AiLinkError(f"record schema_version must be {SCHEMA_VERSION}")
@@ -307,10 +333,12 @@ def validate_record_shape(unsigned: dict[str, Any]) -> None:
     parse_iso(unsigned["recorded_at"], "record.recorded_at")
     if not isinstance(unsigned["task_id"], str) or not TASK_ID_RE.fullmatch(unsigned["task_id"]):
         raise AiLinkError("record task_id is malformed")
-    if not isinstance(unsigned["idempotency_key"], str) or not TOKEN_RE.fullmatch(
-        unsigned["idempotency_key"]
-    ):
+    # Old control writers accepted arbitrary strings. Preserve these signed
+    # identities during replay while applying the current grammar on append.
+    if not isinstance(unsigned["idempotency_key"], str):
         raise AiLinkError("record idempotency_key is malformed")
+    if not historical:
+        validate_idempotency_key(unsigned["idempotency_key"])
     if not isinstance(unsigned["previous_record_sha256"], str):
         raise AiLinkError("record previous_record_sha256 is malformed")
     payload = unsigned["payload"]
@@ -319,16 +347,28 @@ def validate_record_shape(unsigned: dict[str, Any]) -> None:
     spec.validate(payload)
 
 
+def segment_start(record: dict[str, Any]) -> int:
+    """The first segment starts at one. Later segments advance past the old head."""
+    if record.get("event") != "ledger_checkpoint":
+        return 1
+    payload = record.get("payload")
+    old_seq = payload.get("old_seq") if isinstance(payload, dict) else None
+    if type(old_seq) is not int or old_seq < 1:
+        raise AiLinkError("invalid ledger checkpoint sequence")
+    return old_seq + 1
+
+
 class Ledger:
     def __init__(self, store: Store) -> None:
         self.store = store
+        self._next_capacity_check = 0.0
         #: Set by whoever constructs the contour (`Engine`, or the control
         #: service for the broker deployment). `None` means no inventory
         #: generation is installed and placement is the legacy lane table.
         self.claim_authority: Any | None = None
 
     @contextmanager
-    def transaction(self, exclusive: bool = False) -> Iterator[Transaction]:
+    def _lock(self, exclusive: bool) -> Iterator[None]:
         path = self.store.lock
         descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
@@ -337,13 +377,41 @@ class Ledger:
             # Fence: if the lock file was swapped while we waited, a second
             # writer holds a lock on the old inode and both would proceed.
             self.store.assert_same_inode(descriptor, path)
-            records, states = self.load()
-            yield Transaction(self, records, states, exclusive)
+            yield
         finally:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
                 os.close(descriptor)
+
+    @contextmanager
+    def transaction(self, exclusive: bool = False) -> Iterator[Transaction]:
+        if exclusive:
+            # Compaction acquires its own locks and may replace the segment.
+            # Always load a fresh projection under the append lock afterwards.
+            self._compact_if_needed()
+        with self._lock(exclusive):
+            records, states = self.load()
+            yield Transaction(self, records, states, exclusive)
+
+    def _compact_if_needed(self) -> None:
+        now = time.monotonic()
+        if now < self._next_capacity_check:
+            return
+        try:
+            size = self.store.ledger.lstat().st_size
+        except FileNotFoundError:
+            return
+        if size < MAX_LEDGER_BYTES * 9 // 10:
+            return
+        # Leave room for more than ten maximum-sized events. If no task
+        # qualifies for retention, don't rebuild a large segment on every write.
+        self._next_capacity_check = now + 3600
+        if retention_enabled():
+            try:
+                self.compact(execute=True, scheduled=True)
+            except (AiLinkError, OSError) as error:
+                logging.getLogger(__name__).warning("early ledger compaction failed: %s", error)
 
     def read_verified(self) -> list[dict[str, Any]]:
         """Full verification: chain, record shapes *and* the state machine."""
@@ -356,13 +424,13 @@ class Ledger:
         can reseal a whole file. Replaying the transition table is what catches a
         removed approval, a replayed event or an impossible order.
         """
-        records = self._read_chain()
+        records = self._verify_chain(self._read_bytes())
         return records, project(records)
 
-    def _read_chain(self) -> list[dict[str, Any]]:
+    def _read_bytes(self, *, allow_partial_tail: bool = False) -> bytes:
         ledger = self.store.ledger
         if not ledger.exists():
-            return []
+            return b""
         if ledger.is_symlink() or not ledger.is_file():
             raise AiLinkError("ledger must be a regular non-symlink file")
         info = ledger.stat()
@@ -370,26 +438,29 @@ class Ledger:
             raise AiLinkError("ledger permissions must be 0600")
         self.store.assert_owned(ledger, info)
         self.store.assert_single_link(ledger, info)
-        if info.st_size > MAX_LEDGER_BYTES:
+        if info.st_size > MAX_LEDGER_BYTES + (MAX_RECORD_BYTES if allow_partial_tail else 0):
             raise AiLinkError("ledger exceeds the supported size")
         try:
-            data = ledger.read_bytes()
+            return ledger.read_bytes()
         except OSError as error:
             raise AiLinkError(f"cannot read ledger: {error}") from error
+
+    def _verify_chain(self, data: bytes) -> list[dict[str, Any]]:
         if data and not data.endswith(b"\n"):
             raise AiLinkError("malformed ledger: truncated final record")
 
         records: list[dict[str, Any]] = []
         previous = ZERO_HASH
-        for number, raw in enumerate(data.splitlines(), 1):
-            records.append(self._verify_line(raw, number, previous))
+        for raw in data.splitlines():
+            expected = records[-1]["seq"] + 1 if records else None
+            records.append(self._verify_line(raw, expected, previous))
             previous = records[-1]["record_sha256"]
         return records
 
-    def _verify_line(self, raw: bytes, number: int, previous: str) -> dict[str, Any]:
+    def _verify_line(self, raw: bytes, number: int | None, previous: str) -> dict[str, Any]:
         if not raw:
             raise AiLinkError(f"malformed ledger: empty record at line {number}")
-        if len(raw) > MAX_RECORD_BYTES:
+        if len(raw) > record_limit(RETAINED):
             raise AiLinkError(f"malformed ledger: record at line {number} is too large")
         try:
             record = json.loads(raw.decode("utf-8"))
@@ -397,6 +468,12 @@ class Ledger:
             raise AiLinkError(f"malformed ledger at line {number}: {error}") from error
         if not isinstance(record, dict):
             raise AiLinkError(f"malformed ledger: line {number} is not an object")
+        if len(raw) > record_limit(record.get("event")):
+            raise AiLinkError("malformed ledger: oversized record")
+        if number is None:
+            number = segment_start(record)
+        elif record.get("event") == "ledger_checkpoint":
+            raise AiLinkError("ledger checkpoint must start the segment")
         if record.get("schema_version") == LEGACY_SCHEMA_VERSION:
             raise AiLinkError(
                 f"line {number} uses the retired schema_version 1 ledger; "
@@ -405,14 +482,14 @@ class Ledger:
         if "record_sha256" not in record:
             raise AiLinkError(f"unsigned ledger record at line {number}")
         unsigned = {key: value for key, value in record.items() if key != "record_sha256"}
-        if record["previous_record_sha256"] != previous:
+        if record.get("previous_record_sha256") != previous:
             raise AiLinkError(f"tampered ledger chain at line {number}")
         if record["record_sha256"] != hash_object(unsigned):
             raise AiLinkError(f"tampered ledger record at line {number}")
-        if record["seq"] != number:
+        if record.get("seq") != number:
             raise AiLinkError(f"ledger sequence gap at line {number}")
         try:
-            validate_record_shape(unsigned)
+            validate_record_shape(unsigned, historical=True)
         except AiLinkError as error:
             raise AiLinkError(f"invalid ledger record at line {number}: {error}") from error
         return record
@@ -427,6 +504,10 @@ class Ledger:
             0o600,
         )
         try:
+            # The caller holds the exclusive ledger lock. Count the exact
+            # UTF-8 bytes and delimiter, including earlier appends in this txn.
+            if os.fstat(descriptor).st_size + len(payload) > MAX_LEDGER_BYTES:
+                raise AiLinkError("append would exceed the supported size of the ledger; compact first")
             os.fchmod(descriptor, 0o600)
             written = 0
             while written < len(payload):
@@ -438,12 +519,156 @@ class Ledger:
         finally:
             os.close(descriptor)
 
+    def recover_truncated_tail(self) -> Path:
+        """Explicit operator repair. Return the saved bytes' path for inspection.
+
+        Only an unterminated last line can be detached. Even a torn legacy
+        append that crossed the size limit must leave a fully replayable prefix.
+        """
+        with self._lock(exclusive=True):
+            path = self.store.ledger
+            original = path.lstat() if path.exists() else None
+            data = self._read_bytes(allow_partial_tail=True)
+            boundary = data.rfind(b"\n") + 1
+            if boundary == len(data):
+                raise AiLinkError("ledger has no truncated final record")
+            if boundary > MAX_LEDGER_BYTES or len(data) - boundary > MAX_RECORD_BYTES:
+                raise AiLinkError("ledger prefix or truncated tail exceeds the supported size")
+            project(self._verify_chain(data[:boundary]))
+            fd, name = tempfile.mkstemp(dir=self.store.root, prefix="ledger-tail-")
+            backup = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as output:
+                    output.write(data[boundary:])
+                    output.flush()
+                    os.fsync(output.fileno())
+                self._sync_directory()
+            except BaseException:
+                backup.unlink(missing_ok=True)
+                raise
+            with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), "r+b") as source:
+                current = os.fstat(source.fileno())
+                self.store.assert_same_inode(source.fileno(), path)
+                self.store.assert_single_link(path, current)
+                if (original is None or not os.path.samestat(original, current)
+                        or original.st_mtime_ns != current.st_mtime_ns or current.st_size != len(data)):
+                    raise ConflictError("ledger changed during recovery")
+                source.truncate(boundary)
+                os.fsync(source.fileno())
+            return backup
+
+    def _sync_directory(self) -> None:
+        directory = os.open(self.store.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def compact(self, *, execute: bool = False, scheduled: bool = False,
+                now: dt.datetime | None = None) -> dict[str, Any]:
+        """Build and fsync a replacement before taking the append lock."""
+        from .compaction import CHECKPOINT, TailReplay, build_segment
+        from .util import CONTROL_PROJECTION_VERSION
+
+        path = self.store.ledger
+        if not retention_enabled():
+            size = path.stat().st_size if path.exists() else 0
+            return {"enabled": False, "executed": False, "compacted_tasks": 0,
+                    "compacted_records": 0, "bytes_before": size, "bytes_after": size}
+        with self._lock(exclusive=False):
+            snapshot = self._read_bytes()
+            source_info = path.stat() if snapshot else None
+        # Keep the exact last JSON line so publication can authenticate the
+        # append boundary without rereading the verified prefix.
+        anchor = snapshot[snapshot.rfind(b"\n", 0, -1) + 1:]
+        size = len(snapshot)
+        original = self._verify_chain(snapshot)
+        del snapshot
+
+        if scheduled and (not original or original[0]["event"] != CHECKPOINT
+                          or original[0]["payload"].get("format_version") != CONTROL_PROJECTION_VERSION):
+            return {"enabled": True, "executed": False, "reason": "manual_first_compaction_required",
+                    "compacted_tasks": 0, "compacted_records": 0, "bytes_before": size, "bytes_after": size}
+        replay = TailReplay() if execute else None
+        records, stats = build_segment(original, project(original), now or utcnow(), tail_replay=replay)
+        stats.update(enabled=True, executed=False, bytes_before=size)
+        if not stats["compacted_tasks"]:
+            return {**stats, "bytes_after": size}
+        if stats["bytes_after"] > MAX_LEDGER_BYTES:
+            raise AiLinkError("compacted ledger exceeds the supported size")
+        if not execute:
+            return stats
+
+        fd, staged = tempfile.mkstemp(dir=self.store.root, prefix=".ledger-compaction-")
+        try:
+            with os.fdopen(fd, "wb") as output:
+                self._write_segment(output, records)
+                if not retention_enabled():
+                    return {**stats, "enabled": False, "bytes_after": size}
+                with self._lock(exclusive=True):
+                    current_size = self._stage_compaction_tail(
+                        output, source_info, anchor, original[-1], records, replay
+                    )
+                    stats.update(bytes_before=current_size, bytes_after=output.tell())
+                    if not retention_enabled():
+                        return {**stats, "enabled": False, "bytes_after": current_size}
+                    os.replace(staged, path)
+                    self._sync_directory()
+        finally:
+            Path(staged).unlink(missing_ok=True)
+        return {**stats, "executed": True}
+
+    @staticmethod
+    def _write_segment(output, records):
+        for record in records:
+            line = canonical_json(record) + b"\n"
+            if len(line) > record_limit(record["event"]):
+                raise AiLinkError("compacted record exceeds the maximum ledger record size")
+            output.write(line)
+        if output.tell() > MAX_LEDGER_BYTES:
+            raise AiLinkError("compacted ledger exceeds the supported size")
+        output.flush()
+        os.fsync(output.fileno())
+
+    def _stage_compaction_tail(self, output, source_info, anchor, old_head, staged_records, replay):
+        """Under the append lock, authenticate the suffix and reseal the private file."""
+        path = self.store.ledger
+        size = source_info.st_size
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as ledger:
+            info = os.fstat(ledger.fileno())
+            self.store.assert_owned(path, info)
+            self.store.assert_single_link(path, info)
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or not os.path.samestat(source_info, info) or info.st_size < size):
+                raise AiLinkError("ledger head changed during compaction; retry")
+            if info.st_size > MAX_LEDGER_BYTES:
+                raise AiLinkError("ledger exceeds the supported size")
+            ledger.seek(size - len(anchor))
+            if ledger.read(len(anchor)) != anchor:
+                raise AiLinkError("ledger head changed during compaction; retry")
+            if info.st_size > size:
+                replacement = replay.reseal(self._verified_tail(ledger, old_head), staged_records)
+                output.seek(0)
+                output.truncate()
+                self._write_segment(output, replacement)
+            return info.st_size
+
+    def _verified_tail(self, ledger, previous):
+        limit = record_limit(RETAINED) + 1
+        while raw := ledger.readline(limit + 1):
+            if len(raw) > limit:
+                raise AiLinkError("malformed ledger: oversized record")
+            if not raw.endswith(b"\n"):
+                raise AiLinkError("malformed ledger: truncated final record")
+            previous = self._verify_line(raw[:-1], previous["seq"] + 1, previous["record_sha256"])
+            yield previous
+
     def digest(self) -> dict[str, Any]:
-        records = self.read_verified()
+        records, states = self.load()
         return {
             "records": len(records),
             "head_sha256": records[-1]["record_sha256"] if records else ZERO_HASH,
-            "tasks": len({record["task_id"] for record in records}),
+            "tasks": len(states),
         }
 
 

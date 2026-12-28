@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fleet_marshal.events import LANE_NAME_RE
+from fleet_marshal.investigator import ASTRA_INVESTIGATE, LEGACY_MODELS, MODEL_ID, dynamic_models_enabled, model_family
 from fleet_marshal.lanes import lane_target
-from fleet_marshal.util import NAME_RE, SOURCE_AGENTS, TARGET_AGENTS
+from fleet_marshal.util import NAME_RE, READ_ONLY_MODES, SOURCE_AGENTS, TARGET_AGENTS, WRITE_MODES
 
 
 TERMINAL = {"completed", "failed", "cancelled"}
@@ -62,6 +63,13 @@ def approval_route_error(task: dict[str, Any]) -> str | None:
             "The task's routing details are invalid. Approval is unavailable.",
             "В данных маршрута задачи ошибка. Одобрение недоступно.",
         )
+    if task.get("mode") == "dot" and not (
+        isinstance(task.get("dot_message"), str) and task["dot_message"].strip()
+    ):
+        return tr(
+            "The message to Dot is missing. Approval is unavailable.",
+            "Текст сообщения Dot недоступен. Одобрение недоступно.",
+        )
     return None
 
 
@@ -76,7 +84,7 @@ def needs_decision(task: dict[str, Any]) -> bool:
     status = str(task.get("status") or "")
     if status == "awaiting_approval":
         return True
-    return status == "prepared" and not task.get("run_authorization")
+    return status == "prepared" and task.get("mode") != "dot" and not task.get("run_authorization")
 
 _GROK = re.compile(r"grok", re.IGNORECASE)
 
@@ -99,6 +107,8 @@ def display_title(task: dict[str, Any]) -> str:
 
 
 def executor_label(task: dict[str, Any]) -> str:
+    if task.get("mode") == "dot":
+        return "Dot"
     provider, host = target_identity(task) or (task.get("actual_provider"), "")
     lane = lane_name(task.get("lane"))
     recorded_target = lane_target(lane) if lane else None
@@ -107,8 +117,23 @@ def executor_label(task: dict[str, Any]) -> str:
     elif provider == "codex":
         receipt = (task.get("target_preflight") or {}).get("receipt") or {}
         model = task.get("model") or receipt.get("model")
-        name = {"gpt-6.2-astra": "Astra 6.2", "gpt-6.2-sol": "Sol 6.2", "gpt-6-astra": "Astra", "gpt-5.6-sol": "Sol 5.6", "gpt-6-sol": "Sol 6", "gpt-6-luna": "Luna 6", "gpt-6.1-sol": "Sol 6.1", "gpt-6.1-terra": "Terra 6.1",
-                "gpt-5.6-terra": "Terra", "gpt-5.6-luna": "Luna"}.get(model, "Codex")
+        known_id = isinstance(model, str) and MODEL_ID.fullmatch(model)
+        family = model_family(model) if known_id else None
+        if not dynamic_models_enabled():
+            name = {
+                "gpt-6.3-astra": "Astra 6.3", "gpt-6.2-astra": "Astra 6.2", "gpt-6-astra": "Astra",
+                "gpt-6.2-sol": "Sol 6.2", "gpt-6.1-sol": "Sol 6.1", "gpt-6-sol": "Sol 6",
+                "gpt-5.6-sol": "Sol 5.6", "gpt-6.1-terra": "Terra 6.1", "gpt-5.6-terra": "Terra",
+                "gpt-6-luna": "Luna 6", "gpt-5.6-luna": "Luna",
+            }.get(model, "Codex") if known_id else "Codex"
+        elif family:
+            version = model.split("-", 2)[1]
+            # Keep the original unversioned Astra label on historical cards.
+            name = family.capitalize()
+            if model != LEGACY_MODELS[ASTRA_INVESTIGATE]:
+                name += f" {version}"
+        else:
+            name = model if known_id else "Codex"
     elif provider == "worker" or (recorded_target and recorded_target[0] == "worker"):
         return tr("checks", "проверки")
     else:
@@ -220,30 +245,38 @@ def elapsed_phrase(start: str | None) -> str | None:
 
 
 def scope_line(task: dict[str, Any]) -> str:
-    scope = [str(item) for item in (task.get("scope") or []) if str(item).strip()]
-    if scope:
-        return ", ".join(scope[:8])
-    mode = str(task.get("mode") or "")
-    if mode in {"review", "ask"}:
-        return tr("read-only", "только чтение")
-    return tr("no writes", "без записи")
+    paths = [inline_text(str(path)) for path in task.get("scope") or []]
+    if task.get("mode") in WRITE_MODES:
+        access = tr("Can modify", "Может изменять")
+        if not paths:
+            return tr("Can modify the whole repository", "Может изменять весь репозиторий")
+    elif task.get("mode") in READ_ONLY_MODES:
+        access = tr("Read-only", "Только чтение")
+    elif task.get("mode") == "build":
+        access = tr("Build command", "Команда сборки")
+    else:
+        access = tr("Scope", "Область задачи")
+    if not paths:
+        return access
+    return f"{access} ({len(paths)})" + "".join(f"\n• {path}" for path in paths)
+
+
+def matches_filter(item: dict[str, Any], category: str) -> bool:
+    status = item.get("status")
+    capacity = item.get("execution_phase") == "waiting_capacity"
+    if category == "decision":
+        return needs_decision(item) or status == "waiting" or bool(open_questions(item))
+    if category == "working":
+        return status in WORKING and not capacity
+    if category == "queued":
+        return status == "queued" or capacity
+    return category == "done" and status in TERMINAL
 
 
 def counts(tasks: list[dict[str, Any]]) -> dict[str, int]:
     items = visible_tasks(tasks)
-    return {
-        "decision": sum(
-            1
-            for item in items
-            if needs_decision(item)
-            or item.get("status") == "waiting"
-            or open_questions(item)
-        ),
-        "working": sum(1 for item in items if item.get("status") in WORKING
-                       and item.get("execution_phase") != "waiting_capacity"),
-        "queued": sum(1 for item in items if item.get("status") == "queued"
-                      or item.get("execution_phase") == "waiting_capacity"),
-    }
+    return {category: sum(matches_filter(item, category) for item in items)
+            for category in ("decision", "working", "queued")}
 
 
 def home_text(tasks: list[dict[str, Any]]) -> str:
@@ -339,11 +372,18 @@ def card_text(task: dict[str, Any], *, ahead: int = 0) -> str:
 def approval_text(task: dict[str, Any]) -> str:
     if error := approval_route_error(task):
         return error
+    if task.get("mode") == "dot":
+        category = inline_text(str(task.get("dot_category") or "—"))
+        return tr(
+            "Send this message to Dot?\nCategory: {category}\n\n{body}\n\n────────",
+            "Отправить это сообщение Dot?\nКатегория: {category}\n\n{body}\n\n────────",
+            category=category, body=task["dot_message"],
+        )
     return tr(
-        "⚠️ Start this task?\n\n{title}\nProject: {repo}\nExecutor: {executor}\nCan modify: {scope}",
-        "⚠️ Запустить задачу?\n\n{title}\nПроект: {repo}\nИсполнитель: {executor}\nМожет изменять: {scope}",
+        "⚠️ Start this task?\n\n{title}\nProject: {repo}\nExecutor: {executor}\n{scope}",
+        "⚠️ Запустить задачу?\n\n{title}\nПроект: {repo}\nИсполнитель: {executor}\n{scope}",
         title=inline_text(display_title(task)), repo=inline_text(str(task.get("repo") or "—")),
-        executor=executor_label(task), scope=inline_text(scope_line(task)),
+        executor=executor_label(task), scope=scope_line(task),
     )
 
 
@@ -382,13 +422,12 @@ def failure_text(task: dict[str, Any]) -> str:
 
 def details_text(task: dict[str, Any]) -> str:
     task_id = str(task.get("task_id") or "")
-    short_id = task_id.removeprefix("task-")[:8]
     commit = str(task.get("base_sha") or "")[:7]
     packet = str(task.get("packet_sha256") or "")[:8]
     return tr(
-        "ID: {id}…\nCommit: {commit}…\nLane: {lane}\nAttempt: {attempt} of {max_attempts}\nPacket: {packet}…",
-        "ID: {id}…\nCommit: {commit}…\nПолоса: {lane}\nПопытка: {attempt} из {max_attempts}\nПакет: {packet}…",
-        id=short_id, commit=commit or "—", lane=lane_name(task.get("lane")) or "—", attempt=task.get("attempt") or 0,
+        "ID: {id}\nCommit: {commit}…\nLane: {lane}\nAttempt: {attempt} of {max_attempts}\nPacket: {packet}…",
+        "ID: {id}\nCommit: {commit}…\nПолоса: {lane}\nПопытка: {attempt} из {max_attempts}\nПакет: {packet}…",
+        id=task_id, commit=commit or "—", lane=lane_name(task.get("lane")) or "—", attempt=task.get("attempt") or 0,
         max_attempts=task.get("max_attempts") or "?", packet=packet,
     )
 

@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import struct
@@ -227,6 +228,16 @@ class InstallTests(unittest.TestCase):
                             installer.prerequisites("node")
                 self.assertFalse(self.state_dir.exists())
 
+    def test_a_new_directory_gets_its_mode_under_the_enrollment_umask(self):
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        target = self.root / "etc" / "capabilities"
+        self.install.protect_dir(target, 0o755)
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (target.parent, target)], [0o755, 0o755])
+        private = self.root / "private"
+        self.install.protect_dir(private, 0o700)
+        self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
+
     def test_named_node_preflight_checks_auth_and_repo_as_executor_before_install_writes(self):
         install = self.install
         artifact = self.root / "enrollment.tar"
@@ -242,7 +253,7 @@ class InstallTests(unittest.TestCase):
 
         for failure, hint, expected in (
             ("auth", "Authorize Codex", ["version", "catalog", "auth"]),
-            ("repo", f"Grant {user} read access", ["version", "catalog", "auth", "repo"]),
+            ("repo", "Empty node checkout", ["version", "catalog", "auth"]),
         ):
             with self.subTest(failure=failure):
                 checks = []
@@ -253,9 +264,6 @@ class InstallTests(unittest.TestCase):
                         check, stdout = "version", b"codex-cli 0.149.0\n"
                     elif argv == [*under_executor, "/usr/local/bin/codex", "login", "status"]:
                         check, stdout = "auth", b"Logged in\n"
-                    elif argv == [*under_executor, "timeout", "--kill-after=5s", "20s", "git",
-                                  "ls-remote", "--", REMOTE, "HEAD"]:
-                        check, stdout = "repo", b""
                     else:
                         self.assertEqual(argv[3:5], [str(self.root / "ai-link-codex-catalog"), "verify"])
                         check, stdout = "catalog", b""
@@ -277,6 +285,31 @@ class InstallTests(unittest.TestCase):
                 lock.assert_not_called()
                 self.assertFalse(self.state_dir.exists())
 
+    def test_install_cli_prepares_executor_before_auth_and_can_retry(self):
+        install = self.install
+        profile = {"executor_user": "ai-link-codex", "home": str(self.root / "ai-link-codex")}
+        (self.root / "linux-node-install.example.json").write_bytes(install.json_bytes(profile))
+        installer = install.Installer(Mock(), self.state_dir)
+        enrollment = SimpleNamespace(node_name="edge", install_cli=True)
+        steps = []
+
+        def call_cli(command, remedy, **kwargs):
+            steps.append(command[-1])
+            if command[-2:] == ["login", "status"] and steps.count("status") == 1:
+                raise install.InstallError(remedy, 78)
+            return b"codex-cli 0.153.0"
+
+        with (patch.object(install, "HERE", self.root),
+              patch.object(installer, "worker_source", return_value=self.root),
+              patch.object(installer, "account", side_effect=lambda *a, **kw: steps.append("account")),
+              patch.object(installer, "call", side_effect=call_cli),
+              patch.object(installer, "require_checkout_source"),
+              patch("fleet_marshal.codex_onboarding.ensure_cli", side_effect=lambda: steps.append("install"))):
+            with self.assertRaisesRegex(install.InstallError, "marshal node codex-login edge"):
+                installer.named_node_prerequisites(install.parse_repo(REPO), enrollment)
+            installer.named_node_prerequisites(install.parse_repo(REPO), enrollment)
+        self.assertEqual(steps, ["account", "install", "--version", "gpt-5.6-sol", "status"] * 2)
+
     def test_enrollment_contains_checksummed_public_files_and_round_trips(self):
         raw = self.install.enrollment_bytes(HOST, PORT, SIGNERS, TRANSPORT)
         self.assertEqual(self.install.read_enrollment(raw), (HOST, PORT, SIGNERS, TRANSPORT))
@@ -297,6 +330,32 @@ class InstallTests(unittest.TestCase):
             "port": PORT,
             "sha256": {name: hashlib.sha256(item).hexdigest() for name, item in payloads.items()},
         })
+
+    def test_node_installer_writes_test_stand_declaration_with_readable_mode(self):
+        install = self.install
+        signer = b"ai-link-control:edge " + KEY + b"\n"
+        raw = install.enrollment_bytes(HOST, PORT, signer, KEY + b"\n", node_name="edge", release_sha=SHA,
+                                       min_mem_available_mib=256)
+        self.state_dir.mkdir(mode=0o700)
+        self.state_dir.chmod(0o700)  # independent of the runner umask
+        etc = self.root / "etc"
+        host_key = self.root / "host.pub"
+        host_key.write_bytes(KEY + b"\n")
+        declaration = etc / "node-execution-capabilities/edge.codex.resources.json"
+        installer = install.Installer(Mock(), self.state_dir)
+        args = SimpleNamespace(repo=install.parse_repo(REPO))
+        with (patch("fleet_marshal.linux_node_sweep.install_timer") as install_timer,
+              patch.multiple(install, ETC=etc, HOST_KEY=host_key, node_resources_path=Mock(return_value=declaration)),
+              patch.multiple(installer, release_commit=Mock(return_value=SHA),
+                             worker_source=Mock(return_value=self.root), check_named_node_marker=Mock(),
+                             account=Mock(), clone=Mock(), call=Mock()), redirect_stdout(io.StringIO())):
+            state = install.State(self.state_dir)
+            state.save(node_installed=True)
+            installer.node(args, state, raw)
+            installer.node(args, state, raw)
+        self.assertEqual([invocation.args[0] for invocation in install_timer.call_args_list], ["codex", "codex"])
+        self.assertEqual(json.loads(declaration.read_bytes()), {"min_mem_available_mib": 256})
+        self.assertEqual(stat.S_IMODE(declaration.stat().st_mode), 0o644)
 
     def test_enrollment_rejects_tampering_and_unexpected_paths(self):
         raw = self.install.enrollment_bytes(HOST, PORT, SIGNERS, TRANSPORT)

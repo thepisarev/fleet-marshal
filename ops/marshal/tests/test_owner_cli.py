@@ -1054,6 +1054,13 @@ class OwnerBuildEndToEndTests(GitRepoCase):
         self.assertNotIn("execution_profile", state.packet)
         self.assertIn(dispatcher_lane, output)
 
+    def test_scoped_review_can_discuss_patch_without_an_embedded_diff(self) -> None:
+        self.submit_alias("codex", "Проверь обработку patch в парсере.", ["--scope", "ops/marshal"])
+        signed = decode_request(self.transport.frames[0], OWNER_E2E_KEY)
+        draft = json.loads(signed.body)["draft"]
+        self.assertEqual(draft["execution_profile"], "sol62-investigate-v1")
+        self.assertEqual(draft["scope"], ["ops/marshal"])
+
     def test_nondefault_profile_survives_the_signed_owner_boundary(self) -> None:
         output = self.submit_alias(
             "codex",

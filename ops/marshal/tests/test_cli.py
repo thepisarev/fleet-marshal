@@ -18,7 +18,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from fleet_marshal import cli
 from fleet_marshal.cli import build_executor
@@ -30,7 +30,7 @@ from fleet_marshal.prompts import build_review_packet
 from fleet_marshal.scheduler import RUNNER_STATUS_FRESH_SECONDS
 from fleet_marshal.util import hash_object, now_iso
 
-from .harness import BASE_SHA, GitRepoCase, PACKAGE_ROOT, TempCase
+from .harness import configure_owner_checkout, BASE_SHA, GitRepoCase, PACKAGE_ROOT, TempCase
 
 
 class StuckAndImplementCliTests(TempCase):
@@ -74,6 +74,11 @@ class StuckAndImplementCliTests(TempCase):
         wait, = cli.stuck_entries([waiting], [], now=now, agent=True, all_mine=True)
         self.assertTrue(wait["needs_owner"])
         self.assertNotIn("--all-mine", wait["command"])
+        waiting["questions"][0]["kind"] = "expansion_request"
+        wait, = cli.stuck_entries([waiting], [], now=now, agent=True, all_mine=True)
+        self.assertIn("только новой задачей", wait["reason"])
+        self.assertEqual(shlex.split(wait["command"])[:3], ["alink", "delegate", "codex"])
+        self.assertIn("--scope", wait["command"])
 
     def test_alink_and_marshal_stuck_read_the_same_ledger(self):
         started = cli.dt.datetime.now(cli.dt.timezone.utc) - cli.dt.timedelta(hours=3)
@@ -91,6 +96,37 @@ class StuckAndImplementCliTests(TempCase):
                                    capture_output=True, text=True, check=True)
             self.assertIn(f"marshal cancel {task.task_id}", human.stdout)
 
+    def test_owner_stuck_lists_preserved_work_from_cleanup_pages(self):
+        task_id = "task-00000000-0000-4000-8000-000000000002"
+        first = {"task_id": "task-00000000-0000-4000-8000-000000000001",
+                 "terminal_cleanup": {"state": "blocked", "terminal_status": "failed",
+                                      "detail": "corrupt attempt identity"}}
+        blocked = {
+            "task_id": task_id,
+            "terminal_cleanup": {
+                "state": "blocked",
+                "terminal_status": "failed",
+                "detail": ("terminal cleanup unavailable (exit 69): refusing to clean up "
+                           "preserved Codex work; owner salvage is required"),
+            },
+        }
+        config = SimpleNamespace(owner=object(), agent=None)
+        owner = object()
+        with patch.object(cli, "load_config", return_value=config), \
+             patch.object(cli, "build_owner_client", return_value=owner), \
+             patch.object(cli, "_owner_json", side_effect=[
+                 [], {"lanes": []}, {"tasks": [first], "next_after": first["task_id"]},
+                 {"tasks": [blocked], "next_after": None},
+             ]) as rpc, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.command_stuck(SimpleNamespace(json=True)), 0)
+        self.assertEqual(rpc.call_args_list[-2:], [
+            call(owner, "cleanup_blocked", {}), call(owner, "cleanup_blocked", {"after": first["task_id"]}),
+        ])
+        entry, = json.loads(output.getvalue())
+        self.assertEqual(entry["id"], task_id)
+        self.assertEqual(entry["command"], f"ai-link salvage {task_id}")
+        self.assertIn("через семь дней после завершения задачи", entry["reason"])
+
     def test_healthy_claim_and_run_never_offer_cancellation(self):
         now = cli.dt.datetime(2026, 12, 3, tzinfo=cli.dt.timezone.utc)
         live = {"task_id": "task-live", "lane": MAC_CODEX,
@@ -105,11 +141,29 @@ class StuckAndImplementCliTests(TempCase):
         self.assertIn("Аренда до", entry["reason"])
         self.assertIn("Занят слот", entry["reason"])
 
+    def test_agent_stuck_explains_active_cooldown_and_admission_refusal(self):
+        now = cli.dt.datetime(2026, 12, 3, tzinfo=cli.dt.timezone.utc)
+        queued = {"task_id": "task-cooldown", "status": "queued", "lane": MAC_CODEX,
+                  "deferrals": [{"detail": "provider unavailable", "lane": MAC_CODEX,
+                                 "cooldown_until": "2026-12-03T00:15:00Z"}]}
+        refused = {"task_id": "task-refused", "status": "refused",
+                   "refusal": "source checkout unavailable"}
+        cooled, blocked = cli.stuck_entries([queued, refused], [], now=now,
+                                             agent=True, all_mine=False, human=True)
+        self.assertIn("provider unavailable", cooled["reason"])
+        self.assertIn("2026-12-03T00:15:00Z", cooled["reason"])
+        self.assertIn("source checkout unavailable", blocked["reason"])
+        self.assertEqual(blocked["command"], "marshal agent-status task-refused")
+        self.assertEqual(cli.stuck_entries([queued, refused], [], now=now,
+                                           agent=False, all_mine=False), [])
+
     def test_shared_readme_documents_the_stuck_recovery_commands(self):
-        readme = (PACKAGE_ROOT / "README.md").read_text()
-        section = readme.split("### Если задача зависла", 1)[1].split("###", 1)[0]
-        for term in ("alink stuck", "marshal stuck", "ТЕКСТ ОТВЕТА", "--all-mine",
-                     "нужен владелец", "question_ttl"):
+        readme = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
+        heading = "\n### If a task stalls\n"
+        self.assertIn(heading, readme)
+        section = readme.split(heading, 1)[1].split("\n### ", 1)[0]
+        for term in ("alink stuck", "marshal stuck", "answer placeholder", "--all-mine",
+                     "the owner is required", "question_ttl"):
             self.assertIn(term, section)
 
 
@@ -159,8 +213,25 @@ class PreflightDelayVisibilityTests(unittest.TestCase):
                 'state': 'blocked', 'detail': 'owner salvage is required'})
         text = cli._describe_remote(task)
         self.assertIn('awaiting rescue; automatic deletion disabled; retained 9 days', text)
+        # describe() is a replay contract on the center: the salvage hint lives in /cleanup and refusals.
+        self.assertNotIn('marshal salvage', text)
         task['terminal_cleanup']['state'] = 'pending'
         self.assertNotIn('awaiting rescue', cli._describe_remote(task))
+
+    def test_disposable_preserved_work_keeps_replay_description(self):
+        cleanup = {
+            "state": "blocked",
+            "detail": ("terminal cleanup unavailable (exit 69): refusing to clean up "
+                       "preserved Codex work; owner salvage is required"),
+        }
+        task = dict(task_id="task-rescue", status="failed", mode="implement", repo="demo",
+                    lane=MAC_CODEX, terminal_cleanup=cleanup)
+        state = SimpleNamespace(**task, summary=lambda: task, requested_lane=MAC_CODEX, deferrals=[],
+                                target_preflight_defer_detail=None, open_questions=lambda: [], result=None,
+                                failure=None)
+        expected = "  awaiting rescue; automatic deletion disabled"
+        self.assertEqual(cli.describe(state).splitlines()[-1], expected)
+        self.assertEqual(cli._describe_remote(task).splitlines()[-1], expected)
 
     def test_cpu_wait_is_visible_after_session_binding(self):
         task = dict(task_id='task-cpu', status='running', lane=MAC_CODEX, mode='review',
@@ -391,10 +462,12 @@ class SubmitCliTests(GitRepoCase):
         self.assertIn("awaiting_approval", result.stdout)
 
     def test_submit_returns_an_id_and_the_approval_command(self):
+        witness = configure_owner_checkout(self.checkout, self.root / "owner-hooks")
         result = self.submit()
         self.assertIn("awaiting_approval", result.stdout)
         self.assertIn("marshal approve", result.stdout)
         self.assertIn(COORDINATOR_CLAUDE, result.stdout)
+        self.assertFalse(witness.exists())
 
     def test_submit_json_is_stable(self):
         payload = json.loads(self.submit("--json").stdout)
@@ -604,6 +677,15 @@ class LifecycleCliTests(GitRepoCase):
         self.assertEqual(
             runner["authority"]["diagnostic"], "production-broker-required"
         )
+
+    def test_runner_status_authority_only_answers_without_the_queue(self):
+        # The deploy health gate asks only this; the full status projected the
+        # whole ledger and took 80-120 s on a busy center.
+        result = self.run_cli("runner", "status", "--authority-only", "--json")
+        payload = json.loads(result.stdout)
+        self.assertEqual(set(payload), {"authority"})
+        self.assertFalse(payload["authority"]["available"])
+        self.assertEqual(result.returncode, 1)
 
     def test_runner_status_marks_stale_scheduler_telemetry_and_disables_redrive(self):
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -1163,6 +1245,80 @@ class StateDirectoryTests(GitRepoCase):
         (self.state_dir / "ledger.jsonl").symlink_to(outside)
         result = self.run_cli("verify")
         self.assertNotEqual(result.returncode, 0)
+
+
+class AgentCliContractTests(unittest.TestCase):
+    def test_agent_submit_warns_and_discards_legacy_policy_options(self):
+        parser = cli.build_parser()
+        for option, value in (
+            ("--lane", MAC_CODEX), ("--memory", "clean"), ("--provider-policy", "wait"),
+            ("--fallback-lane", MAC_CODEX), ("--max-attempts", "1"), ("--actor", "codex"),
+        ):
+            with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()) as errors:
+                argv = ["agent-submit", "--mode", "review", "--target-agent", "codex",
+                        "--prompt", "Review the parser."]
+                self.assertEqual(parser.parse_args(argv + [option, value]), parser.parse_args(argv))
+                self.assertIn("ignored", errors.getvalue())
+                self.assertIn(option, errors.getvalue())
+
+    def test_agent_get_pages_only_selected_stream_and_pins_generation(self):
+        for part in ("final", "stdout", "stderr"):
+            with self.subTest(part=part), patch.object(cli, "_agent_client") as build, \
+                    patch.object(cli, "_agent_capability", return_value=None), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                client = build.return_value
+                client.server_bound = True
+                client.call.side_effect = [
+                    dict(task_id="task-demo", offset=offset, done=done,
+                         result={"result_id": "result-1", part: text})
+                    for offset, done, text in [(0, False, "итог"), (4, True, "!")]
+                ]
+                self.assertEqual(cli.main(["agent-get", "task-demo", "--part", part]), 0)
+                self.assertEqual(output.getvalue(), "итог!")
+                first = dict(task_id="task-demo", part=part, offset=0)
+                self.assertEqual(client.call.call_args_list, [
+                    call("family_result", first, capability=None),
+                    call("family_result", dict(first, offset=4, result_id="result-1"), capability=None),
+                ])
+
+    def test_agent_get_json_keeps_all_streams_even_with_text_selector(self):
+        with patch.object(cli, "_agent_client") as build, \
+                patch.object(cli, "_agent_capability", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            client = build.return_value
+            client.server_bound = True
+            streams = {"stdout": "out", "stderr": "err", "final": "done"}
+            client.call.side_effect = [
+                dict(task_id="task-demo", offset=0, done=True, result={"result_id": "result-1", part: text})
+                for part, text in streams.items()
+            ]
+            self.assertEqual(cli.main(["agent-get", "task-demo", "--part", "final", "--json"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["result"], dict(streams, result_id="result-1"))
+
+    def test_agent_get_rejects_changed_generation_before_printing(self):
+        with patch.object(cli, "_agent_client") as build, \
+                patch.object(cli, "_agent_capability", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            client = build.return_value
+            client.server_bound = True
+            client.call.return_value = dict(task_id="task-demo", offset=0, done=True,
+                                            result={"result_id": "result-2", "final": "wrong"})
+            with self.assertRaisesRegex(AiLinkError, "saved generation"):
+                cli.main(["agent-get", "task-demo", "--part", "final", "--result-id", "result-1"])
+            self.assertEqual(output.getvalue(), "")
+
+    def test_agent_artifacts_shows_result_id_and_preserves_json(self):
+        item = {"path": "report.txt", "bytes": 7, "sha256": "a" * 64}
+        for artifacts in ([], [item]):
+            manifest = dict(task_id="task-demo", result_id="result-1", artifacts=artifacts)
+            with self.subTest(artifacts=artifacts), patch.object(cli, "_agent_family_call", return_value=manifest):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cli.main(["agent-artifacts", "task-demo"]), 0)
+                self.assertEqual(output.getvalue().splitlines()[0], "result_id: result-1")
+                self.assertIn("report.txt" if artifacts else "no artifacts", output.getvalue())
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cli.main(["agent-artifacts", "task-demo", "--json"]), 0)
+                self.assertEqual(json.loads(output.getvalue()), manifest)
 
 
 class SubmitAdmissionLatencyTests(unittest.TestCase):

@@ -5,8 +5,7 @@ Recording `SO_PEERCRED` is provenance, not authorization: a log that says
 that let it approve things. Authorization is this module, applied inside the
 broker's transaction, before an event is chained.
 
-Three externally assignable writing roles, one private service role, and one
-role that cannot write at all:
+The following roles govern event writes:
 
 ``owner``
     The human. Approves, answers, cancels, retries. Nothing else in the system
@@ -29,6 +28,9 @@ role that cannot write at all:
     endpoint identity or a signed task capability. It is deliberately not
     assignable in the raw role map.
 
+``retention``
+    The center publishes verified checkpoint segments under this private role.
+
 ``observer``
     Reads. Appends nothing.
 
@@ -45,6 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .compaction import RETENTION_ROLE, SEGMENT_EVENTS
 from .errors import AiLinkError, ForbiddenError
 
 
@@ -81,6 +84,9 @@ OWNER_ONLY = frozenset(
 RUNNER_ONLY = frozenset(
     {
         "task_claimed",
+        "dot_sent",
+        "dot_wait_observed",
+        "dot_lookup_finished",
         "task_reclaimed",
         "execution_started",
         "lease_renewed",
@@ -111,6 +117,7 @@ RUNNER_ONLY = frozenset(
         "task_cancel_reconciled",
         "terminal_cleanup_requested",
         "terminal_cleanup_deferred",
+        "terminal_cleanup_salvaged",
         "terminal_cleanup_completed",
         "remote_terminal_transfer_pending",
         "task_preauthorized_queued",
@@ -133,6 +140,9 @@ FAMILY_EVENTS = frozenset(
 
 def _allowlist() -> dict[str, frozenset[str]]:
     table: dict[str, frozenset[str]] = {}
+    # Only the center writes segment records, as part of a verified replacement.
+    for event in SEGMENT_EVENTS:
+        table[event] = frozenset({RETENTION_ROLE})
     for event in OWNER_ONLY:
         table[event] = frozenset({"owner"})
     for event in RUNNER_ONLY:
@@ -164,10 +174,13 @@ def _allowlist() -> dict[str, frozenset[str]]:
     table["task_requeued"] = frozenset({"owner", "runner"})
     # Owner cleanup-retry reopens blocked terminal cleanup, not task execution.
     table["terminal_cleanup_requested"] = frozenset({"owner", "runner"})
+    table["dot_policy_queued"] = frozenset({FAMILY_AUTHORITY})
+    table["dot_approval_expired"] = frozenset({"runner", FAMILY_AUTHORITY, "owner"})
+    table["dot_lookup_requested"] = frozenset({"owner", FAMILY_AUTHORITY})
     table["result_accepted"] = frozenset({"owner", FAMILY_AUTHORITY})
     # Moving an already prepared proposal to the human approval gate is not an
     # approval. The runner does this only after recording target evidence.
-    table["approval_requested"] = frozenset({"owner", "agent", "runner"})
+    table["approval_requested"] = frozenset({"owner", "agent", "runner", FAMILY_AUTHORITY})
     return table
 
 
@@ -175,7 +188,7 @@ def _allowlist() -> dict[str, frozenset[str]]:
 EVENT_ROLES: dict[str, frozenset[str]] = _allowlist()
 
 
-def authorize(role: str, event: str) -> None:
+def authorize(role: str, event: str, idempotency_key: str = "") -> None:
     """Refuse before the event is chained. Unknown is refused, never allowed."""
     if role == UNRESTRICTED:
         # No role map: this build has no separation of duties at all. Enforcing
@@ -183,11 +196,13 @@ def authorize(role: str, event: str) -> None:
         # refusing its own single-process flow while the actual boundary (a
         # service with an installed map) still did not exist.
         return
-    if role == FAMILY_AUTHORITY:
+    if event == "terminal_cleanup_requested" and idempotency_key.startswith("salvage:") and role != "owner":
+        raise ForbiddenError("only the owner may authorize salvage")
+    if role in (FAMILY_AUTHORITY, RETENTION_ROLE):
         allowed = EVENT_ROLES.get(event, frozenset())
         if role not in allowed:
             raise ForbiddenError(
-                f"internal family authority may not append {event}"
+                f"internal role {role} may not append {event}"
             )
         return
     if role not in ROLES:

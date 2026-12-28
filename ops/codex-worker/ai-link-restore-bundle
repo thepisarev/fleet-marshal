@@ -45,22 +45,17 @@ def fail(message: str, code: int = 65) -> "None":
 
 
 def git(worktree: Path, *args: str) -> subprocess.CompletedProcess:
-    environment = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", str(Path.home())),
-        "LANG": "C",
-        "LC_ALL": "C",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_ALLOW_PROTOCOL": "none",
-    }
-    return subprocess.run(  # noqa: S603 - argv list, shell=False
-        ["git", "-C", str(worktree), *args],
+    # The endpoint binds both package fields to its installed release.
+    root = Path(os.environ.get("AI_LINK_PACKAGE_ROOT", "/usr/local/lib/ai-link"))
+    package = os.environ.get("AI_LINK_PACKAGE_NAME", "fleet_marshal")
+    helper = root / package / "host_git.py"
+    alternate = os.environ.get("AI_LINK_EXPECTED_ALTERNATES")
+    binding = ["--expected-alternates", alternate] if alternate else []
+    return subprocess.run(
+        ["/usr/bin/python3", "-I", str(helper), *binding, str(worktree), *args],
         capture_output=True,
         text=True,
         shell=False,
-        env=environment,
         timeout=120,
         check=False,
     )
@@ -122,6 +117,8 @@ def main(argv: list[str]) -> int:
             69,
         )
     status = git(worktree, "status", "--porcelain=v1")
+    if status.returncode:
+        fail(f"cannot inspect the worktree: {status.stderr.strip()}", 69)
     if status.stdout.strip():
         fail("the task worktree is not clean; refusing to apply on top of other changes", 69)
 
@@ -134,15 +131,12 @@ def main(argv: list[str]) -> int:
 
     applied = {"patch_bytes": len(patch), "untracked": []}
     if patch:
-        with tempfile.NamedTemporaryFile(suffix=".patch", delete=False) as handle:
+        with tempfile.NamedTemporaryFile(suffix=".patch") as handle:
             handle.write(patch)
-            patch_path = handle.name
-        try:
-            result = git(worktree, "apply", "--whitespace=nowarn", patch_path)
+            handle.flush()
+            result = git(worktree, "apply", "--whitespace=nowarn", handle.name)
             if result.returncode != 0:
                 fail(f"the patch did not apply cleanly: {result.stderr.strip()[:800]}", 70)
-        finally:
-            os.unlink(patch_path)
 
     untracked = bundle.get("untracked") or []
     if not isinstance(untracked, list) or len(untracked) > MAX_UNTRACKED_FILES:
@@ -162,10 +156,13 @@ def main(argv: list[str]) -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(descriptor, data)
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+            with os.fdopen(descriptor, "wb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+        except BaseException:
+            target.unlink()
+            raise
         applied["untracked"].append({"path": entry["path"], "bytes": len(data)})
 
     # The worktree is now dirty on purpose: it holds the work in progress the

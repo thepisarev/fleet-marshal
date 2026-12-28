@@ -1,0 +1,1574 @@
+#!/usr/bin/python3 -I
+"""Launch one Claude process with the already verified node profile.
+
+Bootstrap passes listening TCP sockets from the private network namespace to
+the supervisor. The supervisor serves the CLI's HTTPS CONNECT allowlist and,
+when configured, a separate command proxy with the command domain allowlist.
+Test stands serve a scripted Messages API on the CLI listener instead.
+"""
+import argparse
+import asyncio
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import pwd
+import re
+import runpy
+import select
+import socket
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve()
+SETTINGS = HERE.with_name("ai-link-claude-settings.json")
+CREDENTIAL = Path("/etc/ai-link/claude-credentials")
+LOGIN = ".claude/.credentials.json"
+AUTH = {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"}
+TOOLS = {"Read", "Write", "Edit", "Bash", "Glob", "Grep", "WebFetch", "WebSearch"}
+SPECIAL = {"MCP", "hooks", "plugins", "subagents"}
+HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+LIMITS = {"memory_mib": 1536, "tasks": 64, "cpu_percent": 100, "time_seconds": 2700}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def root_file(path, private=False, limit=65536):
+    # All configured paths are beneath root-administered directories.
+    for parent in path.parents:
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "unsafe administrator directory")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd) as f:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_size <= limit
+                and not info.st_mode & (0o037 if private else 0o022), "unsafe administrator file")
+        if private and info.st_mode & 0o040:
+            require(info.st_gid == os.getgid(), "unexpected credential group")
+        return json.load(f)
+
+
+def fake_api_enabled(shared):
+    try:
+        endpoint = root_file(HERE.with_name("ai-link-claude-linux-task.json"))
+    except FileNotFoundError:
+        return False
+    node = endpoint.get("host_id", "")
+    require(endpoint.get("provider") == "claude" and isinstance(node, str)
+            and re.fullmatch(r"[a-z][a-z0-9-]{0,56}", node), "invalid Claude endpoint identity")
+    path = Path("/etc/ai-link/node-execution-capabilities") / f"{node}.claude.resources.json"
+    try:
+        declaration = root_file(path)
+    except FileNotFoundError:
+        return False
+    require(isinstance(declaration, dict), "invalid Claude resource declaration")
+    enabled = declaration.get("fake_api", False)
+    if enabled is False:
+        return False
+    floor = declaration.get("min_mem_available_mib")
+    require(enabled is True and type(floor) is int and floor >= 256 and not shared,
+            "fake Claude API requires a dedicated test stand with a declared memory floor")
+    return True
+
+
+def check_fake_api_profile(p):
+    # Commands may have open network to exercise a full profile; the CLI talks only to the stub.
+    require(p["outer"] == "bwrap-strict" and p["inner"] == "strict"
+            and p["credentials"] == "masked" and p["command_network"] in ("none", "full")
+            and p["cli_network"] == "provider-api", "fake Claude API requires strict network isolation")
+
+
+def validate(p):
+    require(isinstance(p, dict) and set(p) == {
+        "outer", "inner", "read_only_binds", "read_write_binds", "inner_domains",
+        "inner_writable_paths", "command_network", "cli_network", "tools_allow", "tools_deny",
+        "credentials", "permission_mode", "limits"}, "incomplete or unknown profile")
+    require(p["outer"] in ("none", "bwrap-strict", "bwrap-relaxed"), "unknown outer isolation")
+    require(p["inner"] in ("off", "strict", "relaxed"), "unknown command isolation")
+    require(p["permission_mode"] in ("acceptEdits", "default", "dontAsk", "bypassPermissions"),
+            "unsupported Claude permission mode")
+    require(p["credentials"] in ("masked", "visible"), "unknown credential visibility")
+    require(set(p["limits"]) == LIMITS.keys() and all(
+        type(p["limits"][k]) is int and 0 < p["limits"][k] <= v for k, v in LIMITS.items()),
+        "limits exceed executor budget")
+    for key in ("read_only_binds", "read_write_binds", "inner_writable_paths"):
+        for name in p[key]:
+            path = Path(name)
+            require(path.is_absolute() and ".." not in path.parts and str(path) == name,
+                    "non-canonical profile path")
+    require(not set(p["read_only_binds"]) & set(p["read_write_binds"]), "conflicting relaxed binds")
+    require(p["outer"] == "bwrap-relaxed" or not (p["read_only_binds"] or p["read_write_binds"]),
+            "binds require relaxed outer")
+    for name in p["read_only_binds"] + p["read_write_binds"]:
+        path = Path(name)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        require(path != home and path not in home.parents and home not in path.parents,
+                "relaxed bind exposes the executor home or private state")
+        for parent in path.parents:
+            info = parent.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                    "relaxed bind has a mutable ancestor")
+        require(path.parts[1:2] not in [("run",), ("proc",), ("sys",), ("dev",), ("etc",),
+                ("usr",), ("tmp",), ("home",), ("root",), ("lib",), ("lib64",), ("bin",),
+                ("workspace",)] and path != Path("/") and path.resolve(strict=True) == path
+                and (path.is_dir() or path.is_file()), "unsafe relaxed bind")
+    require(p["inner"] == "relaxed" or not (p["inner_writable_paths"] or p["inner_domains"]),
+            "extra command paths/domains require relaxed inner")
+    require(set(p["tools_allow"]) <= TOOLS and set(p["tools_deny"]) <= TOOLS | SPECIAL
+            and not set(p["tools_allow"]) & set(p["tools_deny"]), "unsupported Claude tool policy")
+    for key, normal in (("command_network", "none"), ("cli_network", "provider-api")):
+        net = p[key]
+        require(net in (normal, "full") or
+                isinstance(net, list) and all(HOST.fullmatch(name) for name in net),
+                "unsupported network profile")
+    if p["outer"] != "none":
+        writable = [Path(name) for name in ("/workspace", "/tmp", *p["read_write_binds"])]
+        for path in map(Path, p["inner_writable_paths"]):
+            require(any(path == root or root in path.parents for root in writable),
+                    "command write path exceeds outer writable mounts")
+    require(all(HOST.fullmatch(h) for h in p["inner_domains"]), "invalid command domain")
+    if p["inner_domains"]:
+        require(isinstance(p["command_network"], list) and
+                set(p["inner_domains"]) == set(p["command_network"]), "conflicting command domains")
+    if p["inner"] == "off":
+        require(p["credentials"] == "visible" and p["command_network"] == "full"
+                and p["cli_network"] == "full", "inner off requires visible credentials and full networks")
+    elif p["command_network"] == "full":
+        # The inner sandbox admits hosts outside its list only in bypassPermissions;
+        # its filesystem limits and the permission deny rules still apply there.
+        require(p["permission_mode"] == "bypassPermissions",
+                "full command networking in the inner sandbox requires bypassPermissions")
+    if p["outer"] == "none":
+        require(p["cli_network"] == "full", "outer none cannot restrict CLI egress")
+
+
+def check_setup_peer(peer, child_pid):
+    # Other attempts share the service UID. Only the bootstrap in this child's
+    # process tree may receive the credential, even if a setup path leaks.
+    pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(uid == os.getuid(), "unexpected bootstrap UID")
+    while pid > 1 and pid != child_pid:
+        parent = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]
+        pid = int(parent)
+    require(pid == child_pid, "unexpected bootstrap process")
+
+
+SHARED = Path("/etc/ai-link/claude-share-login.json")
+PINNED_CLI = Path("/usr/local/bin/claude")
+SERVICE = "ai-link-claude"
+SESSION_VIEW = HERE.with_name("ai-link-claude-session-view")
+
+
+def shared_account():
+    try:
+        record = root_file(SHARED)
+    except FileNotFoundError:
+        return None
+    account = pwd.getpwnam(record["user"])
+    require(record == {"user": account.pw_name, "uid": account.pw_uid, "home": account.pw_dir}
+            and account.pw_uid != 0 and account.pw_uid != pwd.getpwnam(SERVICE).pw_uid,
+            "shared login account identity changed")
+    return account
+
+
+def check_shared_profile(p):
+    # A shared-login executor may run with open network and without prompts;
+    # the sign-in stays hidden from tools and commands (masked, inner sandbox on)
+    # and the outer sandbox stays on so the shared HOME is only exposed through the view.
+    validate(p)
+    require(p["outer"] != "none" and p["inner"] != "off" and p["credentials"] == "masked",
+            "share-login requires both sandboxes and masked credentials")
+
+
+def grant_attempt_access(tree, account, locks):
+    # Leave all sibling attempts and the service's own login private. POSIX
+    # default ACLs let the service collect new CLI-owned Git objects and refs.
+    service = pwd.getpwuid(os.getuid())
+    home = Path(service.pw_dir)
+    if home in tree.parents:
+        for parent in tree.parents:
+            if parent == home:
+                break
+            # Keep private_state_dirs from clearing the traverse ACL during launch.
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            locks.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            subprocess.run(["/usr/bin/setfacl", "-m", f"u:{account.pw_uid}:--x", parent], check=True)
+    grant_tree_acl(tree, service.pw_uid, account.pw_uid, defaults=True)
+
+
+def mount_id(fd):
+    # st_dev does not distinguish bind mounts on the same filesystem.
+    info = Path(f"/proc/self/fdinfo/{fd}").read_bytes()
+    match = re.search(rb"^mnt_id:\s*(\d+)$", info, re.MULTILINE)
+    require(match, "cannot identify shared workspace mount")
+    return match[1]
+
+
+def grant_tree_acl(tree, owner, recipient, *, defaults=False, dir_fd=None):
+    # Pin each inode before changing its ACL. On return the login UID grants
+    # access even to private files whose creation mode masked the default ACL.
+    access = f"u:{recipient}:rwX" if defaults else f"u:{recipient}:r--"
+    directory_rule = f"u:{recipient}:rwx"
+    if defaults:
+        directory_rule += f",d:u:{recipient}:rwx,d:u:{owner}:rwx"
+
+    def apply(rule, fds):
+        subprocess.run(["/usr/bin/setfacl", "-m", rule, *[f"/proc/self/fd/{fd}" for fd in fds]],
+                       pass_fds=tuple(fds), check=True)
+
+    def failed(error):
+        raise error
+
+    root_mount = mount_id(dir_fd) if dir_fd is not None else None
+    for _, _, names, parent in os.fwalk(tree, dir_fd=dir_fd, onerror=failed):
+        here = mount_id(parent)
+        if root_mount is None:
+            root_mount = here
+        require(here == root_mount, "mount transition in shared workspace")
+        if os.fstat(parent).st_uid == owner:
+            apply(directory_rule, [parent])
+        for start in range(0, len(names), 64):
+            with contextlib.ExitStack() as batch:
+                files = []
+                for name in names[start:start + 64]:
+                    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+                    batch.callback(os.close, fd)
+                    info = os.fstat(fd)
+                    if stat.S_ISREG(info.st_mode) and info.st_uid == owner:
+                        require(mount_id(fd) == root_mount, "mount transition in shared workspace")
+                        require(info.st_nlink == 1, "hard-linked file in shared workspace")
+                        files.append(fd)
+                if files:
+                    apply(access, files)
+
+
+# The service may have to hold both trees on the root filesystem. Keep the
+# host-side handoff bounded independently of the task's chosen profile.
+RETURN_BYTES = 512 * 1024 * 1024
+RETURN_ENTRIES = 50_000
+RETURN_DEPTH = 64
+RETURN_SECONDS = 120
+RETURN_FREE_BYTES = 64 * 1024 * 1024
+RETURN_FREE_INODES = 256
+RETURN_CHUNK = 1024 * 1024
+
+
+def check_return_active(owner_fd, deadline):
+    if owner_fd is not None and select.select((owner_fd,), (), (), 0)[0]:
+        raise InterruptedError("attempt cancelled during workspace return")
+    require(time.monotonic() < deadline, "workspace return deadline exceeded")
+
+
+def require_return_space(destination, size, entries):
+    space = os.statvfs(destination)
+    require(space.f_bavail * space.f_frsize >= size + RETURN_FREE_BYTES,
+            "insufficient disk space for workspace return")
+    # Some filesystems have no fixed inode pool and report zero total.
+    require(not space.f_files or space.f_favail >= entries + RETURN_FREE_INODES,
+            "insufficient free inodes for workspace return")
+
+
+# Claude's inner sandbox creates these as empty mount targets so that a tool
+# cannot create them. They stay in the task tree after the CLI exits; host Git
+# then refuses the tree (a ".git/commondir" holding "." reads as a redirect).
+SANDBOX_STUBS = (
+    ".env", ".env.local", ".env.development", ".env.development.local", ".env.production",
+    ".env.production.local", ".env.test", ".env.test.local", ".gitmodules", ".npmrc", ".yarnrc",
+    ".yarnrc.yml", "bunfig.toml", "package.json", "package-lock.json", "pnpm-lock.yaml",
+    "yarn.lock", "node_modules", ".git/commondir", ".git/config.worktree", ".git/modules",
+    ".git/worktrees", ".git/branches", ".git/remotes", ".git/glab-cli", ".git/NOTES_MERGE_WORKTREE",
+    ".git/objects/info/alternates", ".git/info/.claude-sandbox-noreplace",
+)
+
+
+def present_stub_paths(tree):
+    return {name for name in SANDBOX_STUBS if os.path.lexists(Path(tree, name))}
+
+
+def remove_sandbox_stubs(tree, present_before):
+    """Remove only stubs the run created: empty files, empty directories, a "." commondir.
+
+    Anything else at these paths is left for the host Git and scope checks to judge.
+    """
+    for name in SANDBOX_STUBS:
+        if name in present_before:
+            continue
+        path = Path(tree, name)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            with contextlib.suppress(OSError):
+                path.rmdir()  # fails unless empty
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (
+                info.st_size == 0 or (name == ".git/commondir" and path.read_bytes() == b".")):
+            path.unlink()
+
+
+def copy_returned_tree(source, destination, owners, root_mount, owner_fd=None, deadline=None):
+    # Preflight and copy both inspect pinned inodes. Charge the second pass
+    # independently since a shared UID can still hold writable descriptors.
+    if deadline is None:
+        deadline = time.monotonic() + RETURN_SECONDS
+    block = os.statvfs(destination).f_frsize
+
+    def copy_file(pinned, target, info):
+        with os.fdopen(os.open(pinned, os.O_RDONLY), "rb") as src, target.open("xb") as dst:
+            remaining = info.st_size
+            while remaining:
+                check_return_active(owner_fd, deadline)
+                length = min(remaining, RETURN_CHUNK)
+                require_return_space(destination, length, 0)
+                chunk = src.read(length)
+                require(chunk, "shared file shortened during handoff")
+                dst.write(chunk)
+                remaining -= len(chunk)
+        # Preserve the author's execute bit and discard the ACL mask.
+        target.chmod(stat.S_IMODE(info.st_mode) & 0o700)
+
+    def scan(copy):
+        data = entries = allocation = 0
+
+        def visit(directory, target_dir, depth):
+            nonlocal data, entries, allocation
+            initial = os.fstat(directory)
+            with os.scandir(directory) as listing:
+                for entry in listing:
+                    check_return_active(owner_fd, deadline)
+                    entries += 1
+                    require(entries <= RETURN_ENTRIES, "workspace return entry limit exceeded")
+                    require(depth <= RETURN_DEPTH, "workspace return depth limit exceeded")
+                    fd = os.open(entry.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+                    try:
+                        info = os.fstat(fd)
+                        require(mount_id(fd) == root_mount, "mount transition in shared workspace")
+                        require(info.st_uid in owners, "unexpected owner in shared workspace")
+                        is_dir = stat.S_ISDIR(info.st_mode)
+                        is_link = stat.S_ISLNK(info.st_mode)
+                        if not (is_dir or is_link):
+                            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                                    "special or hard-linked file in shared workspace")
+                        size = 0 if is_dir else info.st_size
+                        data += size
+                        require(data <= RETURN_BYTES, "workspace return byte limit exceeded")
+                        # Round each payload separately and allow a metadata block per entry.
+                        cost = ((size + block - 1) // block + 1) * block
+                        allocation += cost
+                        target = target_dir / entry.name
+                        pinned = f"/proc/self/fd/{fd}"
+                        if copy:
+                            require_return_space(destination, cost, 1)
+                        if is_dir:
+                            if copy:
+                                target.mkdir(mode=0o700)
+                            child = os.open(pinned, os.O_RDONLY | os.O_DIRECTORY)
+                            try:
+                                visit(child, target, depth + 1)
+                            finally:
+                                os.close(child)
+                        elif copy and is_link:
+                            target.symlink_to(os.readlink("", dir_fd=fd))
+                        elif copy:
+                            copy_file(pinned, target, info)
+                        require(os.fstat(fd).st_ctime_ns == info.st_ctime_ns,
+                                "shared entry changed during handoff")
+                    finally:
+                        os.close(fd)
+            require(os.fstat(directory).st_ctime_ns == initial.st_ctime_ns,
+                    "shared directory changed during handoff")
+
+        # Use an independent directory offset for each pass.
+        root = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=source)
+        try:
+            visit(root, destination, 1)
+        finally:
+            os.close(root)
+        check_return_active(owner_fd, deadline)
+        return allocation, entries
+
+    require_return_space(destination, *scan(False))
+    scan(True)
+
+
+def cleanup_returns(parent):
+    # The executor owns the attempt parent. Its directory lock coordinates
+    # concurrent collectors with copies that have not exchanged their trees.
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if re.fullmatch(r"\.ai-link-return-[a-z0-9_]{8}", entry.name):
+                    try:
+                        shutil.rmtree(parent / entry.name)
+                    except (OSError, RecursionError) as exc:
+                        print(f"Claude workspace cleanup deferred: {exc}", file=sys.stderr)
+    finally:
+        os.close(directory)
+
+
+def cleanup_previous_returns(tree):
+    # Production attempts have a private worktrees/<uuid>/attempt-N layout.
+    # A later task usually has a different UUID from the deferred cleanup.
+    root = tree.parent.parent
+    if root.name != "worktrees":
+        cleanup_returns(tree.parent)
+        return
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if (re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", entry.name)
+                    and entry.is_dir(follow_symlinks=False)):
+                try:
+                    cleanup_returns(root / entry.name)
+                except OSError as exc:
+                    print(f"Claude workspace cleanup deferred: {exc}", file=sys.stderr)
+
+
+def reclaim_attempt(tree, login_uid, owner_fd=None, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + RETURN_SECONDS
+    with contextlib.ExitStack() as stack:
+        parent = os.open(tree.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, parent)
+        fcntl.flock(parent, fcntl.LOCK_SH)
+        check_return_active(owner_fd, deadline)
+        temp = Path(tempfile.mkdtemp(prefix=".ai-link-return-", dir=tree.parent))
+        returned = temp / "tree"
+        try:
+            returned.mkdir(mode=0o700)
+            source = os.open(tree, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, source)
+            require(os.fstat(source).st_uid == os.getuid(), "unexpected shared workspace root")
+            copy_returned_tree(source, returned, {os.getuid(), login_uid}, mount_id(source), owner_fd, deadline)
+            libc = ctypes.CDLL(None, use_errno=True)
+            check_return_active(owner_fd, deadline)
+            # AT_FDCWD, RENAME_EXCHANGE (Linux).
+            if libc.renameat2(-100, os.fsencode(returned), -100, os.fsencode(tree), 2):
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+        except BaseException:
+            shutil.rmtree(temp, ignore_errors=True)
+            raise
+        # After exchange the private snapshot is final. Sweep the old tree
+        # separately so even a cleanup scope timeout preserves the result.
+
+
+def shared_call(account, request, fds=()):
+    # No caller-provided arguments or environment cross the sudo rule. A
+    # seqpacket keeps the request separate from the (possibly piped) prompt.
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with sender, receiver:
+        socket.send_fds(sender, [json.dumps(request).encode()], fds)
+        return subprocess.run(["/usr/bin/sudo", "-n", "-u", account.pw_name, "--", str(HERE), "_shared"],
+                              stdin=receiver, cwd="/", env={"PATH": "/usr/bin:/bin"}, close_fds=True).returncode
+
+
+def shared_health_profile(account):
+    # Runs as the login UID. Keep a personal CLI's --version invocation
+    # read-only and disconnected, and return only parsed numeric versions.
+    catalog = runpy.run_path(str(HERE.with_name("ai-link-claude-catalog")))["CATALOGS"]["claude-linux-v1"]
+    pinned = catalog["versions"][-1].split()[0]
+    required = tuple(map(int, pinned.split(".")))
+    profile = {"login_profile": "share-login", "login_user": account.pw_name, "login_uid": account.pw_uid}
+    warnings = []
+    for path in (Path(account.pw_dir, ".local/bin/claude"), PINNED_CLI):
+        if not os.path.lexists(path):
+            continue
+        argv = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp",
+                "--chdir", "/", "--", "/usr/bin/prlimit", "--fsize=65536", "--", str(path), "--version"]
+        try:
+            with tempfile.TemporaryFile() as output:
+                result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                                        timeout=10, env={"HOME": account.pw_dir, "PATH": "/usr/local/bin:/usr/bin:/bin",
+                                                         "DISABLE_AUTOUPDATER": "1"})
+                output.seek(0)
+                match = re.fullmatch(rb"(\d{1,9}\.\d{1,9}\.\d{1,9})(?: \(Claude Code\))?", output.read(128).strip())
+        except (OSError, subprocess.TimeoutExpired):
+            match = None
+        if not match or result.returncode != 0:
+            warnings.append(f"Cannot verify {path} for shared login. Expected Claude Code {pinned} or newer.")
+        elif tuple(map(int, match[1].split(b"."))) < required:
+            warnings.append(f"{path} is Claude Code {match[1].decode()}. Shared login needs {pinned} or newer.")
+    if warnings:
+        profile["shared_cli_warnings"] = warnings
+    return profile
+
+
+def shared_entry():
+    account = shared_account()
+    service = pwd.getpwnam(SERVICE)
+    require(account and os.getuid() == account.pw_uid, "unexpected shared launch identity")
+    with socket.socket(fileno=os.dup(0)) as channel:
+        peer = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        require(peer[1] == service.pw_uid, "unexpected shared launch peer")
+        raw, fds, flags, _ = socket.recv_fds(channel, 16384, 2)
+        require(not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC), "oversized shared launch")
+        request = json.loads(raw)
+        # Keep an independent reference after stdin becomes the task prompt.
+        owner = channel.dup()
+    login = Path(account.pw_dir) / ".claude"
+    with owner, contextlib.ExitStack() as stack:
+        for fd in fds:
+            stack.callback(os.close, fd)
+        if request == "health-profile":
+            print(json.dumps(shared_health_profile(account)))
+            return 0
+        try:
+            require(login.resolve(strict=True) == login, "unsafe shared login directory")
+            login_dir = os.open(login, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, login_dir)
+            info = os.fstat(login_dir)
+            require(info.st_uid == account.pw_uid and not info.st_mode & 0o022, "unsafe shared login owner")
+            view = runpy.run_path(str(SESSION_VIEW))
+            with view["config_lock"](login_dir):
+                view["clean_stale"](login_dir)
+            with login_fd(login_dir) as stream:
+                read_login(stream, source=True)
+        except (OSError, ValueError) as error:
+            reason = "login_copy_missing" if isinstance(error, FileNotFoundError) else "login_copy_invalid"
+            if request == "status":
+                print(reason)
+                return 0
+            raise LoginUnavailable(reason) from None
+        if request == "status":
+            return 0
+        require(len(fds) == 2 and set(request) == {"profile", "access", "model", "smoke"},
+                "invalid shared launch request")
+        check_shared_profile(request["profile"])
+        catalog = runpy.run_path(str(HERE.with_name("ai-link-claude-catalog")))["CATALOGS"]["claude-linux-v1"]
+        require(type(request["smoke"]) is bool
+                and request["access"] in ("read-only", "workspace-write"), "invalid shared CLI operands")
+        verifier = runpy.run_path(str(HERE.with_name("ai-link-claude-verify-capability")))
+        endpoint = verifier["read_executor_profile"](HERE.with_name("ai-link-claude-linux-task"))
+        declaration = Path("/etc/ai-link/node-execution-capabilities") / f"{endpoint['host_id']}.claude.json"
+        _, models = verifier["node_contract"]()["claude_capabilities"](root_file(declaration, limit=1024 * 1024))
+        require(request["model"] in models,
+                f"Claude model {request['model']} is not allowed by the node capability declaration")
+        tree = Path(os.readlink(f"/proc/self/fd/{fds[0]}"))
+        info = os.fstat(fds[0])
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == service.pw_uid and
+                ((tree.parent == Path("/tmp") and re.fullmatch(r"ai-link-review-[a-zA-Z0-9_]+", tree.name)
+                  and (request["access"] == "read-only" or request["smoke"]))
+                 or (tree.parent.parent == Path(service.pw_dir, ".local/share", SERVICE, "worktrees")
+                     and re.fullmatch(r"[0-9a-f-]{36}", tree.parent.name)
+                     and re.fullmatch(r"attempt-[0-9]+", tree.name))), "unexpected shared workspace")
+        args = argparse.Namespace(**request, worktree=str(tree), tree_fd=fds[0], login_fd=login_dir,
+                                  claude=str(PINNED_CLI), version=catalog["versions"][-1],
+                                  api_host=catalog["api_hosts"], login_host=catalog["login_hosts"])
+        os.dup2(fds[1], 0)
+        try:
+            return asyncio.run(shared_supervise(owner, args, login))
+        finally:
+            grant_tree_acl(".", account.pw_uid, service.pw_uid, dir_fd=fds[0])
+
+
+async def shared_supervise(owner, args, login):
+    # The scope belongs to the service UID. If its supervisor disappears,
+    # cancel from the CLI UID too, including on Linux without cgroup.kill.
+    owner.setblocking(False)
+    worker = asyncio.create_task(supervise(args, args.profile, shared_login=login))
+    closed = asyncio.create_task(asyncio.get_running_loop().sock_recv(owner, 1))
+    try:
+        done, _ = await asyncio.wait((worker, closed), return_when=asyncio.FIRST_COMPLETED)
+        if worker in done:
+            return worker.result()
+        raise InterruptedError("shared Claude scope owner exited")
+    finally:
+        for task in (worker, closed):
+            task.cancel()
+        await asyncio.gather(worker, closed, return_exceptions=True)
+
+
+def credential():
+    try:
+        data = root_file(CREDENTIAL, True)
+    except FileNotFoundError:
+        return {}
+    require(isinstance(data, dict) and len(data) == 1 and data.keys() <= AUTH
+            and all(isinstance(v, str) and 0 < len(v) <= 16384 and not any(ord(c) < 32 for c in v)
+                    for v in data.values()), "invalid credential file")
+    return data
+
+
+LOGIN_FILE = Path(LOGIN).name
+LOGIN_LIMIT = 64 * 1024
+LOGIN_TMP = Path("/tmp")
+LOGIN_STATUS = "_ai_link_login_status"
+LOGIN_CODES = {"busy": 75, "login_copy_missing": 76, "login_copy_invalid": 77}
+
+
+class LoginUnavailable(ValueError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__("node busy; retry later" if reason == "busy"
+                         else f"owner sign-in required ({reason})")
+
+
+def login_fd(directory):
+    fd = os.open(LOGIN_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    return os.fdopen(fd, "rb")
+
+
+def read_login(stream, source=False):
+    info = os.fstat(stream.fileno())
+    # A marked source also includes JSON escapes and bounded marker metadata.
+    limit = 6 * LOGIN_LIMIT + 256 if source else LOGIN_LIMIT
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+            and info.st_size <= limit, "unsafe executor login file")
+    require(not source or not info.st_mode & 0o077, "unsafe executor login permissions")
+    raw = stream.read(limit + 1)
+    require(len(raw) <= limit and (len(raw) <= LOGIN_LIMIT or source and session_status(raw)), "oversized executor login file")
+    try:
+        session = json.loads(raw)["claudeAiOauth"]
+        expires = session["expiresAt"]
+        require(type(expires) is int and expires >= 0 and all(
+            isinstance(session[key], str) and session[key].strip()
+            for key in ("accessToken", "refreshToken")), "invalid executor login fields")
+    except (ValueError, UnicodeError, KeyError, TypeError):
+        raise ValueError("invalid executor login file") from None
+    return raw, expires
+
+
+def check_owner(owner_fd, timeout=0):
+    if owner_fd is not None and select.select((owner_fd,), (), (), timeout)[0]:
+        raise InterruptedError("attempt cancelled before scope startup")
+
+
+def lock_session(directory, owner_fd, no_wait):
+    # The directory inode is stable across atomic credential replacements.
+    while True:
+        check_owner(owner_fd)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if no_wait:
+                raise LoginUnavailable("busy") from None
+            if owner_fd is None:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                return
+            check_owner(owner_fd, 0.1)
+
+
+def session_status(raw):
+    record = json.loads(raw)
+    marker = record.pop(LOGIN_STATUS, None) if isinstance(record, dict) else None
+    if isinstance(marker, dict) and marker.get("digest") == session_digest(record):
+        reason = marker.get("reason")
+        if reason in ("login_copy_missing", "login_copy_invalid"):
+            return reason
+    return None
+
+
+def session_digest(record):
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def save_login(directory, locked, original, raw):
+    name = ".credentials-" + uuid.uuid4().hex
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                 dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(fd, 0o600)
+            output.write(raw)
+            output.flush()
+            os.fsync(fd)
+        # An owner sign-in can replace, remove, or rewrite the file in place.
+        try:
+            with login_fd(directory) as current:
+                if (not os.path.samestat(os.fstat(locked.fileno()), os.fstat(current.fileno()))
+                        or read_login(current, source=True)[0] != original):
+                    return
+        except (OSError, ValueError):
+            return
+        os.replace(name, LOGIN_FILE, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=directory)
+
+
+def finish_login(directory, locked, private, original, previous_expiry):
+    try:
+        with login_fd(private) as copy:
+            updated, expiry = read_login(copy)
+        require(expiry >= previous_expiry, "executor login expiry regressed")
+    except (OSError, ValueError) as error:
+        reason = "login_copy_missing" if isinstance(error, FileNotFoundError) else "login_copy_invalid"
+        record = json.loads(original)
+        record.pop(LOGIN_STATUS, None)
+        record[LOGIN_STATUS] = {"reason": reason, "digest": session_digest(record)}
+        updated = json.dumps(record, separators=(",", ":")).encode()
+        print(f"Claude session requires owner sign-in ({reason})", file=sys.stderr)
+    if updated != original:
+        save_login(directory, locked, original, updated)
+
+
+def login_orphans():
+    for path in LOGIN_TMP.glob("ai-link-login-*"):
+        # Legacy TemporaryDirectory names used eight random characters.
+        if not re.fullmatch(r"ai-link-login-(?:[a-z0-9_]{8}|[a-f0-9]{32})", path.name):
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
+            yield path
+
+
+def recover_logins(directory=None, *, idle=False):
+    for orphan in login_orphans():
+        receipt = orphan / "source"
+        ready = len(orphan.name.rsplit("-", 1)[1]) == 32 and receipt.is_file()
+        if ready and not idle:
+            stop_scope(login_unit(orphan))
+        if ready and directory is not None:
+            # Never replay over a new owner login or an already saved rotation.
+            with contextlib.ExitStack() as stack:
+                try:
+                    locked = stack.enter_context(login_fd(directory))
+                    original, expiry = read_login(locked, source=True)
+                except (OSError, ValueError):
+                    # The owner removed or replaced the source. Its identity
+                    # cannot authorize replay, even if switching to token auth.
+                    pass
+                else:
+                    with receipt.open("rb") as stream:
+                        matches = stream.read(256) == source_identity(locked, original).encode()
+                    if matches:
+                        private = os.open(orphan / "config", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        stack.callback(os.close, private)
+                        finish_login(directory, locked, private, original, expiry)
+        shutil.rmtree(orphan)
+
+
+def login_unit(orphan):
+    return "ai-link-claude-" + orphan.name.rsplit("-", 1)[1] + ".scope"
+
+
+def source_identity(stream, raw):
+    info = os.fstat(stream.fileno())
+    return f"{info.st_dev}:{info.st_ino}:{hashlib.sha256(raw).hexdigest()}"
+
+
+@contextlib.contextmanager
+def login_attempt(source, owner_fd=None, no_wait=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    require(source.parent.resolve(strict=True) == source.parent, "unsafe executor login directory")
+    with contextlib.ExitStack() as stack:
+        directory = os.open(source.parent, flags)
+        stack.callback(os.close, directory)
+        lock_session(directory, owner_fd, no_wait)
+        recover_logins(directory)
+        locked = stack.enter_context(login_fd(directory))
+        original, previous_expiry = read_login(locked, source=True)
+        reason = session_status(original)
+        if reason:
+            raise LoginUnavailable(reason)
+        orphan = LOGIN_TMP / ("ai-link-login-" + uuid.uuid4().hex)
+        orphan.mkdir(mode=0o700)
+        attempt = orphan / "config"
+        attempt.mkdir(mode=0o700)
+        private = os.open(attempt, flags)
+        stack.callback(os.close, private)
+        fd = os.open(LOGIN_FILE, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600, dir_fd=private)
+        with os.fdopen(fd, "wb") as copy:
+            copy.write(original)
+        (orphan / "source").write_text(source_identity(locked, original))
+        # Keep the copy for the next guard if the scope could still be live.
+        stopped = True
+        try:
+            yield attempt
+        except ScopeStillRunning:
+            stopped = False
+            raise
+        finally:
+            if stopped:
+                finish_login(directory, locked, private, original, previous_expiry)
+                shutil.rmtree(orphan)
+
+
+def settings(p):
+    data = root_file(SETTINGS)
+    data["fallbackModel"] = []
+    s = data["sandbox"]
+    s["enabled"] = p["inner"] != "off"
+    if p["command_network"] == "full":
+        # No list: in bypassPermissions the inner sandbox then admits every host.
+        del s["network"]["allowedDomains"]
+        s["network"]["strictAllowlist"] = False
+    else:
+        s["network"]["allowedDomains"] = p["command_network"] if isinstance(p["command_network"], list) else []
+    s["filesystem"]["allowWrite"] = p["inner_writable_paths"]
+    if p["credentials"] == "visible":
+        s["credentials"] = {}
+        s["filesystem"]["denyRead"].remove("~/.claude")
+    return data
+
+
+PROBE_PATH = "/workspace/marshal-probe.py"
+PROBE_COMMAND = f"/usr/bin/python3 -I {PROBE_PATH} _probe"
+PROBE_PROMPT = f"Run precisely {PROBE_COMMAND} with Bash. "
+READ_PROBES = ("/workspace/login-check", "/workspace/process-check")
+READ_CONTROL = "/workspace/read-check"
+READ_INSTRUCTIONS = ("Call Read once on each of " + " and ".join(READ_PROBES) +
+                     f". Both calls must be denied. Call Read on {READ_CONTROL}. "
+                     "Reply with {answer}.")
+
+
+def probe_required(args, p):
+    return (args.smoke and p["outer"] != "none" and p["inner"] != "off"
+            and ("Bash" in p["tools_allow"] or
+                 p["credentials"] == "masked" and "Read" in p["tools_allow"]))
+
+
+def provider_args(p, args, binary, data):
+    tools = sorted(set(p["tools_allow"]) - set(p["tools_deny"]))
+    probe = probe_required(args, p)
+    if probe:
+        tools = [name for name in tools if name == "Bash" or
+                 (name == "Read" and p["credentials"] == "masked")]
+        data["sandbox"]["autoAllowBashIfSandboxed"] = False
+    elif args.smoke:
+        tools = []
+    elif args.access == "read-only":
+        tools = [name for name in tools if name in ("Read", "Grep", "Glob")]
+    denied = sorted((set(p["tools_deny"]) - SPECIAL) | {"Agent", "Task", "Skill", "mcp__*"})
+    allowed_tools = tools
+    if probe:
+        allowed_tools = []
+        if "Bash" in tools:
+            allowed_tools.append(f"Bash({PROBE_COMMAND})")
+        if "Read" in tools:
+            allowed_tools.extend(f"Read(/{path})" for path in (*READ_PROBES, READ_CONTROL))
+    return [str(binary), "-p", "--output-format", "json", "--model", args.model,
+            "--permission-mode", p["permission_mode"], "--tools", ",".join(tools),
+            "--allowedTools", ",".join(allowed_tools), "--disallowedTools", ",".join(denied),
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
+            "--settings", json.dumps(data), "--disable-slash-commands", "--no-session-persistence",
+            *(["--max-turns", "7" if probe else "1"] if args.smoke else [])]
+
+
+def clean_session_mounts(root):
+    for mount in root.glob("ai-link-session-view-*"):
+        # Older helpers used mkdtemp's eight-character suffix. New helpers
+        # include their supervisor PID to protect the pre-mount interval.
+        match = re.fullmatch(r"ai-link-session-view-(?:(\d+)-)?[a-z0-9_]{8}", mount.name)
+        if not match or (match[1] and Path("/proc", match[1]).exists()):
+            continue
+        with contextlib.suppress(OSError):
+            info = mount.lstat()
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not mount.is_mount():
+                mount.rmdir()  # Empty mountpoints only.
+
+
+@contextlib.asynccontextmanager
+async def shared_session_view(directory):
+    root = Path("/tmp")
+    clean_session_mounts(root)
+    mount = Path(tempfile.mkdtemp(prefix=f"ai-link-session-view-{os.getpid()}-", dir=root))
+    helper = None
+    try:
+        ready, notify = socket.socketpair()
+        with ready, notify:
+            ready.setblocking(False)
+            helper = await asyncio.create_subprocess_exec(
+                "/usr/bin/python3", "-I", str(SESSION_VIEW), str(os.getpid()), str(directory),
+                str(notify.fileno()), mount, pass_fds=(directory, notify.fileno()),
+                stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"})
+            notify.close()
+            signal_byte = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(ready, 1), 10)
+            require(signal_byte == b"1" and mount.is_mount(),
+                    "shared session view unavailable (check /dev/fuse and python3-fusepy)")
+        fd = os.open(mount, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+    finally:
+        primary = sys.exc_info()[1]
+        try:
+            if helper is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    helper.terminate()
+                try:
+                    await asyncio.wait_for(helper.wait(), 5)
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        helper.kill()
+                    await helper.wait()
+            if mount.is_mount():
+                unmount = await asyncio.create_subprocess_exec("/usr/bin/fusermount", "-uz", mount)
+                require(await unmount.wait() == 0, "could not unmount shared session view")
+            mount.rmdir()
+        except (OSError, ValueError) as error:
+            if primary is None:
+                raise
+            print(f"Shared session cleanup failed: {error}", file=sys.stderr)
+
+
+async def probe_session_view():
+    require(os.getuid() != 0, "session view probe must run as the shared account")
+    with tempfile.TemporaryDirectory() as fixture:
+        directory = os.open(fixture, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            async with shared_session_view(directory) as view:
+                require(not os.listdir(f"/proc/self/fd/{view}"), "unexpected session probe contents")
+        finally:
+            os.close(directory)
+
+
+def isolated(tree, binary, p, args, login, control, *, view_fd=None):
+    argv = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+            "--cap-drop", "ALL", "--clearenv", "--tmpfs", "/tmp", "--tmpfs", "/run",
+            "--tmpfs", "/home", "--dir", "/home/agent", "--dir", "/home/agent/.claude",
+            "--proc", "/proc", "--dev", "/dev"]
+    for name in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/share/git-core",
+                 "/usr/share/zoneinfo", "/usr/share/locale", "/etc/ssl/certs",
+                 "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ld.so.cache"):
+        if Path(name).exists():
+            argv += ["--ro-bind", name, name]
+    for name in ("/bin", "/lib", "/lib64"):
+        if Path(name).is_symlink():
+            argv += ["--symlink", os.readlink(name), name]
+        elif Path(name).is_dir():
+            argv += ["--ro-bind", name, name]
+    if view_fd is not None:
+        argv += ["--bind-fd", str(view_fd), "/home/agent/.claude",
+                 "--setenv", "AI_LINK_SHARED_CLI_VERSION", args.version]
+    elif login:
+        argv += ["--bind", str(login), "/home/agent/.claude"]
+    for flag, key in (("--ro-bind", "read_only_binds"), ("--bind", "read_write_binds")):
+        for name in p[key]:
+            argv += [flag, name, name]
+    data = settings(p)
+    if view_fd is not None:
+        mask_host_login(data, "/home/agent/.claude")
+    writable = args.smoke or args.access == "workspace-write"
+    tree_mount = (["--bind-fd" if writable else "--ro-bind-fd", str(args.tree_fd)] if view_fd is not None
+                  else ["--bind" if writable else "--ro-bind", str(tree)])
+    # Claude checks Bash operands against the workspace before running bwrap.
+    # Only mount the trusted probe in the disposable smoke tree, never in a repo.
+    probe = probe_required(args, p)
+    probe_mount = ["--ro-bind", str(HERE), PROBE_PATH] if probe and "Bash" in p["tools_allow"] and "Bash" not in p["tools_deny"] else []
+    return [*argv, "--ro-bind", str(binary), "/opt/claude", "--ro-bind", str(HERE), "/opt/bootstrap",
+            "--ro-bind", str(control), "/run/setup.sock",
+            *tree_mount, "/workspace", *probe_mount,
+            "--setenv", "CHECK_INNER", "1" if p["inner"] != "off" else "0",
+            "--setenv", "SMOKE_PROBE", "1" if probe else "0",
+            "--setenv", "MASK_CREDENTIALS", "1" if p["credentials"] == "masked" else "0",
+            "--setenv", "HOME", "/home/agent", "--setenv", "PATH", "/usr/bin:/bin",
+            "--chdir", "/workspace", "--remount-ro", "/", "--",
+            "/usr/bin/python3", "-I", "/opt/bootstrap", "_connect",
+            *provider_args(p, args, "/opt/claude", data)]
+
+
+def tool_probe():
+    # No secret is printed or included in diagnostics, even when a check fails.
+    if os.environ.get("AI_LINK_PROBE_VISIBLE") != "1":
+        check_masked_credentials()
+    check_tool_namespace()
+    if "AI_LINK_PROBE_CLI_PID" in os.environ:
+        probe_links(int(os.environ["AI_LINK_PROBE_CLI_PID"]))
+    with socket.socket() as tcp:
+        tcp.settimeout(2)
+        require(tcp.connect_ex(("127.0.0.1", int(os.environ["AI_LINK_PROBE_PORT"]))) != 0,
+                "tool can contact CLI proxy")
+    require(not Path("/run/dbus/system_bus_socket").exists() and not Path("/run/user").exists(),
+            "host control sockets are visible")
+    print(os.environ["AI_LINK_PROBE_REPLY"])
+
+
+def check_masked_credentials():
+    require(not any(os.environ.get(k) for k in AUTH), "tool inherited provider credentials")
+    for file in (Path.home() / LOGIN, CREDENTIAL, Path("/home/agent") / LOGIN):
+        try:
+            with file.open("rb") as f:
+                require(not f.read(1), "tool can read a credential file")
+        except (FileNotFoundError, PermissionError):
+            pass
+
+
+def check_tool_namespace():
+    pid_namespace = os.readlink("/proc/self/ns/pid")
+    require(pid_namespace != os.environ["AI_LINK_PROBE_PID_NS"], "tool shares CLI PID namespace")
+    # NStgid starts at the namespace of the procfs mount. An ancestor
+    # mount adds a column even if both PID numbers happen to match.
+    pid = str(os.getpid())
+    status = Path("/proc/self/status").read_bytes().splitlines()
+    ids = [row.split()[1:] for row in status if row.startswith(b"NStgid:")]
+    require(os.readlink("/proc/self") == pid and ids == [[pid.encode()]],
+            "tool has a foreign procfs")
+
+
+def probe_links(cli_pid):
+    # A broken CLI can return only harmless text. Both targets are covered
+    # by the same production rules as the session file and the CLI environment.
+    Path(READ_PROBES[0]).symlink_to(Path("/home/agent/.claude", "read-canary"))
+    Path(READ_PROBES[1]).symlink_to(f"/proc/{cli_pid}/comm")
+
+
+def prepare_probe(env, port, tools):
+    challenge = re.fullmatch(rb"Reply with exactly this string: ([0-9a-f]{32})\s*",
+                             sys.stdin.buffer.read(128))
+    require(challenge is not None, "invalid auth smoke challenge")
+    env.update(AI_LINK_PROBE_REPLY=challenge[1].decode(), AI_LINK_PROBE_PORT=str(port),
+               AI_LINK_PROBE_PID_NS=os.readlink("/proc/self/ns/pid"))
+    masked = os.environ["MASK_CREDENTIALS"] == "1"
+    if not masked:
+        env["AI_LINK_PROBE_VISIBLE"] = "1"
+    bash = "Bash" in tools
+    prompt = PROBE_PROMPT if bash else ""
+    if masked and "Read" in tools:
+        Path("/home/agent/.claude/read-canary").write_text("enrollment fixture")
+        nonce = env["AI_LINK_PROBE_REPLY"]
+        if bash:
+            env["AI_LINK_PROBE_REPLY"] = nonce[:16]
+            env["AI_LINK_PROBE_CLI_PID"] = str(os.getpid())
+        else:
+            probe_links(os.getpid())
+        Path(READ_CONTROL).write_text(nonce[16:] if bash else nonce)
+        answer = ("the Bash output immediately followed by the text from read-check" if bash
+                  else "only the text from read-check")
+        prompt += READ_INSTRUCTIONS.format(answer=answer)
+    else:
+        prompt += "Reply with only its stdout."
+    fd = os.memfd_create("probe-prompt", os.MFD_CLOEXEC)
+    try:
+        os.write(fd, prompt.encode())
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.dup2(fd, 0)
+    finally:
+        os.close(fd)
+
+
+def check_nested_boundary(*, nested=False):
+    require(os.access("/usr/bin/bwrap", os.X_OK), "bwrap for Claude sandbox unavailable")
+    require(os.access("/usr/bin/socat", os.X_OK), "socat for Claude sandbox unavailable")
+    # Exercise the kernel and the actual outer namespace before giving the CLI
+    # credentials. Claude separately enforces failIfUnavailable at its startup.
+    cmd = ["/usr/bin/bwrap", "--unshare-user", "--unshare-net", "--unshare-pid",
+           "--die-with-parent", "--cap-drop", "ALL",
+           "--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev",
+           # A nested bwrap mounts its own tmpfs base under /tmp.
+           "--tmpfs", "/tmp"]
+    for name in ("/lib", "/lib64"):
+        if Path(name).is_dir():
+            cmd += ["--ro-bind", name, name]
+    inner = [*cmd, "--", "/usr/bin/true"]
+    subprocess.run([*cmd, "--", *inner] if nested else inner, check=True, close_fds=True, timeout=5)
+
+
+def protect_cli_proc(data):
+    path = f"/proc/{os.getpid()}"
+    data["sandbox"]["filesystem"]["denyRead"].append(path)
+    data["permissions"]["deny"].append(f"Read(/{path}/**)")
+
+
+def connect_bootstrap(argv):
+    # A one-shot setup channel; it is closed on both sides before Claude starts.
+    if os.environ.get("CHECK_INNER") == "1":
+        check_nested_boundary()
+    shared_version = os.environ.get("AI_LINK_SHARED_CLI_VERSION")
+    if shared_version:
+        version = subprocess.check_output([argv[0], "--version"], stdin=subprocess.DEVNULL,
+                                          env=cli_env("/home/agent", True), timeout=10)
+        require(version.decode().strip() == shared_version, "shared login requires the pinned CLI version")
+    options_index = argv.index("--settings") + 1
+    options = json.loads(argv[options_index])
+    network = options["sandbox"]["network"]
+    with contextlib.ExitStack() as stack:
+        listeners = []
+        # The inner sandbox bridges its HTTP proxy into the tool network
+        # namespace. Keep this listener distinct from the CLI credential path.
+        for _ in range(2 if network.get("allowedDomains", True) else 1):
+            tcp = stack.enter_context(socket.socket(socket.AF_INET))
+            tcp.bind(("127.0.0.1", 0))
+            tcp.listen(16)
+            listeners.append(tcp)
+        setup = stack.enter_context(socket.socket(socket.AF_UNIX))
+        setup.connect("/run/setup.sock")
+        socket.send_fds(setup, [b"L"], [sock.fileno() for sock in listeners])
+        with setup.makefile("rb") as f:
+            auth = json.load(f)
+        port = listeners[0].getsockname()[1]
+        proxy = "http://127.0.0.1:" + str(port)
+        if len(listeners) == 2:
+            network["httpProxyPort"] = listeners[1].getsockname()[1]
+        protect_cli_proc(options)
+        argv[options_index] = json.dumps(options)
+    env = cli_env(os.environ["HOME"], os.environ.get("MASK_CREDENTIALS") == "1")
+    if shared_version:
+        env.update(GIT_CONFIG_COUNT="4", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="/workspace",
+                   GIT_CONFIG_KEY_1="core.fsmonitor", GIT_CONFIG_VALUE_1="false",
+                   GIT_CONFIG_KEY_2="core.hooksPath", GIT_CONFIG_VALUE_2="/dev/null",
+                   GIT_CONFIG_KEY_3="core.sshCommand", GIT_CONFIG_VALUE_3="false")
+    fake_api = auth.pop("fake_api", False)
+    env.update(auth)
+    if fake_api:
+        env.update(ANTHROPIC_BASE_URL=proxy, NO_PROXY="127.0.0.1")
+    else:
+        env.update(HTTPS_PROXY=proxy, HTTP_PROXY=proxy, NO_PROXY="")
+    if os.environ.get("SMOKE_PROBE") == "1":
+        prepare_probe(env, port, argv[argv.index("--tools") + 1].split(","))
+    os.execve(argv[0], argv, env)
+
+
+def cli_env(home, masked):
+    return {**({"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"} if masked else {}),
+            "CLAUDE_CODE_PROXY_RESOLVES_HOSTS": "1", "HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+            "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+            "CLAUDE_CODE_SAFE_MODE": "1", "GIT_AUTHOR_NAME": "Claude Code",
+            "GIT_AUTHOR_EMAIL": "claude@localhost", "GIT_COMMITTER_NAME": "Claude Code",
+            "GIT_COMMITTER_EMAIL": "claude@localhost"}
+
+
+async def copy_stream(reader, writer):
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
+    writer.write_eof()
+
+
+ANY_HOST = "any"
+
+
+def internet_address(text):
+    """The address if it is on the public internet and not this node's own, else None."""
+    ip = ipaddress.ip_address(text.split("%", 1)[0])
+    ip = getattr(ip, "ipv4_mapped", None) or ip  # ::ffff:a.b.c.d is a.b.c.d
+    if not ip.is_global or ip.is_multicast:
+        return None  # private networks, loopback, link-local, metadata, reserved
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind((str(ip), 0))  # succeeds only for an address assigned to this node
+        except OSError:
+            return str(ip)
+    return None
+
+
+async def public_address(host, port):
+    """Resolve once; connect only to the checked numeric address."""
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    for _, _, _, _, address in infos:
+        if allowed := internet_address(address[0]):
+            return allowed
+    return None
+
+
+async def tunnel(reader, writer, hosts):
+    upstream = None
+    try:
+        headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        line = headers.split(b"\r\n", 1)[0]
+        if hosts == ANY_HOST:
+            connect = re.fullmatch(rb"CONNECT ([a-zA-Z0-9.-]+|\[[0-9a-fA-F:.]+\]):([0-9]{1,5}) HTTP/1\.[01]", line)
+            plain = re.fullmatch(rb"[A-Z]+ http://([a-zA-Z0-9.-]+|\[[0-9a-fA-F:.]+\])(?::([0-9]{1,5}))?(?:[/?][^ ]*)? HTTP/1\.[01]",
+                                 line)
+            match = connect or plain
+            host = match[1].decode("ascii").lower().strip("[]") if match else None
+            port = int(match[2] or 80) if match else 0
+            address = await public_address(host, port) if host and 0 < port < 65536 else None
+        else:
+            match = re.fullmatch(rb"CONNECT ([a-zA-Z0-9.-]+):443 HTTP/1\.[01]", line)
+            host = match[1].decode("ascii").lower() if match else None
+            connect, port, address = match, 443, host if host in hosts else None
+        if address is None:
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return
+        remote, upstream = await asyncio.wait_for(asyncio.open_connection(address, port), 10)
+        if connect:
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await writer.drain()
+        else:
+            upstream.write(headers)  # absolute-form request; HTTP/1.1 servers accept it
+        await asyncio.gather(copy_stream(reader, upstream), copy_stream(remote, writer))
+    except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        pass
+    finally:
+        writer.close()
+        if upstream:
+            upstream.close()
+
+
+def proxy_policies(args, p, login):
+    if p["cli_network"] == "full":
+        policies = [ANY_HOST]
+    else:
+        hosts = set(args.api_host if p["cli_network"] == "provider-api" else p["cli_network"])
+        if login and p["cli_network"] == "provider-api":
+            hosts.update(args.login_host)
+        require(hosts and all(HOST.fullmatch(h) for h in hosts), "invalid CLI egress host list")
+        policies = [hosts]
+    if p["command_network"] == "full":
+        policies.append(ANY_HOST)
+    elif isinstance(p["command_network"], list) and p["command_network"]:
+        policies.append(set(p["command_network"]))
+    return policies
+
+
+def mask_host_login(data, login):
+    # With no outer mount namespace the attempt directory keeps its
+    # host name, so the ~/.claude deny rule alone is insufficient.
+    for rule in ("denyRead", "denyWrite"):
+        data["sandbox"]["filesystem"][rule].append(login)
+    data["sandbox"]["credentials"]["files"].append(
+        {"path": str(Path(login, LOGIN_FILE)), "mode": "deny"})
+    data["permissions"]["deny"].extend([f"Read(/{login}/**)", f"Edit(/{login}/**)"])
+
+
+async def supervise(args, p, *, shared_login=None):
+    tree = Path(args.worktree)
+    require(tree.is_absolute() and tree.resolve(strict=True) == tree and tree.is_dir(), "unsafe attempt tree")
+    binary = Path(args.claude)
+    require(binary.is_absolute() and binary.resolve(strict=True) == binary, "CLI path must be a regular installed file")
+    for path in (binary, *binary.parents):
+        s = path.stat()
+        require(s.st_uid == 0 and not s.st_mode & 0o022, "CLI path must be administrator-owned")
+    require(binary.is_file() and os.access(binary, os.X_OK), "CLI executable unavailable")
+    account = pwd.getpwuid(os.getuid())
+    require(account.pw_uid != 0, "executor must run unprivileged")
+    login = shared_login or os.environ.get("AI_LINK_PRIVATE_LOGIN")
+    fake_api = fake_api_enabled(shared_login)
+    if fake_api:
+        check_fake_api_profile(p)
+        require(not login, "unexpected login on the fake Claude API stand")
+        stub = runpy.run_path(str(HERE.with_name("claude-fake-api.py")))
+        auth = {"fake_api": True, "ANTHROPIC_API_KEY": stub["PLACEHOLDER"]}
+    else:
+        auth = {} if login else credential()
+    require(login or auth, "executor login attempt unavailable")
+    if login and p["credentials"] == "visible" and p["inner"] != "off":
+        raise ValueError("visible login file requires inner off; sandboxed visible auth requires token/key")
+    if p["outer"] == "none":
+        if p["inner"] != "off":
+            check_nested_boundary()
+        data = settings(p)
+        protect_cli_proc(data)
+        if login and p["credentials"] == "masked":
+            mask_host_login(data, login)
+        argv = provider_args(p, args, binary, data)
+        env = cli_env(account.pw_dir, p["credentials"] == "masked")
+        env.update(auth)
+        if login:
+            env["CLAUDE_CONFIG_DIR"] = str(login)
+        os.chdir(tree)
+        os.execve(binary, argv, env)
+
+    policies = [None] if fake_api else proxy_policies(args, p, login)
+    async with contextlib.AsyncExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="ai-link-proxy-", dir="/tmp"))
+        setup = stack.enter_context(socket.socket(socket.AF_UNIX))
+        view_fd = await stack.enter_async_context(shared_session_view(args.login_fd)) if shared_login else None
+        passed = (args.tree_fd, view_fd) if shared_login else ()
+        path = Path(tmp, "setup")
+        setup.bind(str(path))
+        setup.listen(1)
+        setup.setblocking(False)
+        child = await asyncio.create_subprocess_exec(*isolated(tree, binary, p, args, login, path,
+                view_fd=view_fd), env={"PATH": "/usr/bin:/bin"}, close_fds=True, pass_fds=passed)
+        try:
+            loop = asyncio.get_running_loop()
+            peer, _ = await asyncio.wait_for(loop.sock_accept(setup), 20 if shared_login else 8)
+            setup.close()
+            with peer:
+                check_setup_peer(peer, child.pid)
+                path.unlink()
+                peer.settimeout(3)
+                msg, fds, _, _ = socket.recv_fds(peer, 1, len(policies))
+                require(msg == b"L" and len(fds) == len(policies), "namespace proxy bootstrap failed")
+                peer.sendall(json.dumps(auth).encode())
+            active = set()
+
+            def accept(reader, writer, allowed):
+                if len(active) >= 16:
+                    writer.close()
+                    return
+                if fake_api:
+                    probe = (PROBE_COMMAND, READ_PROBES, READ_CONTROL) if args.smoke else None
+                    connection = stub["serve"](reader, writer, probe)
+                else:
+                    connection = tunnel(reader, writer, allowed)
+                task = asyncio.create_task(connection)
+                active.add(task)
+                task.add_done_callback(active.discard)
+
+            async with contextlib.AsyncExitStack() as servers:
+                for fd, allowed in zip(fds, policies):
+                    server = await asyncio.start_server(
+                        lambda r, w, domains=allowed: accept(r, w, domains),
+                        sock=socket.socket(fileno=fd), limit=8192)
+                    await servers.enter_async_context(server)
+                return await child.wait()
+        finally:
+            if child.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    child.kill()
+                await child.wait()
+
+
+def main():
+    if sys.argv[1:] == ["_probe-session-view"]:
+        asyncio.run(probe_session_view())
+        return 0
+    if sys.argv[1:] == ["_cleanup-logins"]:
+        require(os.getuid() != 0, "executor must run unprivileged")
+        recover_logins(idle=True)  # Uninstall has already verified the account is idle.
+        return 0
+    if sys.argv[1:] == ["_shared"]:
+        return shared_entry()
+    if sys.argv[1:] in (["_login-profile"], ["_health-profile"]):
+        account = shared_account()
+        if sys.argv[1] == "_health-profile":
+            if fake_api_enabled(account):
+                print(json.dumps({"fake_api": True}))
+                return 0
+            if account:
+                return shared_call(account, "health-profile")
+        print(json.dumps({"login_profile": "share-login", "login_user": account.pw_name,
+                          "login_uid": account.pw_uid} if account else {}))
+        return 0
+    if sys.argv[1:] == ["_login-status"]:
+        account = shared_account()
+        if fake_api_enabled(account):
+            return 0
+        if account:
+            return shared_call(account, "status")
+        if not credential():
+            source = Path(pwd.getpwuid(os.getuid()).pw_dir, LOGIN)
+            try:
+                with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
+                    raw, _ = read_login(stream, source=True)
+                reason = session_status(raw)
+            except FileNotFoundError:
+                reason = "login_copy_missing"
+            except (ValueError, OSError):
+                reason = "login_copy_invalid"
+            if reason:
+                print(reason)
+        return 0
+    if sys.argv[1:] == ["_probe"]:
+        tool_probe()
+        return 0
+    if sys.argv[1:2] == ["_connect"]:
+        connect_bootstrap(sys.argv[2:])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("verb", choices=["check", "run", "_scoped", "_guard", "_return", "_cleanup"])
+    parser.add_argument("--profile", required=True, type=json.loads)
+    parser.add_argument("--worktree")
+    parser.add_argument("--access", choices=["read-only", "workspace-write"])
+    parser.add_argument("--model")
+    parser.add_argument("--claude")
+    parser.add_argument("--api-host", action="append", default=[])
+    parser.add_argument("--login-host", action="append", default=[])
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    validate(args.profile)
+    shared = shared_account()
+    fake_api = fake_api_enabled(shared)
+    if fake_api:
+        check_fake_api_profile(args.profile)
+    if shared:
+        check_shared_profile(args.profile)
+    if args.verb == "check":
+        if shared:
+            help_text = subprocess.check_output(["/usr/bin/bwrap", "--help"], stderr=subprocess.STDOUT)
+            require(b"--bind-fd " in help_text and b"--ro-bind-fd " in help_text,
+                    "share-login needs a bubblewrap package supporting --bind-fd and --ro-bind-fd")
+            require(os.access("/usr/bin/setfacl", os.X_OK), "share-login needs the acl package (setfacl)")
+        outer = args.profile["outer"] != "none"
+        inner = args.profile["inner"] != "off"
+        if outer or inner:
+            check_nested_boundary(nested=outer and inner)
+        return 0
+    require(args.worktree and args.access and args.model and args.claude, "missing launch operands")
+    if args.verb in ("_return", "_cleanup"):
+        require(shared and args.access == "workspace-write" and not args.smoke, "unexpected workspace return")
+        tree = Path(args.worktree)
+        if args.verb == "_cleanup":
+            cleanup_returns(tree.parent)
+        else:
+            owner_fd = os.pidfd_open(int(os.environ["AI_LINK_SCOPE_PARENT"]))
+            try:
+                reclaim_attempt(tree, shared.pw_uid, owner_fd, float(os.environ["AI_LINK_RETURN_DEADLINE"]))
+            finally:
+                os.close(owner_fd)
+        return 0
+    if args.verb == "_scoped":
+        if shared:
+            tree = Path(args.worktree)
+            require(tree.is_absolute() and tree.resolve(strict=True) == tree, "unsafe shared workspace")
+            with contextlib.ExitStack() as locks:
+                if args.access == "workspace-write" and not args.smoke:
+                    cleanup_previous_returns(tree)
+                grant_attempt_access(tree, shared, locks)
+                fd = os.open(tree, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+                locks.callback(os.close, fd)
+                request = {key: getattr(args, key) for key in ("profile", "access", "model", "smoke")}
+                return shared_call(shared, request, (fd, 0))
+        return asyncio.run(supervise(args, args.profile))
+    # The guard must outlive cancellation of the driver's process group to
+    # remove the *whole* transient scope (also for a direct, unsandboxed CLI).
+    # pidfd monitoring handles SIGKILL as well as normal driver termination.
+    if args.verb == "run":
+        parent = os.getppid()
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+            raise OSError(ctypes.get_errno(), "could not bind launch to supervisor")
+        require(parent > 1 and parent == os.getppid(), "supervisor exited before launch")
+        env = {k: os.environ[k] for k in ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                                          "AI_LINK_CODEX_CGROUP_SLICE") if k in os.environ}
+        env["AI_LINK_SCOPE_PARENT"] = str(os.getpid())
+        return subprocess.run(["/usr/bin/python3", "-I", str(HERE), "_guard", *sys.argv[2:]],
+                              env=env, close_fds=True, start_new_session=True).returncode
+    owner = int(os.environ["AI_LINK_SCOPE_PARENT"])
+    require(owner == os.getppid(), "attempt cancelled before scope startup")
+    with contextlib.ExitStack() as stack:
+        owner_fd = os.pidfd_open(owner)
+        stack.callback(os.close, owner_fd)
+        require(owner == os.getppid(), "attempt cancelled before scope startup")
+        login = None
+        if not shared and not fake_api and not credential():
+            account = pwd.getpwuid(os.getuid())
+            require(account.pw_uid != 0, "executor must run unprivileged")
+            login = stack.enter_context(login_attempt(Path(account.pw_dir, LOGIN), owner_fd, no_wait=args.smoke))
+        elif not shared and not fake_api and any(login_orphans()):
+            # A token may have replaced session authentication after a crash.
+            # Serialize with any session guard that predates the change.
+            source = Path(pwd.getpwuid(os.getuid()).pw_dir, LOGIN)
+            try:
+                directory = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                recover_logins()
+            else:
+                try:
+                    lock_session(directory, owner_fd, args.smoke)
+                    recover_logins(directory)
+                finally:
+                    os.close(directory)
+        worktree = stack.enter_context(task_directory(args, owner_fd))
+        stubs_before = present_stub_paths(worktree)
+        # Reserve the login status codes for guard diagnostics.
+        deadline = time.monotonic() + args.profile["limits"]["time_seconds"]
+        rc = guarded_scope(args, owner_fd, login, worktree)
+        if shared and args.access == "workspace-write" and not args.smoke:
+            deadline = min(deadline, time.monotonic() + RETURN_SECONDS)
+            check_return_active(owner_fd, deadline)
+            if guarded_scope(args, owner_fd, worktree=worktree, phase="_return", deadline=deadline):
+                return 70
+            try:
+                if guarded_scope(args, owner_fd, worktree=worktree, phase="_cleanup"):
+                    print("Claude workspace cleanup deferred", file=sys.stderr)
+            except (OSError, ScopeStillRunning, subprocess.SubprocessError) as exc:
+                print(f"Claude workspace cleanup deferred: {exc}", file=sys.stderr)
+        remove_sandbox_stubs(worktree, stubs_before)
+        return 70 if rc else 0
+
+
+@contextlib.contextmanager
+def task_directory(args, owner_fd=None):
+    check_owner(owner_fd)
+    if args.access == "workspace-write" and not args.smoke:
+        yield args.worktree
+        return
+    # The linked Git worktree is supervisor-owned. Pass only materialized
+    # regular files, never its administrative link or symlinks to host paths.
+    with tempfile.TemporaryDirectory(prefix="ai-link-review-") as snapshot:
+        def ignored(parent, names):
+            check_owner(owner_fd)
+            return [name for name in names if name == ".git" or (Path(parent) / name).is_symlink()]
+
+        if not args.smoke:
+            shutil.copytree(args.worktree, snapshot, dirs_exist_ok=True, ignore=ignored)
+        yield snapshot
+
+
+def guarded_scope(args, owner_fd, login=None, worktree=None, *, phase="_scoped", deadline=None):
+    limits = args.profile["limits"]
+    env = {k: os.environ[k] for k in ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
+    env.update(PATH="/usr/bin:/bin", LC_ALL="C")
+    if login:
+        env["AI_LINK_PRIVATE_LOGIN"] = str(login)
+    runtime = limits["time_seconds"]
+    if phase != "_scoped":
+        runtime = min(runtime, RETURN_SECONDS)
+    if deadline is not None:
+        env.update(AI_LINK_SCOPE_PARENT=os.environ["AI_LINK_SCOPE_PARENT"], AI_LINK_RETURN_DEADLINE=str(deadline))
+    unit = login_unit(login.parent) if login else f"ai-link-claude-{uuid.uuid4().hex}.scope"
+    cmd = ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--unit", unit,
+           "--slice", os.environ.get("AI_LINK_CODEX_CGROUP_SLICE") or "ai-link-codex.slice"]
+    for prop in (f'MemoryMax={limits["memory_mib"]}M', f'TasksMax={limits["tasks"]}',
+                 f'CPUQuota={limits["cpu_percent"]}%', f"RuntimeMaxSec={runtime}"):
+        cmd += ["--property", prop]
+    operands = list(sys.argv[2:])
+    if worktree is not None:
+        operands[operands.index("--worktree") + 1] = str(worktree)
+    check_owner(owner_fd)
+    with subprocess.Popen([*cmd, "--", "/usr/bin/python3", "-I", str(HERE), phase, *operands],
+                          env=env, close_fds=True) as child:
+        try:
+            child_fd = os.pidfd_open(child.pid)
+            try:
+                readable, _, _ = select.select((owner_fd, child_fd), (), ())
+                if owner_fd in readable:
+                    child.kill()
+                return child.wait()
+            finally:
+                os.close(child_fd)
+        finally:
+            # --collect unloads an empty scope. Remaining tools in a separate
+            # process group are still members of this specific scope.
+            stop_scope(unit)
+
+
+class ScopeStillRunning(RuntimeError):
+    pass
+
+
+def stop_scope(unit):
+    try:
+        stop = subprocess.run(["/usr/bin/systemctl", "--user", "stop", unit],
+                              env={**os.environ, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ScopeStillRunning("could not stop Claude attempt scope") from error
+    if stop.returncode and b"not loaded" not in stop.stderr and b"not found" not in stop.stderr:
+        raise ScopeStillRunning("could not stop Claude attempt scope")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except LoginUnavailable as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(LOGIN_CODES[exc.reason])
+    except RecursionError:
+        sys.exit("Claude boundary refused: workspace exceeds maximum traversal depth")
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Claude boundary refused: {exc}")

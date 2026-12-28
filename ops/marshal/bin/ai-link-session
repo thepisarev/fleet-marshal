@@ -31,10 +31,9 @@ Vocabulary::
     terminal-cleanup CAP TASK-ID ATTEMPT SESSION-ID WORKTREE STATUS
                                            stop exact terminal AI-Link session
 
-What is *not* reachable, by construction rather than by filtering: `session CLI stop`,
-`interrupt`, `key`, `control-send`, `attach`, `run`, and every Git verb except
-`worktree add`. The argv for each verb is built here from validated operands; no
-part of the request ever becomes a token of a command.
+Each request selects a fixed operation built here from validated operands.
+Git worktree preparation can roll back a newly created checkout and its task
+branch when checkout size verification fails.
 
 Exit codes: 0 ok, 64 malformed request, 65 refused, 66 no result yet,
 69 unavailable, 70 missing tool.
@@ -87,6 +86,7 @@ for package_root in (
         sys.path.insert(0, str(package_root))
         break
 
+from . import host_git
 from .agent_client import AgentClient  # noqa: E402
 from .errors import AiLinkError  # noqa: E402
 from .gitpreflight import GitResult, READ_ONLY_GIT_COMMANDS, run_preflight  # noqa: E402
@@ -757,11 +757,8 @@ def cleanup_review_context(task_id: str, worktree: PinnedDirectory, binding: dic
     assert repository is not None
     try:
         removed = execute(
-            pinned_git_argv(
-                [GIT_BIN, "worktree", "remove", "--force", str(worktree.path)],
-                repository,
-            ),
-            "terminal-cleanup", pinned_fds=(repository.fd,), cwd_fd=repository.fd,
+            [GIT_BIN, "worktree", "remove", "--force", str(worktree.path)],
+            "terminal-cleanup", git_checkout=repository,
             drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS,
         )
         if removed.returncode:
@@ -1182,20 +1179,6 @@ def _read_regular(descriptor: int, what: str, limit: int) -> bytes:
     if len(data) > limit:
         die(f"{what} exceeds {limit // 1024} KiB", 65)
     return data
-
-
-def _git_query(cwd: PinnedDirectory, gitdir_fd: int, *arguments: str) -> str:
-    completed = execute(
-        [GIT_BIN, "--git-dir=.", f"--work-tree={_fd_path(cwd.fd)}", *arguments],
-        "prepare", pinned_fds=(cwd.fd, gitdir_fd), cwd_fd=gitdir_fd
-    )
-    if completed.returncode != 0:
-        die("cannot prove the existing worktree identity", 65)
-    try:
-        return completed.stdout.decode("utf-8").strip()
-    except UnicodeDecodeError:
-        die("git returned a non-UTF-8 worktree identity", 65)
-    raise AssertionError  # pragma: no cover
 
 
 def _one_line(text: str, limit: int = 240) -> str:
@@ -2276,6 +2259,37 @@ def _reap_stale_spools(*, now: float | None = None) -> int:
         os.close(root_fd)
 
 
+def _pinned_trusted_git(*arguments: str, drop_to_agent: bool = True) -> list[str]:
+    # The caller pins the registered checkout, or its newly created review
+    # tree before handing it to the read-only task.
+    identity = ["--as-user", AGENT_USER] if drop_to_agent and os.geteuid() == 0 else []
+    return [sys.executable, "-IB", host_git.__file__, *identity, "--trusted", ".", *arguments]
+
+
+def _check_pinned_checkout_limits(repo: PinnedDirectory, verb: str, base: str,
+                                  *, drop_to_agent: bool = True) -> int:
+    return run(
+        [sys.executable, "-IB", host_git.__file__, "--check-checkout", ".", base, "30"],
+        verb, cwd_fd=repo.fd, drop_to_agent=drop_to_agent,
+    )
+
+
+def _check_new_worktree_size(repo: PinnedDirectory, worktree: PinnedDirectory, verb: str,
+                             *, drop_to_agent: bool = True) -> int:
+    checked = run(
+        [sys.executable, "-IB", host_git.__file__, "--check-materialized-checkout", "."],
+        verb, cwd_fd=worktree.fd, drop_to_agent=drop_to_agent,
+    )
+    if checked:
+        removed = execute(
+            [GIT_BIN, "worktree", "remove", "--force", str(worktree.path)],
+            verb, git_checkout=repo, pinned_fds=(worktree.fd,), drop_to_agent=drop_to_agent,
+        )
+        if removed.returncode:
+            die("could not remove worktree rejected by checkout size verification", 69)
+    return checked
+
+
 def _git_export_query(checkout: PinnedDirectory, verb: str, *arguments: str) -> bytes:
     """Run one source proof with output spooled and bounded.
 
@@ -2283,29 +2297,24 @@ def _git_export_query(checkout: PinnedDirectory, verb: str, *arguments: str) -> 
     racing in millions of untracked names therefore must not make
     ``capture_output`` consume unbounded RAM before the helper can refuse it.
     """
-    direct_drop = os.geteuid() == 0
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         try:
             process = subprocess.Popen(  # noqa: S603 - fixed Git argv, no shell
-                [
-                    GIT_BIN,
-                    "-c", "core.fsmonitor=false",
-                    "-c", "core.hooksPath=/dev/null",
-                    *arguments,
-                ],
+                _pinned_trusted_git(*arguments),
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=errors,
                 shell=False,
                 env=_pack_environment(),
+                start_new_session=True,
                 pass_fds=(checkout.fd,),
-                preexec_fn=_child_setup(checkout.fd, direct_drop),
+                preexec_fn=_child_setup(checkout.fd, False),
             )
             process.wait(timeout=TIMEOUTS[verb])
         except FileNotFoundError:
             die("git is not installed", 70)
         except subprocess.TimeoutExpired:
-            process.kill()
+            os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             die("exact-base source proof timed out", 69)
         output.seek(0)
@@ -2319,98 +2328,26 @@ def _git_export_query(checkout: PinnedDirectory, verb: str, *arguments: str) -> 
         return data
 
 
-def _git_export_optional_query(
-    checkout: PinnedDirectory, *arguments: str
-) -> bytes | None:
-    """Run a bounded optional-have proof; absent source history means full pack."""
-    direct_drop = os.geteuid() == 0
-    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-        try:
-            process = subprocess.Popen(
-                [
-                    GIT_BIN, "-c", "core.fsmonitor=false",
-                    "-c", "core.hooksPath=/dev/null", *arguments,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=errors,
-                shell=False,
-                env=_pack_environment(),
-                pass_fds=(checkout.fd,),
-                preexec_fn=_child_setup(checkout.fd, direct_drop),
-            )
-            process.wait(timeout=HAVE_PROOF_TIMEOUT)
-        except FileNotFoundError:
-            die("git is not installed", 70)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-            return None
-        if process.returncode != 0:
-            return None
-        output.seek(0)
-        data = output.read(1024 * 1024 + 1)
-        return data if len(data) <= 1024 * 1024 else None
-
-
-def _git_export_check(checkout: PinnedDirectory, *arguments: str) -> bool:
-    """Check a potentially large Git traversal without buffering its output."""
-    direct_drop = os.geteuid() == 0
-    with tempfile.TemporaryFile() as errors:
-        try:
-            process = subprocess.Popen(
-                [
-                    GIT_BIN, "-c", "core.fsmonitor=false",
-                    "-c", "core.hooksPath=/dev/null", *arguments,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=errors,
-                shell=False,
-                env=_pack_environment(),
-                pass_fds=(checkout.fd,),
-                preexec_fn=_child_setup(checkout.fd, direct_drop),
-            )
-            process.wait(timeout=HAVE_PROOF_TIMEOUT)
-        except FileNotFoundError:
-            die("git is not installed", 70)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-            return False
-        return process.returncode == 0
-
-
-def _source_export_have(
-    checkout: PinnedDirectory, base_sha: str, candidate_sha: str | None
-) -> str | None:
-    """Return a complete source-known common ancestor, or request a full pack."""
+def _source_export_have(history_git, env, credentials, base_sha, candidate_sha):
+    """Return a complete common ancestor from the same isolated store."""
     if candidate_sha is None:
         return None
-    candidate = _git_export_optional_query(
-        checkout, "rev-parse", "--verify", f"{candidate_sha}^{{commit}}"
-    )
-    if candidate is None or candidate.decode("ascii", "ignore").strip() != candidate_sha:
+    try:
+        common = subprocess.run(
+            [*history_git, "merge-base", candidate_sha, base_sha],
+            env=env, capture_output=True, timeout=HAVE_PROOF_TIMEOUT, **credentials,
+        )
+        have_sha = common.stdout.decode("ascii").strip()
+        if common.returncode or not SHA_RE.fullmatch(have_sha):
+            return None
+        closure = subprocess.run(
+            [*history_git, "rev-list", "--objects", "--no-object-names", "--missing=error", have_sha],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=HAVE_PROOF_TIMEOUT, **credentials,
+        )
+        return have_sha if closure.returncode == 0 else None
+    except (subprocess.TimeoutExpired, UnicodeDecodeError):
         return None
-    common = _git_export_optional_query(
-        checkout, "merge-base", candidate_sha, base_sha
-    )
-    if common is None:
-        return None
-    have_sha = common.decode("ascii", "ignore").strip()
-    if not SHA_RE.fullmatch(have_sha):
-        return None
-    proven = _git_export_optional_query(
-        checkout, "rev-parse", "--verify", f"{have_sha}^{{commit}}"
-    )
-    if proven is None or proven.decode("ascii", "ignore").strip() != have_sha:
-        return None
-    if not _git_export_check(
-        checkout,
-        "rev-list", "--objects", "--no-object-names", "--missing=error", have_sha,
-    ):
-        return None
-    return have_sha
 
 
 def _source_index_snapshot(checkout: PinnedDirectory) -> tuple:
@@ -2606,7 +2543,7 @@ def _source_worktree_snapshot(
 
 
 def _source_export_snapshot(
-    checkout: PinnedDirectory, verb: str, base_sha: str, repo_identity: str
+    checkout: PinnedDirectory, verb: str, repo_identity: str
 ) -> tuple[str, tuple, tuple[bytes, str]]:
     try:
         head = _git_export_query(
@@ -2616,14 +2553,6 @@ def _source_export_snapshot(
         die("registered source HEAD is not ASCII", 65)
     if not SHA_RE.fullmatch(head):
         die("registered source HEAD is not a full commit id", 65)
-    try:
-        proven = _git_export_query(
-            checkout, verb, "rev-parse", "--verify", f"{base_sha}^{{commit}}"
-        ).decode("ascii", "strict").strip()
-    except UnicodeDecodeError:
-        die("registered source commit identity is not ASCII", 65)
-    if proven != base_sha:
-        die("registered source does not contain the approved base commit", 65)
     index = _source_index_snapshot(checkout)
     # Only an empty --no-checkout clone can skip Git's apparent deletions.
     # A missing index alone says nothing about existing owner files.
@@ -2665,14 +2594,17 @@ def _pack_environment() -> dict[str, str]:
 
 
 def _write_exact_pack(
-    checkout: PinnedDirectory, output_fd: int, base_sha: str, have_sha: str | None = None
+    checkout: PinnedDirectory, output_fd: int, base_sha: str, history_git: list[str], have_sha: str | None = None
 ) -> None:
     direct_drop = os.geteuid() == 0
-    child_setup = _child_setup(checkout.fd, direct_drop)
+    def limited_setup():
+        child_setup = _child_setup(checkout.fd, direct_drop)
 
-    def setup() -> None:
-        child_setup()
-        resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_BASE_PACK_BYTES, MAX_BASE_PACK_BYTES))
+        def setup():
+            child_setup()
+            resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_BASE_PACK_BYTES, MAX_BASE_PACK_BYTES))
+
+        return setup
 
     export_deadline = time.monotonic() + TIMEOUTS["export-base"]
 
@@ -2691,14 +2623,15 @@ def _write_exact_pack(
                     stderr=errors,
                     shell=False,
                     env=_pack_environment(),
+                    start_new_session=True,
                     pass_fds=(checkout.fd,),
-                    preexec_fn=setup,
+                    preexec_fn=limited_setup(),
                 )
                 process.wait(timeout=remaining)
             except FileNotFoundError:
                 die("git or required object-list utility is not installed", 70)
             except subprocess.TimeoutExpired:
-                process.kill()
+                os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
                 die(f"{description} timed out", 69)
             if process.returncode != 0:
@@ -2733,11 +2666,8 @@ def _write_exact_pack(
             for commit, name in ((base_sha, "base"), (have_sha, "have")):
                 with paths[f"{name}.raw"].open("wb") as objects:
                     run_tool(
-                        [
-                            GIT_BIN, "-c", "core.fsmonitor=false", "-c",
-                            "core.hooksPath=/dev/null", "rev-list", "--objects",
-                            "--no-object-names", "--missing=error", commit,
-                        ],
+                        [*history_git, "rev-list", "--objects", "--no-object-names",
+                         "--missing=error", commit],
                         stdout=objects,
                         description=f"{name} closure enumeration",
                     )
@@ -2759,7 +2689,7 @@ def _write_exact_pack(
                 )
             with paths["difference"].open("rb") as objects:
                 run_tool(
-                    [GIT_BIN, "pack-objects", "--stdout"],
+                    [*history_git, "pack-objects", "--stdout"],
                     stdin=objects,
                     stdout=output_fd,
                     description="exact-base pack creation",
@@ -2769,21 +2699,22 @@ def _write_exact_pack(
     with tempfile.TemporaryFile() as errors:
         try:
             process = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-                [GIT_BIN, "pack-objects", "--stdout", "--revs"],
+                [*history_git, "pack-objects", "--stdout", "--revs"],
                 stdin=subprocess.PIPE,
                 stdout=output_fd,
                 stderr=errors,
                 shell=False,
                 env=_pack_environment(),
+                start_new_session=True,
                 pass_fds=(checkout.fd,),
-                preexec_fn=setup,
+                preexec_fn=limited_setup(),
             )
             revision_input = base_sha + (f"\n^{have_sha}" if have_sha else "") + "\n"
             process.communicate(revision_input.encode("ascii"), timeout=TIMEOUTS["export-base"])
         except FileNotFoundError:
             die("git is not installed", 70)
         except subprocess.TimeoutExpired:
-            process.kill()
+            os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             die("exact-base pack creation timed out", 69)
         if process.returncode != 0:
@@ -2930,167 +2861,188 @@ def exact_base_transfer(verb: str, operands: list[str], capability: dict) -> int
         assert checkout is not None
         try:
             head_before, index_before, status_before = _source_export_snapshot(
-                checkout, verb, base_sha, repo_identity
+                checkout, verb, repo_identity
             )
-            have_sha = (
-                _source_export_have(checkout, base_sha, candidate_sha)
-                if verb == "export-base"
-                else None
-            )
-            task_fd = _secure_spool_directory(task_dir, 0o750)
-            try:
-                pack_name = f"attempt-{attempt}.pack"
-                receipt_name = f"attempt-{attempt}.json"
-                for name in os.listdir(task_fd):
-                    if name.startswith(f"attempt-{attempt}.") and ".new-" in name:
-                        _unlink_spool_file(task_fd, name)
-                existing = _canonical_receipt(task_fd, receipt_name)
-                if existing is not None:
-                    # Schema v1 receipts are immutable operation receipts.  In
-                    # particular, source_head is the HEAD captured while the
-                    # pack was originally made, and each *_unchanged flag says
-                    # that checkout facet stayed stable during that operation.
-                    # Reuse deliberately re-emits those canonical bytes rather
-                    # than suggesting that the checkout never moved later.
-                    expected = {
-                        "attempt": attempt,
-                        "base_sha": base_sha,
-                        "packet_sha256": packet_sha,
-                        "repo_identity": repo_identity,
-                        "source_head_unchanged": True,
-                        "source_index_unchanged": True,
-                        "source_worktree_unchanged": True,
-                        "spool_path": str(task_dir / pack_name),
-                        "state": "ready",
-                        "task_id": task_id,
-                    }
-                    for key, value in expected.items():
-                        if existing.get(key) != value:
-                            die(f"existing exact-base receipt changed {key}", 65)
-                    if not isinstance(existing.get("source_head"), str) or not SHA_RE.fullmatch(
-                        existing["source_head"]
-                    ):
-                        die("existing exact-base receipt has no source HEAD", 65)
-                    schema_version = existing.get("schema_version")
-                    receipt_keys = set(expected) | {
-                        "pack_bytes",
-                        "pack_sha256",
-                        "source_head",
-                        "schema_version",
-                    }
-                    existing_have = existing.get("have_sha")
-                    if isinstance(schema_version, bool):
-                        die("existing exact-base receipt has an unknown schema", 65)
-                    if schema_version == 2:
-                        receipt_keys.add("have_sha")
-                        if not isinstance(existing_have, str) or not SHA_RE.fullmatch(existing_have):
-                            die("existing exact-base receipt has a malformed have SHA", 65)
-                    elif schema_version != 1:
-                        die("existing exact-base receipt has an unknown schema", 65)
-                    if set(existing) != receipt_keys:
-                        die("existing exact-base receipt has an unknown shape", 65)
-                    pack_fd, pack_info = _open_spool_file(
-                        task_fd, pack_name, 0o640, MAX_BASE_PACK_BYTES
-                    )
-                    assert pack_fd is not None
-                    try:
-                        if existing.get("pack_bytes") != pack_info.st_size or _hash_open_file(
-                            pack_fd, pack_info.st_size
-                        ) != existing.get("pack_sha256"):
-                            die("existing exact-base pack differs from its receipt", 65)
-                    finally:
-                        os.close(pack_fd)
-                    head_after, index_after, status_after = _source_export_snapshot(
-                        checkout, verb, base_sha, repo_identity
-                    )
-                    if (
-                        head_after != head_before
-                        or index_after != index_before
-                        or status_after != status_before
-                    ):
-                        die("source checkout changed while reusing exact-base pack", 65)
-                    sys.stdout.buffer.write(canonical_json(existing) + b"\n")
-                    return 0
-
-                try:
-                    os.stat(pack_name, dir_fd=task_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    pass
-                else:
-                    _unlink_spool_file(task_fd, pack_name)
-                if (
-                    _reap_stale_spools() + MAX_BASE_PACK_BYTES
-                    > MAX_BASE_SPOOL_BYTES
-                ):
-                    die(
-                        "exact-base spool has no quota for another bounded pack",
-                        69,
-                    )
-                temporary = pack_name + f".new-{os.getpid()}"
-                flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-                output_fd = os.open(temporary, flags, 0o600, dir_fd=task_fd)
-                try:
-                    if have_sha is None:
-                        _write_exact_pack(checkout, output_fd, base_sha)
-                    else:
-                        _write_exact_pack(checkout, output_fd, base_sha, have_sha)
-                    os.fsync(output_fd)
-                    pack_info = os.fstat(output_fd)
-                    if not 0 < pack_info.st_size <= MAX_BASE_PACK_BYTES:
-                        die("exact-base pack is empty or exceeds its bound", 65)
-                    # Keep this post-write pass: it binds the published receipt
-                    # to the final inode bytes after Git has exited.  Downstream
-                    # hashes protect different trust/TOCTOU boundaries and are
-                    # intentionally not substituted for this producer proof.
-                    pack_digest = _hash_open_file(output_fd, pack_info.st_size)
-                    if os.geteuid() == 0:
-                        os.fchown(output_fd, 0, _spool_gid())
-                    os.fchmod(output_fd, 0o640)
-                    os.fsync(output_fd)
-                finally:
-                    os.close(output_fd)
-                head_after, index_after, status_after = _source_export_snapshot(
-                    checkout, verb, base_sha, repo_identity
+            identity = pwd.getpwnam(AGENT_USER) if os.geteuid() == 0 else None
+            git_path = _fd_path(checkout.fd) if Path("/proc/self/fd").is_dir() else str(checkout.path)
+            credentials = {"pass_fds": (checkout.fd,)}
+            if identity is not None:
+                credentials.update(user=identity.pw_uid, group=identity.pw_gid, extra_groups=[])
+            with host_git.source_history(
+                git_path, binary=GIT_BIN, identity=identity, env=_pack_environment(),
+                timeout=HAVE_PROOF_TIMEOUT, pass_fds=(checkout.fd,),
+            ) as (history_git, env):
+                host_git.prove_source_ancestry(
+                    history_git, env, base_sha, timeout=HAVE_PROOF_TIMEOUT, **credentials,
                 )
-                if (
-                    head_after != head_before
-                    or index_after != index_before
-                    or status_after != status_before
-                ):
-                    try:
-                        os.unlink(temporary, dir_fd=task_fd)
-                    except FileNotFoundError:
-                        pass
-                    die("source checkout changed while creating exact-base pack", 65)
-                os.rename(temporary, pack_name, src_dir_fd=task_fd, dst_dir_fd=task_fd)
-                os.fsync(task_fd)
-                receipt = {
-                    "attempt": attempt,
-                    "base_sha": base_sha,
-                    "pack_bytes": pack_info.st_size,
-                    "pack_sha256": pack_digest,
-                    "packet_sha256": packet_sha,
-                    "repo_identity": repo_identity,
-                    "schema_version": 2 if have_sha is not None else 1,
-                    "source_head": head_after,
-                    "source_head_unchanged": True,
-                    "source_index_unchanged": True,
-                    "source_worktree_unchanged": True,
-                    "spool_path": str(task_dir / pack_name),
-                    "state": "ready",
-                    "task_id": task_id,
-                }
-                if have_sha is not None:
-                    receipt["have_sha"] = have_sha
-                _publish_receipt(task_fd, receipt_name, receipt)
-                sys.stdout.buffer.write(canonical_json(receipt) + b"\n")
-                return 0
-            finally:
-                os.close(task_fd)
+                have_sha = _source_export_have(history_git, env, credentials, base_sha, candidate_sha)
+                return _publish_exact_base(
+                    checkout, verb, task_dir, task_id, attempt, packet_sha, base_sha,
+                    repo_identity, head_before, index_before, status_before, history_git, have_sha,
+                )
+        except (host_git.UnsafeRepository, subprocess.TimeoutExpired, OSError) as error:
+            die(f"cannot prove exact-base source history: {_one_line(error)}", 65)
         finally:
             checkout.close()
     finally:
         os.close(lock_fd)
+
+
+def _publish_exact_base(
+    checkout, verb, task_dir, task_id, attempt, packet_sha, base_sha,
+    repo_identity, head_before, index_before, status_before, history_git, have_sha,
+):
+    task_fd = _secure_spool_directory(task_dir, 0o750)
+    try:
+        pack_name = f"attempt-{attempt}.pack"
+        receipt_name = f"attempt-{attempt}.json"
+        for name in os.listdir(task_fd):
+            if name.startswith(f"attempt-{attempt}.") and ".new-" in name:
+                _unlink_spool_file(task_fd, name)
+        existing = _canonical_receipt(task_fd, receipt_name)
+        if existing is not None and existing.pop("verified_source_history", None) is not True:
+            # Older receipts do not attest that their pack came from the native store.
+            _unlink_spool_file(task_fd, receipt_name)
+            existing = None
+        if existing is not None:
+            # Schema v1 receipts are immutable operation receipts.  In
+            # particular, source_head is the HEAD captured while the
+            # pack was originally made, and each *_unchanged flag says
+            # that checkout facet stayed stable during that operation.
+            # Reuse deliberately re-emits those canonical bytes rather
+            # than suggesting that the checkout never moved later.
+            expected = {
+                "attempt": attempt,
+                "base_sha": base_sha,
+                "packet_sha256": packet_sha,
+                "repo_identity": repo_identity,
+                "source_head_unchanged": True,
+                "source_index_unchanged": True,
+                "source_worktree_unchanged": True,
+                "spool_path": str(task_dir / pack_name),
+                "state": "ready",
+                "task_id": task_id,
+            }
+            for key, value in expected.items():
+                if existing.get(key) != value:
+                    die(f"existing exact-base receipt changed {key}", 65)
+            if not isinstance(existing.get("source_head"), str) or not SHA_RE.fullmatch(
+                existing["source_head"]
+            ):
+                die("existing exact-base receipt has no source HEAD", 65)
+            schema_version = existing.get("schema_version")
+            receipt_keys = set(expected) | {
+                "pack_bytes",
+                "pack_sha256",
+                "source_head",
+                "schema_version",
+            }
+            existing_have = existing.get("have_sha")
+            if isinstance(schema_version, bool):
+                die("existing exact-base receipt has an unknown schema", 65)
+            if schema_version == 2:
+                receipt_keys.add("have_sha")
+                if not isinstance(existing_have, str) or not SHA_RE.fullmatch(existing_have):
+                    die("existing exact-base receipt has a malformed have SHA", 65)
+            elif schema_version != 1:
+                die("existing exact-base receipt has an unknown schema", 65)
+            if set(existing) != receipt_keys:
+                die("existing exact-base receipt has an unknown shape", 65)
+            pack_fd, pack_info = _open_spool_file(
+                task_fd, pack_name, 0o640, MAX_BASE_PACK_BYTES
+            )
+            assert pack_fd is not None
+            try:
+                if existing.get("pack_bytes") != pack_info.st_size or _hash_open_file(
+                    pack_fd, pack_info.st_size
+                ) != existing.get("pack_sha256"):
+                    die("existing exact-base pack differs from its receipt", 65)
+            finally:
+                os.close(pack_fd)
+            head_after, index_after, status_after = _source_export_snapshot(
+                checkout, verb, repo_identity
+            )
+            if (
+                head_after != head_before
+                or index_after != index_before
+                or status_after != status_before
+            ):
+                die("source checkout changed while reusing exact-base pack", 65)
+            sys.stdout.buffer.write(canonical_json(existing) + b"\n")
+            return 0
+
+        try:
+            os.stat(pack_name, dir_fd=task_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            _unlink_spool_file(task_fd, pack_name)
+        if (
+            _reap_stale_spools() + MAX_BASE_PACK_BYTES
+            > MAX_BASE_SPOOL_BYTES
+        ):
+            die(
+                "exact-base spool has no quota for another bounded pack",
+                69,
+            )
+        temporary = pack_name + f".new-{os.getpid()}"
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        output_fd = os.open(temporary, flags, 0o600, dir_fd=task_fd)
+        try:
+            _write_exact_pack(checkout, output_fd, base_sha, history_git, have_sha)
+            os.fsync(output_fd)
+            pack_info = os.fstat(output_fd)
+            if not 0 < pack_info.st_size <= MAX_BASE_PACK_BYTES:
+                die("exact-base pack is empty or exceeds its bound", 65)
+            # Keep this post-write pass: it binds the published receipt
+            # to the final inode bytes after Git has exited.  Downstream
+            # hashes protect different trust/TOCTOU boundaries and are
+            # intentionally not substituted for this producer proof.
+            pack_digest = _hash_open_file(output_fd, pack_info.st_size)
+            if os.geteuid() == 0:
+                os.fchown(output_fd, 0, _spool_gid())
+            os.fchmod(output_fd, 0o640)
+            os.fsync(output_fd)
+        finally:
+            os.close(output_fd)
+        head_after, index_after, status_after = _source_export_snapshot(
+            checkout, verb, repo_identity
+        )
+        if (
+            head_after != head_before
+            or index_after != index_before
+            or status_after != status_before
+        ):
+            try:
+                os.unlink(temporary, dir_fd=task_fd)
+            except FileNotFoundError:
+                pass
+            die("source checkout changed while creating exact-base pack", 65)
+        os.rename(temporary, pack_name, src_dir_fd=task_fd, dst_dir_fd=task_fd)
+        os.fsync(task_fd)
+        receipt = {
+            "attempt": attempt,
+            "base_sha": base_sha,
+            "pack_bytes": pack_info.st_size,
+            "pack_sha256": pack_digest,
+            "packet_sha256": packet_sha,
+            "repo_identity": repo_identity,
+            "schema_version": 2 if have_sha is not None else 1,
+            "source_head": head_after,
+            "source_head_unchanged": True,
+            "source_index_unchanged": True,
+            "source_worktree_unchanged": True,
+            "spool_path": str(task_dir / pack_name),
+            "state": "ready",
+            "task_id": task_id,
+        }
+        if have_sha is not None:
+            receipt["have_sha"] = have_sha
+        _publish_receipt(task_fd, receipt_name, {**receipt, "verified_source_history": True})
+        sys.stdout.buffer.write(canonical_json(receipt) + b"\n")
+        return 0
+    finally:
+        os.close(task_fd)
 
 
 def import_reverse_base(operands: list[str], capability: dict) -> int:
@@ -3124,11 +3076,8 @@ def import_reverse_base(operands: list[str], capability: dict) -> int:
         # source tests have no directory-capable /proc/self/fd, so retain the
         # already no-follow validated fixture path there.
         git_path = _fd_path(checkout.fd) if Path("/proc/self/fd").is_dir() else str(checkout.path)
-        objects = (
-            f"{_fd_path(git_fd)}/objects"
-            if Path("/proc/self/fd").is_dir()
-            else str(checkout.path / ".git" / "objects")
-        )
+        if os.fstat(checkout.fd).st_uid != identity.pw_uid:
+            die("registered provider import checkout has an unexpected owner", 65)
         base_env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(AGENT_HOME),
             "USER": AGENT_USER, "LOGNAME": AGENT_USER, "LANG": "C.UTF-8",
@@ -3139,8 +3088,8 @@ def import_reverse_base(operands: list[str], capability: dict) -> int:
         }
 
         def git(*args: str, env: dict[str, str] | None = None, stdin=None):
-            return subprocess.run(
-                [GIT_BIN, "-c", f"safe.directory={git_path}", "-C", git_path, *args],
+            return host_git.run_trusted_git(
+                git_path, *args, _identity=identity if os.geteuid() == 0 else None,
                 stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=env or base_env, pass_fds=(checkout.fd, git_fd), check=False,
             )
@@ -3160,39 +3109,42 @@ def import_reverse_base(operands: list[str], capability: dict) -> int:
             status = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
             if head.returncode or status.returncode:
                 die("cannot snapshot registered provider checkout", 69)
-            index = os.open("index", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=git_fd)
-            try:
-                digest = hashlib.sha256(head.stdout + b"\0" + status.stdout)
-                for chunk in iter(lambda: os.read(index, 1024 * 1024), b""):
-                    digest.update(chunk)
-                return digest.digest()
-            finally:
-                os.close(index)
+            with host_git._source_permissions(identity if os.geteuid() == 0 else None):
+                index = os.open("index", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=git_fd)
+                try:
+                    digest = hashlib.sha256(head.stdout + b"\0" + status.stdout)
+                    for chunk in iter(lambda: os.read(index, 1024 * 1024), b""):
+                        digest.update(chunk)
+                    return digest.digest()
+                finally:
+                    os.close(index)
 
         before = snapshot()
         quarantine = Path(tempfile.mkdtemp(prefix=".session-import-", dir=BASE_SPOOL_ROOT))
         os.chmod(quarantine, 0o700)
-        qenv = {
-            **base_env,
-            "GIT_OBJECT_DIRECTORY": str(quarantine),
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects,
-        }
+        # Reverse export carries the complete closure. Verify it independently
+        # of every object, ref and configuration file in the provider checkout.
+        def quarantine_git(*args, stdin=None):
+            return subprocess.run(
+                [GIT_BIN, *args], cwd=quarantine, env=base_env, stdin=stdin,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+
+        if quarantine_git("init", "--bare", "--template=").returncode:
+            die("cannot initialize provider import quarantine", 69)
         with STREAMED_PAYLOAD_PATH.open("rb") as pack:
-            indexed = git("index-pack", "--strict", "--fix-thin", "--stdin", env=qenv, stdin=pack)
+            try:
+                host_git.check_pack_limits(pack, len(base_sha) // 2)
+            except host_git.BasePackLimit as error:
+                die(f"provider rejected the exact-base pack: {error}", 65)
+            indexed = quarantine_git("index-pack", "--threads=1", "--strict", "--stdin", stdin=pack)
         if indexed.returncode:
             die("provider rejected the exact-base pack", 65)
         pack_id = indexed.stdout.decode("ascii", "replace").split()[-1] \
             if indexed.stdout.split() else ""
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pack_id):
             die("provider import returned no exact pack identity", 65)
-        qpack = quarantine / "pack" / f"pack-{pack_id}.pack"
-        qindex = quarantine / "pack" / f"pack-{pack_id}.idx"
-        if not qpack.is_file() or not qindex.is_file():
-            die("provider import quarantine omitted pack files", 65)
-        verified = subprocess.run(
-            [GIT_BIN, "verify-pack", "-v", str(qindex)], stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=base_env, check=False,
-        )
+        verified = quarantine_git("verify-pack", "-v", f"objects/pack/pack-{pack_id}.idx")
         if verified.returncode:
             die("provider import pack verification failed", 65)
         imported = {
@@ -3200,46 +3152,32 @@ def import_reverse_base(operands: list[str], capability: dict) -> int:
             for line in verified.stdout.splitlines()
             if re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", line.split(None, 1)[0])
         }
-        closure = git(
+        closure = quarantine_git(
             "rev-list", "--objects", "--no-object-names", "--missing=error", base_sha,
-            env=qenv,
         )
         if closure.returncode:
             die("provider import pack lacks the approved commit closure", 65)
         expected = set(closure.stdout.decode("ascii").splitlines())
         if imported != expected:
             die("provider import pack contains objects outside the exact commit closure", 65)
-        pack_dir = Path(objects) / "pack"
-        os.makedirs(pack_dir, mode=0o755, exist_ok=True)
-        for source, suffix in ((qpack, "pack"), (qindex, "idx")):
-            target = pack_dir / f"pack-{pack_id}.{suffix}"
-            if target.exists():
-                target_fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                try:
-                    target_info, source_info = os.fstat(target_fd), os.fstat(source_fd)
-                    if (
-                        target_info.st_size != source_info.st_size
-                        or _hash_open_file(target_fd, target_info.st_size)
-                        != _hash_open_file(source_fd, source_info.st_size)
-                    ):
-                        die("existing provider pack identity names different bytes", 65)
-                finally:
-                    os.close(source_fd)
-                    os.close(target_fd)
-                source.unlink()
-            else:
-                os.replace(source, target)
-            os.chown(target, identity.pw_uid, identity.pw_gid)
-            os.chmod(target, 0o444)
+        try:
+            host_git.check_checkout_limits(
+                [GIT_BIN, "-C", str(quarantine)], base_sha, env=base_env,
+                timeout=host_git.IMPORT_VERIFY_TIMEOUT,
+            )
+        except host_git.BasePackLimit as error:
+            die(str(error), 65)
+        # The spool is broker-owned. Hand its already verified bytes to Git
+        # over stdin, leaving all writes under .git to the checkout owner.
+        with STREAMED_PAYLOAD_PATH.open("rb") as pack:
+            installed = git("index-pack", "--threads=1", "--strict", "--stdin", stdin=pack)
+        if installed.returncode or installed.stdout.split()[-1:] != [pack_id.encode("ascii")]:
+            die("could not install the verified provider pack", 69)
         proven = git("rev-parse", "--verify", f"{base_sha}^{{commit}}")
         if proven.returncode or proven.stdout.decode("ascii").strip() != base_sha:
             die("installed provider pack does not expose the approved base", 65)
         reference = f"refs/ai-link/import/{task_id.removeprefix('task-')}/attempt-{attempt_text}"
-        updated = execute(
-            [GIT_BIN, "update-ref", reference, base_sha], "import-base",
-            pinned_fds=(checkout.fd,), cwd_fd=checkout.fd,
-        )
+        updated = git("update-ref", reference, base_sha)
         if updated.returncode:
             die("could not retain the exact provider imported base", 69)
         if snapshot() != before:
@@ -3287,11 +3225,10 @@ class _PinnedCheckoutGit:
         if args[0] == "config" and "--get-regexp" not in args:
             raise AiLinkError("only `git config --get-regexp` is permitted in preflight")
         completed = execute(
-            pinned_git_argv([GIT_BIN, *args], self.checkout),
+            _pinned_trusted_git(*args, drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS),
             "preflight",
             pinned_fds=(self.checkout.fd,),
-            cwd_fd=self.checkout.fd,
-            drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS,
+            cwd_fd=self.checkout.fd, drop_to_agent=False,
         )
         return GitResult(
             completed.returncode,
@@ -3376,14 +3313,19 @@ def verify_existing_worktree(
                 gitfile_identity.st_ino,
             ):
                 die("existing worktree gitdir backlink names a different worktree", 65)
-            if _git_query(worktree, gitdir_fd, "symbolic-ref", "--short", "HEAD") != branch:
-                die("existing worktree is on a different task branch", 65)
+            # HEAD in the pinned worktree admin directory names the branch.
+            # Perform the ancestry proof in the registered repository without
+            # asking Git to rediscover or read the task's mutable .git file.
+            head_fd = _open_beneath(gitdir_fd, ("HEAD",), directory=False)
+            try:
+                reference = f"refs/heads/{branch}"
+                if _read_regular(head_fd, "worktree HEAD", 4096) != f"ref: {reference}\n".encode():
+                    die("existing worktree is on a different task branch", 65)
+            finally:
+                os.close(head_fd)
             ancestry = execute(
-                [GIT_BIN, "--git-dir=.", f"--work-tree={_fd_path(worktree.fd)}",
-                 "merge-base", "--is-ancestor", base, "HEAD"],
-                "prepare",
-                pinned_fds=(worktree.fd, gitdir_fd),
-                cwd_fd=gitdir_fd,
+                _pinned_trusted_git("merge-base", "--is-ancestor", base, reference),
+                "prepare", pinned_fds=(repo.fd,), cwd_fd=repo.fd, drop_to_agent=False,
             )
             if ancestry.returncode != 0:
                 die("existing worktree does not descend from the approved base", 65)
@@ -4445,6 +4387,7 @@ def execute(
     verb: str,
     stdin: bytes | None = None,
     *,
+    git_checkout: PinnedDirectory | None = None,
     pinned_fds: tuple[int, ...] = (),
     cwd_fd: int | None = None,
     agent_environment: dict[str, str] | None = None,
@@ -4466,21 +4409,15 @@ def execute(
     if argv[0] == session_cli() and os.geteuid() == 0:
         environment.update(_agent_runtime_environment())
         environment.update(agent_environment or {})
+    if git_checkout is not None:
+        cwd_fd = git_checkout.fd
+        argv = pinned_git_argv(argv, git_checkout, drop_to_agent=drop_to_agent)
+    if os.geteuid() == 0 and not drop_to_agent and (
+        argv[0] == GIT_BIN or argv[:3] == [sys.executable, "-IB", host_git.__file__]
+    ):
+        environment["HOME"] = pwd.getpwuid(0).pw_dir
     if argv[0] == GIT_BIN:
-        environment.update(
-            {
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_TERMINAL_PROMPT": "0",
-                "GIT_OPTIONAL_LOCKS": "0",
-                "GIT_NO_REPLACE_OBJECTS": "1",
-                "GIT_NO_LAZY_FETCH": "1",
-                # The base commit is already local: the preflight proved that
-                # before the owner approved the task. No network is needed and
-                # none is permitted.
-                "GIT_ALLOW_PROTOCOL": "none",
-            }
-        )
+        environment = host_git.trusted_git_env(environment)
     try:
         direct_drop = bool(pinned_fds or cwd_fd is not None) and os.geteuid() == 0
         pass_fds = tuple(dict.fromkeys((*pinned_fds, *((cwd_fd,) if cwd_fd is not None else ()))))
@@ -4510,23 +4447,18 @@ def execute(
     return completed
 
 
-def pinned_git_argv(argv: list[str], checkout: PinnedDirectory) -> list[str]:
-    """Trust only the already-pinned registered checkout for root Git.
-
-    A dedicated provider such as Grok cannot traverse the canonical
-    ``Claude provider`` home. Its privileged boundary therefore performs the
-    read-only source Git operations itself. Git's ownership guard needs an
-    explicit exception, but the exception is limited to the registry-derived,
-    no-follow pinned checkout rather than a global ``safe.directory=*``.
-    """
-    if (
-        argv
-        and argv[0] == GIT_BIN
-        and os.geteuid() == 0
-        and AGENT_USER in DEDICATED_MANAGED_USERS
-    ):
-        return [GIT_BIN, "-c", f"safe.directory={checkout.path}", *argv[1:]]
-    return argv
+def pinned_git_argv(argv: list[str], checkout: PinnedDirectory, *, drop_to_agent: bool = True) -> list[str]:
+    """Keep destination descriptors open across the direct worktree command."""
+    uid = os.geteuid()
+    if uid == 0 and drop_to_agent:
+        uid = pwd.getpwnam(AGENT_USER).pw_uid
+    if os.fstat(checkout.fd).st_uid != uid:
+        die("refusing Git metadata mutation across checkout owners", 65)
+    anchor = _fd_path(checkout.fd) if sys.platform.startswith("linux") else checkout.path
+    try:
+        return host_git.trusted_git_argv(argv[0], anchor, *argv[1:], execution_uid=uid)
+    except (OSError, host_git.UnsafeRepository) as error:
+        die(f"refusing unsafe registered checkout: {error}", 65)
 
 
 def run(
@@ -4534,12 +4466,13 @@ def run(
     verb: str,
     stdin: bytes | None = None,
     *,
+    git_checkout: PinnedDirectory | None = None,
     pinned_fds: tuple[int, ...] = (),
     cwd_fd: int | None = None,
     drop_to_agent: bool = True,
 ) -> int:
     completed = execute(
-        argv, verb, stdin, pinned_fds=pinned_fds, cwd_fd=cwd_fd,
+        argv, verb, stdin, git_checkout=git_checkout, pinned_fds=pinned_fds, cwd_fd=cwd_fd,
         drop_to_agent=drop_to_agent,
     )
     sys.stdout.buffer.write(completed.stdout[:MAX_OUTPUT_BYTES])
@@ -5331,6 +5264,12 @@ def main() -> int:
                 "result_channel": result_channel,
             }) + b"\n")
             return 0
+        size_check = _check_pinned_checkout_limits(
+            repo, verb, base, drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS,
+        )
+        if size_check:
+            repo.close()
+            return size_check
         # Prepare can recover a worktree created before its task binding was
         # published. Retire it only at the server-derived task path, with no
         # binding or mount, and after Git confirms it belongs to the pinned
@@ -5343,13 +5282,8 @@ def main() -> int:
                 if _is_mount_transition(partial.path):
                     die("unbound review worktree crosses a mount boundary", 65)
                 removed = execute(
-                    pinned_git_argv(
-                        [GIT_BIN, "worktree", "remove", "--force", str(partial.path)],
-                        repo,
-                    ),
-                    verb,
-                    pinned_fds=(repo.fd, partial.fd),
-                    cwd_fd=repo.fd,
+                    [GIT_BIN, "worktree", "remove", "--force", str(partial.path)],
+                    verb, git_checkout=repo, pinned_fds=(partial.fd,),
                     drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS,
                 )
                 if removed.returncode:
@@ -5371,12 +5305,8 @@ def main() -> int:
                 else str(destination.path)
             )
             created = run(
-                pinned_git_argv(
-                    [GIT_BIN, "worktree", "add", "--detach", "--no-checkout",
-                     destination_path, base],
-                    repo,
-                ),
-                verb, pinned_fds=(repo.fd, destination.fd), cwd_fd=repo.fd,
+                [GIT_BIN, "worktree", "add", "--detach", "--no-checkout", destination_path, base],
+                verb, git_checkout=repo, pinned_fds=(destination.fd,),
                 drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS,
             )
             if created:
@@ -5385,13 +5315,26 @@ def main() -> int:
             destination.close()
         worktree = pin_directory(str(worktree_path), "review worktree")
         assert worktree is not None
-        checkout = execute(
-            [GIT_BIN, "checkout", "--detach", base], verb,
-            pinned_fds=(worktree.fd,), cwd_fd=worktree.fd,
-            drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS,
-        )
-        if checkout.returncode:
-            worktree.close(); repo.close(); die("could not pin review worktree", 65)
+        size_check = None
+        try:
+            # Worktree add already pinned detached HEAD at base. Only populate
+            # its index and files, without moving HEAD or changing real refs.
+            checkout = execute(
+                _pinned_trusted_git("read-tree", "--reset", "-u", base,
+                                    drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS), verb,
+                pinned_fds=(worktree.fd,), cwd_fd=worktree.fd, drop_to_agent=False,
+            )
+            if checkout.returncode:
+                die("could not pin review worktree", 65)
+            size_check = _check_new_worktree_size(
+                repo, worktree, verb, drop_to_agent=AGENT_USER not in DEDICATED_MANAGED_USERS,
+            )
+            if size_check:
+                return size_check
+        finally:
+            if size_check != 0:
+                worktree.close()
+                repo.close()
         identity = pwd.getpwnam(AGENT_USER)
         if AGENT_USER in DEDICATED_MANAGED_USERS:
             _chown_review_tree(worktree.path, identity)
@@ -5647,29 +5590,41 @@ def main() -> int:
             finally:
                 worktree.close()
                 repo.close()
+        size_check = _check_pinned_checkout_limits(repo, verb, operands[3])
+        if size_check:
+            repo.close()
+            return size_check
         destination = pin_destination_parent(str(worktree_path), "worktree")
-        # The one writing Git command in the whole system, and it creates a new
-        # branch at the approved base in a directory outside the checkout. No
-        # fetch, reset, checkout, merge or push exists on this side either.
         try:
             # cwd and destination both name pinned descriptors in the child.
             # The root helper performs fchdir+setuid itself because sudo closes
             # inherited descriptors before exec.
-            return run(
-                [
-                    GIT_BIN,
-                    "worktree",
-                    "add",
-                    "--no-track",
-                    "-b",
-                    operands[2],
-                    f"{_fd_path(destination.fd)}/{destination.name}",
-                    operands[3],
-                ],
-                verb,
-                pinned_fds=(repo.fd, destination.fd),
-                cwd_fd=repo.fd,
+            created = execute(
+                [GIT_BIN, "worktree", "add", "--no-track", "-b", operands[2],
+                 f"{_fd_path(destination.fd)}/{destination.name}", operands[3]],
+                verb, git_checkout=repo, pinned_fds=(destination.fd,),
             )
+            if not created.returncode:
+                worktree = pin_directory(str(worktree_path), "worktree")
+                assert worktree is not None
+                try:
+                    size_check = _check_new_worktree_size(repo, worktree, verb)
+                finally:
+                    worktree.close()
+                if size_check:
+                    # Git worktree remove leaves the branch behind. Retire only
+                    # the new ref, and only while it still points at the base.
+                    removed = execute(
+                        [GIT_BIN, "update-ref", "--no-deref", "-d",
+                         f"refs/heads/{operands[2]}", operands[3]],
+                        verb, git_checkout=repo,
+                    )
+                    if removed.returncode:
+                        die("could not retire branch of the rejected worktree", 69)
+                    return size_check
+            sys.stdout.buffer.write(created.stdout[:MAX_OUTPUT_BYTES])
+            sys.stderr.buffer.write(created.stderr[:MAX_OUTPUT_BYTES])
+            return created.returncode
         finally:
             destination.close()
             repo.close()

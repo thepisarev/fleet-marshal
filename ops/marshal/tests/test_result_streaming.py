@@ -87,8 +87,8 @@ class EngineSpoolTests(ProStartLifecycleCase):
 
     def test_cleanup_storage_failure_does_not_park_completed_result(self):
         engine = self.engine()
-        state = SimpleNamespace(task_id="fixture")
-        def fail_after_completion(state, plan, executor, memory, spools, receipt):
+        state = SimpleNamespace(task_id="fixture", mode="ask")
+        def fail_after_completion(state, plan, executor, memory, spools, receipt, delivery):
             receipt.extend(b"verified")
             raise OSError(errno.ENOSPC, "cleanup request")
         with patch.object(engine, "_drive_with_spools", side_effect=fail_after_completion), \
@@ -140,14 +140,14 @@ class EngineSpoolTests(ProStartLifecycleCase):
         engine = self.engine()
         for code, verified in ((errno.EACCES, True), (errno.ENOSPC, False)):
             with self.subTest(code=code, verified=verified):
-                def fail(state, plan, executor, memory, spools, receipt):
+                def fail(state, plan, executor, memory, spools, receipt, delivery):
                     if verified:
                         receipt.extend(b"verified")
                     raise OSError(code, "injected")
                 with patch.object(engine, "_drive_with_spools", side_effect=fail), \
                      patch.object(engine, "_park_terminal_transfer") as park:
                     with self.assertRaises(OSError):
-                        engine._drive(None, None, None, None)
+                        engine._drive(SimpleNamespace(mode="ask"), None, None, None)
                     park.assert_not_called()
 
     def test_disk_full_spool_retains_attempt_and_retries_only_delivery(self):

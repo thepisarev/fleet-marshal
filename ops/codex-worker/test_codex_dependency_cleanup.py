@@ -1,11 +1,14 @@
 import importlib.machinery
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
+
+REAL_RUN = subprocess.run
 
 c = importlib.machinery.SourceFileLoader("dependency_cache", str(Path(__file__).with_name("worker-cache"))).load_module()
 
@@ -117,17 +120,35 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(c.prune_codex_dependencies(), 0)
 
     def test_git_is_bound_to_attempt_not_inherited_environment(self):
-        with patch.dict(os.environ, GIT_DIR="/unrelated", GIT_WORK_TREE="/unrelated"):
-            with patch.object(c.subprocess, "run", return_value=type("Result", (), {"returncode": 0, "stdout": b"tracked", "stderr": b""})()) as run:
-                self.assertEqual(c.prune_codex_dependencies(), 0)
-                self.assertNotIn("GIT_DIR", run.call_args.kwargs["env"])
-                self.assertNotIn("GIT_WORK_TREE", run.call_args.kwargs["env"])
-                self.assertEqual(run.call_args.kwargs["env"]["GIT_CEILING_DIRECTORIES"], str(self.tree.parent))
-                self.assertIn("core.fsmonitor=false", run.call_args.args[0])
-                (self.tree / ".git").unlink()
-                run.reset_mock()
-                self.assertEqual(c.prune_codex_dependencies(), 0)
-                run.assert_not_called()
+        (self.tree / ".git").unlink()
+        REAL_RUN(["git", "init", "-q", str(self.tree)], check=True)
+        projects = self.root / "registered-projects"
+        project_objects = projects / "demo/.git/objects"
+        project_objects.mkdir(parents=True)
+        (self.tree / ".git/objects/info/alternates").write_bytes(os.fsencode(project_objects) + b"\n")
+        self.meta.write_text(json.dumps({"state": "done", "project": "demo"}))
+        REAL_RUN(["git", "-C", str(self.tree), "add", "node_modules"], check=True)
+        helper = Path(__file__).resolve().parents[1] / "marshal/fleet_marshal/host_git.py"
+
+        def invoke(argv, **options):
+            if "--read-executor-profile" in argv:
+                self.assertEqual(argv[2:], [str(c.ENDPOINT_PROFILE.with_name("ai-link-verify-capability")),
+                                             "--read-executor-profile", str(c.ENDPOINT_PROFILE.with_suffix(""))])
+                return subprocess.CompletedProcess(argv, 0, f"projects_dir\t{projects}\n", "")
+            self.assertIn(argv[2], ("/usr/local/lib/ai-link/fleet_marshal/host_git.py",
+                                    "/usr/local/lib/ai-link/ai_link/host_git.py"))
+            return REAL_RUN([*argv[:2], str(helper), *argv[3:]], **options)
+
+        with patch.dict(os.environ, HOME=str(self.root), GIT_DIR="/unrelated", GIT_WORK_TREE="/unrelated"), \
+             patch.object(c.subprocess, "run", side_effect=invoke) as run:
+            self.assertEqual(c.prune_codex_dependencies(), 0)
+            self.assertEqual(run.call_args.args[0][3:], [
+                "--expected-alternates", str(project_objects), str(self.tree), "ls-files", "--", "node_modules"])
+            self.assertTrue((self.tree / "node_modules/package.js").exists())
+            (self.tree / ".git").rename(self.tree / "saved-metadata")
+            run.reset_mock()
+            self.assertEqual(c.prune_codex_dependencies(), 0)
+            run.assert_not_called()
 
     def test_codex_exception_does_not_block_worker_cleanup(self):
         for name in ("identities", "projects", "run"):

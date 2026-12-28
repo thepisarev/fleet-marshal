@@ -20,13 +20,16 @@ from pathlib import Path
 from typing import Any
 
 
+from .node_contract import TARGET_AGENTS
+
 SCHEMA_VERSION = 2
 LEGACY_SCHEMA_VERSION = 1
 # SQLite payload/projection compatibility, independent of hashed envelopes.
 # 0 is the historical unversioned DB; 1 adds capacity/terminal-cleanup shapes.
 # 2 adds waiting_question_expired and the Pro attempt expiry disposition (retention).
 # 3 requires repo-scoped manual bindings.
-CONTROL_PROJECTION_VERSION = 3
+# 4 adds checkpoint segments. 5 adds terminal rows and compact retained envelopes.
+CONTROL_PROJECTION_VERSION = 5
 
 MAX_PROMPT_BYTES = 512 * 1024
 MAX_TEXT_BYTES = 64 * 1024
@@ -113,9 +116,8 @@ def session_display_name(prompt: str, repo: str, agent: str, task_id: str) -> st
 
 # `owner` initiates but never executes; `worker` executes but never initiates.
 SOURCE_AGENTS = ("owner", "codex", "claude", "grok")
-TARGET_AGENTS = ("claude", "codex", "grok", "worker")
 AGENTS = ("codex", "claude", "grok")
-MODES = ("ask", "review", "implement", "build")
+MODES = ("ask", "review", "implement", "build", "dot")
 WRITE_MODES = ("implement",)
 # Named separately from "not a write mode" so that a gate which relaxes a rule
 # for reading has to say which modes it means, and an unknown mode falls

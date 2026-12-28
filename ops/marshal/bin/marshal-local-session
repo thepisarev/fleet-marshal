@@ -8,8 +8,8 @@ from pathlib import Path
 
 PACKAGE_NAME = "fleet_marshal"
 IMPLEMENTATION_SHA256 = {
-    "ai_link": "cb30204e45615c83499475b0e38be6902145a968261f00c2a4a1fbd5e2d0573c",
-    "fleet_marshal": "3300947b53697ed475d763624f4a7cde65a47cffdeaf149bb7d862ad8a9a4b08",
+    "ai_link": "c37f0a7475043ea61b91902b109471236cd0c6935f88a5b8845ad291f48f81d9",
+    "fleet_marshal": "c22386b2c355cf8990a6f200ab9f3ff81285d1dcdfc709212789bb86722a405f",
 }
 if PACKAGE_NAME not in IMPLEMENTATION_SHA256:
     raise SystemExit(f"unsupported package name: {PACKAGE_NAME}")

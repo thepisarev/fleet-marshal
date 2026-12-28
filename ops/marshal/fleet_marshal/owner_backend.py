@@ -234,6 +234,16 @@ class OwnerBackend:
             except ConflictError as error:
                 return self._failure(request.request_id, error).frame()
             if previous is not None:
+                # An old ownerd could cache a successful response at the
+                # intermediate "approved" state. Keep the signed response
+                # immutable, but finish its exact missing queue transition.
+                if request.operation == "approve" and not request.recovery_probe:
+                    header, _, body = previous.response.partition(b"\n")
+                    if json.loads(header)["ok"] and json.loads(body)["status"] == "approved":
+                        try:
+                            self._resume_approval(request, self.engine.task(request.args["task_id"]))
+                        except AiLinkError as error:
+                            return self._failure(request.request_id, error).frame()
                 return previous.response
             if request.recovery_only and claimed is None:
                 # An expired request may reconstruct only a decision whose
@@ -278,12 +288,13 @@ class OwnerBackend:
             return self._json(request, {"pong": True, "authority": OWNER_AUTHORITY, "operations": ["tell", "messages", "interrupt"]})
         if operation == "submit_draft":
             return self._submit(request)
-        if operation in {"approve", "answer", "cancel", "retry", "cleanup_retry"}:
+        if operation in {"approve", "answer", "cancel", "retry", "cleanup_retry", "salvage"}:
             return self._mutate_task(request)
         if operation == "accept_result":
+            from .state import has_result
             state = self.engine.task(args["task_id"])
             result_id = args["result_id"]
-            if result_id not in state.results:
+            if not has_result(state, result_id):
                 raise UsageError("result id does not belong to this task")
             if result_id not in state.accepted_results:
                 self.engine.control.append(
@@ -295,7 +306,7 @@ class OwnerBackend:
         if operation == "upload_handoff":
             return self._upload_handoff(request)
         if operation == "status":
-            return self._json(request, self.engine.task(args["task_id"]).summary())
+            return self._json(request, _owner_summary(self.engine.task(args["task_id"])))
         if operation == "messages":
             state = self.engine.task(args["task_id"])
             from .task_inputs import task_messages
@@ -317,6 +328,8 @@ class OwnerBackend:
                     ],
                 },
             )
+        if operation == "cleanup_blocked":
+            return self._json(request, self._cleanup_blocked(args.get("after", "")))
         if operation == "list":
             return self._json(request, self._list(args))
         if operation == "queue":
@@ -327,7 +340,7 @@ class OwnerBackend:
             return self._json(request, self._watch(args))
         if operation == "get":
             return self._json(
-                request, self.engine.load_result(args["task_id"], args.get("attempt"))
+                request, self.engine.load_result(args["task_id"], args.get("attempt"), dot_refresh=True)
             )
         if operation == "artifacts":
             return self._json(request, self._artifacts(args))
@@ -383,6 +396,10 @@ class OwnerBackend:
         }
         if draft.get("execution_profile") not in (None, "packet-review"):
             optional["execution_profile"] = draft["execution_profile"]
+        if "model" in draft:
+            optional["model"] = draft["model"]
+        if "node_execution_profile" in draft:
+            optional["node_execution_profile"] = draft["node_execution_profile"]
         if "test_policy" in draft:
             optional["test_policy"] = draft["test_policy"]
         if request.args.get("delegate_authorize"):
@@ -449,7 +466,7 @@ class OwnerBackend:
                 "owner"
                 if draft.get("parent_task_id") is None
                 and not request.args.get("delegate_authorize")
-                and not kind.codex_on_linux()
+                and not kind.refuses_delegation_authority()
                 and not kind.owner_read_only()
                 else None
             ),
@@ -486,6 +503,16 @@ class OwnerBackend:
             },
         )
 
+    def _resume_approval(self, request: BackendRequest, state):
+        prefix = _request_key(request.request_id)
+        if (state.status == "approved" and f"{prefix}:approve" in state.idempotency_keys
+                and f"{prefix}:queue" not in state.idempotency_keys):
+            return self.engine.approve(
+                state.task_id, request.args["packet_sha256"], channel="cli",
+                idempotency_prefix=prefix,
+            ).task
+        return state
+
     def _mutate_task(self, request: BackendRequest) -> BackendResponse:
         args = request.args
         prefix = _request_key(request.request_id)
@@ -496,9 +523,12 @@ class OwnerBackend:
             "cancel": {f"{prefix}:cancel"},
             "retry": {f"{prefix}:retry", f"{prefix}:retry-request"},
             "cleanup_retry": {f"{prefix}:cleanup-retry"},
+            "salvage": {f"salvage:{prefix}"},
         }[request.operation]
         if state.idempotency_keys.intersection(replay_keys):
-            if request.operation == "retry":
+            if request.operation == "approve":
+                state = self._resume_approval(request, state)
+            elif request.operation == "retry":
                 state = self.engine.retry(
                     state.task_id,
                     args["reason"],
@@ -523,8 +553,10 @@ class OwnerBackend:
                 args["text"],
                 idempotency_prefix=prefix,
             ).summary()
-        elif request.operation == "cleanup_retry":
-            payload = self.engine.retry_terminal_cleanup(state.task_id, idempotency_prefix=prefix).summary()
+        elif request.operation in {"salvage", "cleanup_retry"}:
+            operation = (self.engine.salvage_terminal_cleanup if request.operation == "salvage"
+                         else self.engine.retry_terminal_cleanup)
+            payload = operation(state.task_id, idempotency_prefix=prefix, expected_seq=args["expected_seq"]).summary()
         elif request.operation == "cancel":
             payload = self.engine.cancel(
                 state.task_id, args["reason"], idempotency_prefix=prefix
@@ -726,6 +758,20 @@ class OwnerBackend:
             )
         return state
 
+    def _cleanup_blocked(self, after: str) -> dict[str, Any]:
+        states = self.engine.snapshot()
+        blocked = [
+            state for task_id, state in sorted(states.items())
+            if task_id > after and state.is_terminal and (state.terminal_cleanup or {}).get("state") == "blocked"
+            and self.engine.cleanup_needs_owner(state)
+        ]
+        page = [
+            {"task_id": state.task_id, "repo": state.repo, "lane": state.lane,
+             "terminal_cleanup": state.terminal_cleanup}
+            for state in blocked[:5]
+        ]
+        return {"tasks": page, "next_after": page[-1]["task_id"] if len(blocked) > len(page) else None}
+
     def _list(self, args: dict[str, Any]) -> list[dict[str, Any]]:
         states = sorted(self.engine.snapshot().values(), key=lambda item: item.created_at)
         if args.get("state"):
@@ -734,7 +780,15 @@ class OwnerBackend:
             states = [state for state in states if state.lane == args["lane"]]
         if not args.get("include_terminal", False):
             states = [state for state in states if not state.is_terminal]
-        return [state.summary() for state in states[-MAX_LIST_TASKS:]]
+        # Limit history, never outstanding decisions. Select older decisions
+        # from the same snapshot so the bot can count and page without races.
+        decisions = [
+            state for state in states[:-MAX_LIST_TASKS]
+            if state.status in {"awaiting_approval", "waiting"}
+            or (state.status == "prepared" and state.mode != "dot" and not state.run_authorization)
+            or state.open_questions()
+        ]
+        return [_owner_summary(state) for state in decisions + states[-MAX_LIST_TASKS:]]
 
     def _queue(self, lane: str | None) -> dict[str, list[dict[str, Any]]]:
         return {
@@ -786,9 +840,11 @@ class OwnerBackend:
             ledger = self.engine.ledger
             if hasattr(ledger, "task_events"):  # control service: bounded window
                 records = ledger.task_events(args["task_id"], args["since_seq"], MAX_WATCH_EVENTS)
-            else:  # local single-file ledger (pinned journal format, see tests)
+            else:
+                from .broker import task_history
+
                 records = [
-                    record for record in ledger.read_verified()
+                    record for record in task_history(ledger.read_verified())
                     if record["task_id"] == args["task_id"] and record["seq"] > args["since_seq"]
                 ][:MAX_WATCH_EVENTS]
             state = self.engine.task(args["task_id"])
@@ -884,6 +940,16 @@ def _task_id_for_request(request_id: str) -> str:
     # second task on exact retry.
     value = uuid.UUID(request_id.removeprefix("req-"))
     return f"task-{value}"
+
+
+def _owner_summary(state):
+    summary = state.summary()
+    if state.mode == "dot" and state.status == "awaiting_approval":
+        from .dot import signed_message
+
+        summary.update(dot_message=signed_message(state.packet),
+                       dot_category=state.packet["dot_category"])
+    return summary
 
 
 def _task_phase(state: Any) -> str:

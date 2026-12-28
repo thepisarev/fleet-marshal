@@ -19,13 +19,13 @@ PUBLIC_PACKAGE_FILES = frozenset("""
 __init__.py adapters/__init__.py adapters/base.py adapters/codex_pro.py adapters/grok.py
 adapters/heavy_worker.py adapters/kzc_claude.py adapters/read_agent.py agent_capability.py
 agent_client.py agent_protocol.py app_server.py authority.py base_import.py blobstore.py broker.py
-cli.py codex_records.py config.py core_profile.py delegation.py engine.py errors.py events.py
-evidence.py execution_routes.py gates.py gitpreflight.py group_refresh.py handoff.py host_lanes.py
+agent_node_grants.py cli.py claude_node_auth.py claude_onboarding.py claude_pair_transaction.py closed_node_agent.py codex_onboarding.py codex_records.py compact_task.py compaction.py control_compaction.py config.py core_profile.py delegation.py dot.py dot_worker.py engine.py errors.py events.py
+evidence.py execution_routes.py gates.py gitpreflight.py group_refresh.py handoff.py question_marks.py question_notice.py host_git.py host_lanes.py
 identity_floor.py implement_brief.py ingress.py install_trust.py inventory.py inventory_source.py
-investigator.py kz_capability.py lanes.py ledger.py linux_node_catalog.py live_supervisor.py
-marshal_output.py memory.py memory_index.py naming.py node_add.py node_add_protocol.py
-node_add_release.py nodes.py owner_backend.py owner_client.py owner_protocol.py pg_test.py
-placement.py pro_codex_capacity.py pro_retention.py profiles/__init__.py profiles/public.py
+investigator.py kz_capability.py lanes.py ledger.py linux_node_catalog.py linux_node_sweep.py live_supervisor.py
+marshal_output.py memory.py memory_index.py naming.py node_add.py node_add_protocol.py repo_add.py
+node_add_release.py node_contract.py node_execution_profiles.py nodes.py owner_backend.py owner_client.py owner_protocol.py pg_test.py
+placement.py pro_codex_capacity.py pro_retention.py pro_salvage.py node_books.py pushed_results.py shadow_reports.py node_reports.py profiles/__init__.py profiles/public.py
 prompts.py provider_watchdog.py providers.py provision.py receipts.py registry.py
 remote_capability.py result_transfer.py resultfile.py results.py retention.py roles.py
 scan_values.py scheduler.py state.py task_inputs.py topology.py util.py verify.py

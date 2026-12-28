@@ -12,7 +12,7 @@ ENDPOINT = "ai-link-codex-task"
 REMOTE_ENDPOINT = "/usr/local/libexec/ai-link/" + ENDPOINT
 VERBS = frozenset({
     "health", "preflight", "prepare", "import-base", "export-base", "start",
-    "status", "get", "manifest", "chunk", "cancel", "cleanup",
+    "status", "get", "manifest", "chunk", "cancel", "cleanup", "dot-send", "dot-poll",
 })
 EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 HEALTH_OPERANDS = ("health", "task-00000000-0000-4000-8000-000000000000", "1")

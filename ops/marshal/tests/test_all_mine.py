@@ -1,6 +1,7 @@
 """Explicit recovery crosses sessions, never configured principals."""
 import copy
 import json
+import os
 from contextlib import redirect_stdout
 from io import StringIO
 from unittest import mock
@@ -10,14 +11,46 @@ from fleet_marshal.agent_capability import claims_for_state, mint, verify
 from fleet_marshal.core_profile import CODEX_MAC, COORDINATOR
 from fleet_marshal.errors import ForbiddenError
 from fleet_marshal.registry import load_registry
+from fleet_marshal.state import TaskState
 from .harness import BASE_SHA
 from . import test_remote_sessions as remote
 
 
 class AllMineTests(remote.RemoteSessionTests):
+    def test_stuck_lists_delays_from_the_broker_in_the_requested_session_boundary(self):
+        first = self.submit(prompt="Current session")["task"]["task_id"]
+        second = self.submit(prompt="Other session", nonce="b" * 64)["task"]["task_id"]
+        original = TaskState.summary
+
+        def delayed(state):
+            return {**original(state), "target_preflight_defer_detail": "worker low on disk",
+                    "target_preflight_retry_at": "2026-12-10T22:00:00Z"}
+
+        client = mock.Mock(server_bound=True, command=["ssh", "fixture"])
+        client.call.side_effect = lambda operation, request, **kwargs: self.call(operation, request)
+        config = mock.Mock(owner=None, agent={"server_bound": True})
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(TaskState, "summary", delayed), \
+             mock.patch.object(cli, "load_config", return_value=config), \
+             mock.patch.object(cli, "build_owner_client", side_effect=AssertionError("owner RPC")), \
+             mock.patch.object(cli, "build_engine", side_effect=AssertionError("owner ledger")), \
+             mock.patch.object(cli, "_agent_client", return_value=client):
+            for flags, expected in (([], {first}), (["--all-mine"], {first, second})):
+                with self.subTest(flags=flags), redirect_stdout(StringIO()) as output:
+                    self.assertEqual(cli.run_cli(["stuck", "--json", *flags]), 0)
+                    entries = json.loads(output.getvalue())
+                    self.assertEqual({item["id"] for item in entries}, expected)
+                    for item in entries:
+                        self.assertIn("worker low on disk", item["reason"])
+                        self.assertIn("2026-12-10T22:00:00Z", item["reason"])
+                        self.assertEqual(item["command"].split(),
+                                         ["ai-link", "agent-status", item["id"], *flags])
+                        self.assertFalse(item["needs_owner"])
+        self.assertEqual([call.args[0] for call in client.call.call_args_list],
+                         ["children", "children"])
+
     def test_large_discovery_pages_are_bounded_and_cli_collects_all(self):
         roots = [self.submit(prompt=str(i))['task']['task_id'] for i in range(3)]
-        from fleet_marshal.state import TaskState
         original = TaskState.summary
         def large(state, *args, **kwargs):
             return {**original(state, *args, **kwargs), 'diagnostic': 'x' * 900000}
@@ -45,9 +78,27 @@ class AllMineTests(remote.RemoteSessionTests):
             self.assertTrue(next(item for item in result['children'] if item['task_id'] == roots[0])['summary_truncated'])
             self.assertEqual(len(result['children']), 3)
 
+    def test_truncated_discovery_summary_keeps_unanswered_questions(self):
+        task_id = self.submit()["task"]["task_id"]
+        original = TaskState.summary
+        open_question = dict(question_id="q-open", kind="clarification", text="Which file?", answer=None)
+        answered = dict(question_id="q-old", kind="clarification", text="Old?", answer="yes")
+
+        def large(state):
+            return {**original(state), "status": "waiting", "diagnostic": "x" * 3_000_000,
+                    "questions": [answered, open_question]}
+
+        with mock.patch.object(TaskState, "summary", large):
+            result = self.call("children", {"own_session": True, "all_mine": True, "cursor": ""})
+        self.assertEqual(result["children"], [{
+            "task_id": task_id, "status": "waiting", "summary_truncated": True,
+            "questions": [open_question], "last_seq": self.store.agent_state(task_id).last_seq,
+        }])
+        rendered = cli._describe_remote(result["children"][0], agent=True, all_mine=True)
+        self.assertIn(f"ждёт ответа: q-open — alink answer {task_id} q-open --all-mine", rendered)
+
     def test_listing_builds_summaries_without_holding_the_authority_lock(self):
         # Build summaries outside the lock so admissions can proceed during a listing.
-        from fleet_marshal.state import TaskState
         roots = [self.submit(prompt=f"lock {i}")['task']['task_id'] for i in range(2)]
         held = []
         original = TaskState.summary
@@ -63,7 +114,6 @@ class AllMineTests(remote.RemoteSessionTests):
 
     def test_unfiltered_page_summarises_only_that_page(self):
         # Only tasks on the requested page need summaries.
-        from fleet_marshal.state import TaskState
         roots = sorted(self.submit(prompt=f"page {i}")['task']['task_id'] for i in range(5))
         calls = []
         original = TaskState.summary
@@ -167,6 +217,33 @@ class AllMineTests(remote.RemoteSessionTests):
         operations = [call.args[0] for call in client.call.call_args_list]
         self.assertEqual(operations, ["family_answer", "family_cancel"])
         self.assertTrue(all(call.args[1]["all_mine"] for call in client.call.call_args_list))
+
+    def test_cli_compacted_get_stops_before_reading_more_result_chunks(self):
+        task = dict(task_id='task-demo', status='completed', lane='fixture', mode='review', repo='demo',
+                    compacted=True, prompt_available=False, result_available=False)
+        for server_bound in (False, True):
+            for flags in ([], ['--json']):
+                client = mock.Mock(server_bound=server_bound)
+                client.call.return_value = dict(ok=True, task_id=task['task_id'], task=task, result=None)
+                output = StringIO()
+                with mock.patch.object(cli, '_agent_client', return_value=client), \
+                     mock.patch.object(cli, '_agent_capability', return_value=None), redirect_stdout(output):
+                    self.assertEqual(cli.run_cli(['agent-get', task['task_id'], *flags]), 0)
+                client.call.assert_called_once()
+                if flags:
+                    self.assertEqual(json.loads(output.getvalue()), client.call.return_value)
+                else:
+                    for marker in ('compacted', 'task text', 'result'):
+                        self.assertIn(marker, output.getvalue())
+
+    def test_cli_all_mine_requests_family_messages(self):
+        client = mock.Mock(server_bound=True)
+        client.call.return_value = {"ok": True, "messages": []}
+        with mock.patch.object(cli, '_agent_client', return_value=client), \
+             mock.patch.object(cli, '_agent_capability', return_value=None), redirect_stdout(StringIO()):
+            self.assertEqual(cli.run_cli(["agent-messages", "task-demo", "--all-mine"]), 0)
+        client.call.assert_called_once_with("family_messages", {"task_id": "task-demo", "all_mine": True},
+                                            capability=None)
 
     def test_cli_explicit_flag_reaches_remote_request(self):
         client = mock.Mock(server_bound=True, command=['ssh', 'fixture'])

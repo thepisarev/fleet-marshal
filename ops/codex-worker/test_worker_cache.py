@@ -767,12 +767,12 @@ class InstalledDependencyRetentionTests(unittest.TestCase):
 
     def test_last_use_change_during_scan_prevents_stale_eviction(self):
         target = self.sample('a' * 64, age=4)
-        original = c.dependency_tree_bytes
-        def touch_after_sizing(fd):
-            size = original(fd)
+        original = c.tree_bytes
+        def touch_after_sizing(fd, **options):
+            size = original(fd, **options)
             os.utime(target, None)
             return size
-        with patch.object(c, 'dependency_tree_bytes', side_effect=touch_after_sizing):
+        with patch.object(c, 'tree_bytes', side_effect=touch_after_sizing):
             self.assertEqual(self.trim(0), 20)
         self.assertTrue(target.exists())
 
@@ -969,6 +969,22 @@ class CodexSessionRotationTests(unittest.TestCase):
             self.write_session(str(cwd))
             self.assertEqual(self.run_rotation(), 0)
             self.assertTrue(self.session.exists())
+
+    def test_promoted_write_rotates_even_with_legacy_useful_flag(self):
+        meta = self.attempt / 'meta.json'
+        success = dict(state='done', mode='write', work_preserved=True, exit_code=0,
+                       worktree_dirty=False, branch_matches=True, exact_base_parent=True,
+                       single_non_merge_commit=True)
+        for changes in (dict(state='crashed'), dict(worktree_dirty=True), dict(branch_matches=False)):
+            meta.write_text(json.dumps({**success, **changes}))
+            self.assertEqual(self.run_rotation(), 0)
+        meta.write_text(json.dumps(success))
+        marker = self.attempt / 'needs-finalize.json'
+        marker.touch()
+        self.assertEqual(self.run_rotation(), 0)
+        marker.unlink()
+        self.assertEqual(self.run_rotation(), 1)
+        self.assertFalse(self.session.exists())
 
     def test_rescue_missing_metadata_and_failed_inspection_preserve(self):
         self.assertEqual(self.run_rotation(rc=1), 0)
@@ -1746,6 +1762,122 @@ exec /bin/bash "$@"
         self.assertFalse(old.exists())
         self.assertTrue(fresh.exists() and other.exists() and results.exists())
 
+    def test_orphan_pruning_respects_age_usage_and_service_paths(self):
+        projects = self.root / "projects"
+        old = time.time() - 2 * c.DAY
+        for name in ("orphan", "live", "used", "locked", "unsafe-passport",
+                     ".conformance-probe", ".pruned.fixture", ".service", "fresh"):
+            target = projects / name
+            target.mkdir()
+            (target / "data").write_text("keep until eligible")
+            if name != "fresh":
+                os.utime(target, (old, old))
+        (self.root / "run/live.pid").write_text(str(os.getpid()))
+        (self.root / "identities/unsafe-passport.json").symlink_to(self.root / "missing")
+        (projects / "linked").symlink_to(projects / ".service")
+        with c.descriptor(c.directory(projects / "locked")) as locked, \
+             patch.object(c, "tree_unused", side_effect=lambda target, fd: target.name != "used"):
+            fcntl.flock(locked, fcntl.LOCK_EX)
+            self.assertEqual(c.prune(), 1)
+        self.assertEqual({path.name for path in projects.iterdir()},
+                         {"fresh", "live", "used", "locked", "unsafe-passport", "linked",
+                          ".conformance-probe", ".pruned.fixture", ".service"})
+
+    def test_orphan_that_gets_an_identity_during_scan_is_preserved(self):
+        target = self.mirror("claimed")
+        passport = self.root / "identities/claimed.json"
+        passport.unlink()
+        old = time.time() - 2 * c.DAY
+        os.utime(target, (old, old))
+
+        def inspect(path, fd):
+            passport.write_text("{}")
+            return True
+
+        with patch.object(c, "tree_unused", side_effect=inspect):
+            self.assertEqual(c.prune(), 0)
+        self.assertTrue((target / "source").exists())
+        self.assertTrue(passport.exists())
+
+    def test_project_budget_keeps_live_used_busy_and_prepared_copies(self):
+        names = ("live", "used", "busy", "prepared", "abandoned", "finished", "newest")
+        for index, name in enumerate(names):
+            target = self.mirror(name, 2 - index / 4)
+            (target / ".worker").mkdir()
+            (target / ".worker/data").write_bytes(bytes(128))
+            # Cloned dependencies share blocks with the image; not budgeted.
+            (target / "node_modules").mkdir()
+            (target / "node_modules/clone").write_bytes(bytes(4096))
+        expired = self.mirror("expired")
+        (self.root / "run/live.pid").write_text(str(os.getpid()))
+        (self.root / "run/abandoned.pid").write_text("12345")
+        for name in ("used", "busy", "finished", "newest"):
+            (self.root / "run" / (name + ".finished")).touch()
+        with c.descriptor(c.directory(self.root / "projects/busy")) as busy, \
+             patch.object(c, "tree_unused", side_effect=lambda target, fd: target.name != "used"), \
+             patch.object(c, "pid_reused", side_effect=lambda path, pid: pid == 12345), \
+             patch.dict(os.environ, AI_LINK_WORKER_PROJECT_BUDGET_BYTES="700"):
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            self.assertEqual(c.prune(), 3)
+        self.assertFalse(expired.exists())
+        for name in ("abandoned", "finished"):
+            self.assertFalse((self.root / "projects" / name).exists())
+            self.assertFalse((self.root / "identities" / (name + ".json")).exists())
+        for name in ("live", "used", "busy", "prepared", "newest"):
+            self.assertTrue((self.root / "projects" / name / ".worker/data").exists())
+
+    def test_successful_finish_leaves_copy_eligible_for_later_budget_pruning(self):
+        target = self.mirror("finished", 0)
+        (target / ".worker").mkdir()
+        (target / ".worker/data").write_bytes(b"retained")
+        with c.descriptor(c.directory(target)) as fd:
+            c.clean_outputs("finished", fd)
+        (target / ".worker").mkdir(exist_ok=True)
+        (target / ".worker/data").write_bytes(b"retained")
+        with patch.object(c, "clean_outputs", wraps=c.clean_outputs) as clean:
+            self.assertEqual(c.prune(), 0)
+            clean.assert_not_called()
+        with patch.dict(os.environ, AI_LINK_WORKER_PROJECT_BUDGET_BYTES="0"):
+            # The budget walk is throttled to once an hour.
+            self.assertEqual(c.prune(), 0)
+            (self.root / "run/project-budget.stamp").unlink()
+            self.assertEqual(c.prune(), 1)
+        self.assertFalse(target.exists())
+
+    def test_cloned_node_modules_do_not_count_toward_the_project_budget(self):
+        target = self.mirror("finished", 0)
+        (target / "source").unlink()
+        (target / "node_modules").mkdir()
+        (target / "node_modules/clone").write_bytes(bytes(4096))
+        (self.root / "run/finished.finished").write_bytes(c.CLEANED_MARKER)
+        with patch.dict(os.environ, AI_LINK_WORKER_PROJECT_BUDGET_BYTES="1"):
+            self.assertEqual(c.prune(), 0)
+        self.assertTrue(target.exists())
+
+    def test_disappearing_file_does_not_hide_live_project_size(self):
+        live = self.mirror("live", 0)
+        (live / "data").write_bytes(bytes(128))
+        (live / "vanishing").touch()
+        (self.root / "run/live.pid").write_text(str(os.getpid()))
+        finished = self.mirror("finished", 0)
+        (finished / "node_modules").mkdir()
+        (finished / "node_modules/data").write_bytes(b"dependency")
+        (self.root / "run/finished.finished").write_bytes(c.CLEANED_MARKER)
+        original = os.listdir
+        live_inode = live.stat().st_ino
+
+        def listdir(path):
+            names = original(path)
+            if isinstance(path, int) and os.fstat(path).st_ino == live_inode:
+                (live / "vanishing").unlink()
+            return names
+
+        with patch.object(c.os, "listdir", side_effect=listdir), \
+             patch.dict(os.environ, AI_LINK_WORKER_PROJECT_BUDGET_BYTES="140"):
+            self.assertEqual(c.prune(), 1)
+        self.assertTrue(live.exists())
+        self.assertFalse(finished.exists())
+
     def test_live_pid_and_locked_transfer_survive(self):
         live, transfer = self.mirror("live"), self.mirror("transfer")
         (self.root / "run/live.pid").write_text(str(os.getpid()))
@@ -1839,7 +1971,7 @@ exec /bin/bash "$@"
         self.assertEqual(c.prune(), 0)  # dependency mirror is retained
         self.assertFalse((target / "source").exists())
         self.assertTrue((deps / "keep").exists())
-        self.assertFalse((self.root / "run/retry.finished").exists())
+        self.assertEqual((self.root / "run/retry.finished").read_bytes(), c.CLEANED_MARKER)
 
     def test_new_transfer_clears_completion_before_exec(self):
         target = self.mirror("reuse", 0)
@@ -1869,7 +2001,7 @@ exec /bin/bash "$@"
         self.assertTrue((self.root / "run/unreadable.finished").exists())
         c.prune()
         self.assertFalse(nested.exists())
-        self.assertFalse((self.root / "run/unreadable.finished").exists())
+        self.assertEqual((self.root / "run/unreadable.finished").read_bytes(), c.CLEANED_MARKER)
 
     def test_directory_replaced_by_symlink_cannot_delete_external_files(self):
         target = self.mirror("replacement", 0)
@@ -2073,7 +2205,7 @@ exec /bin/bash "$@"
         for url in ('https://private.example/a.tgz', 'file:../a.tgz',
                     'https://registry.npmjs.org/@private/a/-/a.tgz',
                     'https://registry.npmjs.org/a/-/a.tgz?token=synthetic-npm-token-for-tests',
-                    'https://registry.npmjs.org.evil.example/a/-/a.tgz'):
+                    'https://registry.npmjs.org.untrusted.example/a/-/a.tgz'):
             (self.root / 'package-lock.json').write_text(json.dumps({'lockfileVersion': 3,
                 'packages': {'node_modules/a': {'integrity': integrity, 'resolved': url}}}))
             self.assertEqual(c.lockfile_archives(self.root), set())

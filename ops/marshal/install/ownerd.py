@@ -32,7 +32,7 @@ from fleet_marshal.owner_backend import (
     OwnerBackend,
     parse_backend_request,
 )
-from fleet_marshal.registry import load_registry
+from fleet_marshal.registry import LiveRegistry
 
 
 SOCKET_MODE = 0o600
@@ -177,7 +177,8 @@ def build_backend(arguments) -> OwnerBackend:
         store=store,
         ledger=ControlLedger(control),
         control=control,
-        registry=load_registry(Path(arguments.registry)),
+        registry=LiveRegistry(Path(arguments.registry)),
+        node_state_dir=Path(arguments.node_state) if arguments.node_state else None,
     )
     return OwnerBackend(
         engine,
@@ -194,6 +195,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state", default="/var/lib/ai-link-owner/client")
     parser.add_argument("--receipts", default="/var/lib/ai-link-owner/backend-rpc")
     parser.add_argument("--registry", default="/etc/ai-link/registry.json")
+    parser.add_argument(
+        "--node-state", default="/var/lib/ai-link",
+        help="shared node lifecycle directory (read-only for ownerd; controld writes it)",
+    )
     parser.add_argument("--owner-uid", type=int, default=os.getuid())
     parser.add_argument("--check", action="store_true")
     arguments = parser.parse_args(argv)

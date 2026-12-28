@@ -40,6 +40,8 @@ for line in sys.stdin:
                   flush=True)
             continue
         result = {"data": [{"model": model} for model in models]}
+        if (home / "endless").exists():
+            result["nextCursor"] = "more"
     print(json.dumps({"id": request["id"], "result": result}), flush=True)
 """)
         self.binary.chmod(0o700)
@@ -56,6 +58,14 @@ for line in sys.stdin:
 
     def calls(self):
         return len((self.home / "calls").read_text().splitlines())
+
+    def test_positive_check_stops_before_pagination_limit(self):
+        (self.home / "endless").touch()
+        self.assertEqual(self.check(), 0)
+        self.assertEqual(self.calls(), 1)
+        row, = json.loads((self.run / "model-catalog.json").read_text()).values()
+        self.assertIsNone(row[2])  # No truncated snapshot.
+        self.assertEqual(self.check("missing"), 2)
 
     def test_concurrent_then_sequential_checks(self):
         with concurrent.futures.ThreadPoolExecutor(4) as pool:

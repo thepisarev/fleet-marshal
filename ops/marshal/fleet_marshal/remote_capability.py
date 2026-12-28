@@ -26,19 +26,25 @@ from .delegation import reverse_base_transfer_allowed
 from .retention import retention_enabled
 from .errors import AiLinkError
 from .events import TARGETED_TEST_FEATURE, TARGETED_TEST_POLICY
-from .execution_routes import ExecutionRoute, READ_AGENT_PROTOCOL, legacy_route
-from .investigator import READ_PROFILES, WRITE_PROFILES, profile_for
+from .execution_routes import ExecutionRoute, READ_AGENT_PROTOCOL, legacy_route, transport_for, node_protocol
+from .investigator import READ_PROFILES, profile_for
 from .kz_capability import (
     delegated_base_transfer_allowed,
     fencing_identity,
+    named_linux_base_target,
     recorded_memory,
     result_global_index,
+)
+from .node_contract import (
+    CLAUDE_MODEL, CLAUDE_MODEL_UPGRADE, CLAUDE_WRITE_SCOPE_REQUIRED, PROFILE_BINDING_FIELDS,
+    PROFILE_DIGEST_RE, PROFILE_NAME_RE, claude_write_scope_error, profile_receipt_error,
+    supports_claude_models, valid_claude_model,
 )
 from .lanes import lane_for, lane_target
 from .prompts import build_envelope, build_investigation_packet, build_review_packet
 from .registry import Registry
 from .result_transfer import MAX_CHUNK_BYTES
-from .state import TaskState, terminal_cleanup_binding, pro_expiry_due, pro_result_delivered
+from .state import TaskState, linux_cleanup_lane, terminal_cleanup_attempt, terminal_cleanup_binding, pro_expiry_due, pro_result_delivered, pro_work_discard_due
 from .task_inputs import with_initial_inputs
 from .util import canonical_json, hash_object, SHA_RE, sha256
 from .topology import recorded_kind
@@ -46,6 +52,9 @@ from .topology import recorded_kind
 
 SCHEMA_VERSION = 1
 TOKEN_TTL_SECONDS = 900
+# Both archive publication and verification can read several GiB over a slow disk.
+# Leave room for transport setup inside the remote client's one-hour deadline.
+SALVAGE_TIMEOUT_SECONDS = 3300
 EMPTY_SHA256 = sha256(b"")
 HEALTH_OPERANDS = ("health", "task-00000000-0000-4000-8000-000000000000", "1")
 #: The execution binding every remote capability carries, and the exact tuple a
@@ -77,8 +86,8 @@ CLAIM_KEYS = {
 #: starts stamping an epoch second, and only then does a floor start refusing
 #: anything.  A required field here would have been a flag day across an SSH
 #: boundary, which is the one place a flag day cannot be coordinated.
-OPTIONAL_CLAIM_KEYS = {"authority_epoch", "authority_id", "authority_key_id", "capacity_class",
-                       "expire_attempts", "test_policy", *BINDING_CLAIM_KEYS}
+OPTIONAL_CLAIM_KEYS = {*PROFILE_BINDING_FIELDS, "authority_epoch", "authority_id", "authority_key_id", "capacity_class",
+                       "expire_attempts", "discard_work", "salvage", "test_policy", "model", *BINDING_CLAIM_KEYS}
 
 
 def _b64(data: bytes) -> str:
@@ -110,7 +119,17 @@ def execution_generation(state: TaskState) -> int:
     return len(state.results) + 1
 
 
-def accepted_codex_launch(state: TaskState, prompt: bytes, capability: bytes | None, memory: Any) -> tuple[bytes, bytes]:
+def investigation_prompt(state: TaskState) -> bytes:
+    # The journaled receipt belongs to this attempt and survives center restart.
+    # Claude model selection and JSON scope shipped in the same node release.
+    receipt = (state.target_preflight or {}).get("receipt")
+    return build_investigation_packet(
+        state.packet, state.packet_sha256, json_scope=supports_claude_models(receipt),
+    )
+
+
+def accepted_codex_launch(state: TaskState, prompt: bytes, capability: bytes | None, memory: Any,
+                          *, require_recorded_match: bool = False) -> tuple[bytes, bytes]:
     """Replay a known historical template only when the ledger binds its exact bytes.
 
     A deployment must not silently change an accepted attempt's identity. The
@@ -125,11 +144,15 @@ def accepted_codex_launch(state: TaskState, prompt: bytes, capability: bytes | N
     current = launch(prompt)
     acceptance = state.prompt_acceptance
     delivered = bool(state.prompt_accepted and acceptance and acceptance.get("delivery_id"))
+    scoped_claude = (state.packet.get("target_agent") == "claude"
+                     and "node_execution_profile" in state.packet
+                     and profile_for(state.packet) == "investigate-readonly")
     # Preparation can bind bytes remotely and then fail before acceptance.
-    # Only terminal cleanup may replay those bytes, and only against the
-    # exact plan the authority recorded BEFORE crossing the remote boundary.
+    # A scoped Claude start may have crossed the boundary before a center
+    # upgrade. Resume it using the recorded plan even before acceptance.
+    # Cancellation and terminal cleanup also use this pre-boundary plan.
     prepared = bool(not state.prompt_accepted
-                    and getattr(state, "status", None) in {"failed", "cancelled"}
+                    and (scoped_claude or getattr(state, "status", None) in {"cancelling", "failed", "cancelled"})
                     and state.session and state.session.get("session_id") == state.task_id
                     and SHA_RE.fullmatch(str(state.session.get("acceptance_plan_sha256", ""))))
     if (not state.session or not state.session.get("session_id")
@@ -143,6 +166,7 @@ def accepted_codex_launch(state: TaskState, prompt: bytes, capability: bytes | N
                 mode="write" if state.mode == "implement" else "read-only",
                 execution_binding=execution_binding(state),
                 execution_profile=state.packet.get("execution_profile", "packet-review"),
+                model=state.packet.get("model"),
                 test_policy=state.packet.get("test_policy"),
             ) == state.session["acceptance_plan_sha256"]
         return hash_object({"task_id": state.task_id, "attempt": state.attempt,
@@ -177,15 +201,19 @@ def accepted_codex_launch(state: TaskState, prompt: bytes, capability: bytes | N
                 build_review_packet(state.packet, state.packet_sha256),))
     elif profile_for(state.packet) in READ_PROFILES:
         historical_prompts = (build_investigation_packet(
-            state.packet, state.packet_sha256, native_subagents=native, text_questions=questions)
+            state.packet, state.packet_sha256, native_subagents=native, text_questions=questions,
+            json_scope=json_scope)
+            for json_scope in ((True, False) if scoped_claude else (False,))
             for questions in (True, False) for native in (True, False))
     else:
-        return prompt, current
+        historical_prompts = ()
     for historical in historical_prompts:
         historical = with_initial_inputs(state, historical)
         candidate = launch(historical)
         if matches(candidate):
             return historical, candidate
+    if require_recorded_match:
+        raise AiLinkError("cannot reconstruct the recorded Codex launch")
     # Unknown drift retains the existing downstream refusal, never a new identity.
     return prompt, current
 
@@ -195,15 +223,17 @@ def execution_payload(
     provider: str,
     *,
     managed_agent_capability: bytes | None = None,
+    project_operands: bool = False,
+    require_recorded_match: bool = False,
 ) -> bytes:
-    if provider == "codex":
+    if provider == "codex" or project_operands:
         if state.mode == "implement":
             prompt = build_envelope(
                 state.packet, recorded_memory(state), state.packet_sha256,
                 execution_generation(state),
             )
         elif profile_for(state.packet) in READ_PROFILES:
-            prompt = build_investigation_packet(state.packet, state.packet_sha256)
+            prompt = investigation_prompt(state)
         else:
             prompt = build_review_packet(state.packet, state.packet_sha256)
         prompt = with_initial_inputs(state, prompt)
@@ -213,7 +243,8 @@ def execution_payload(
                     "a legacy Codex task cannot carry a managed agent capability"
                 )
         memory = recorded_memory(state) if state.mode == "implement" else None
-        return accepted_codex_launch(state, prompt, managed_agent_capability, memory)[1]
+        return accepted_codex_launch(state, prompt, managed_agent_capability, memory,
+                                     require_recorded_match=require_recorded_match)[1]
     return build_envelope(
         state.packet, recorded_memory(state), state.packet_sha256, len(state.results) + 1
     )
@@ -268,6 +299,37 @@ def execution_binding(state: TaskState, topology: Any | None = None) -> dict[str
     return _binding_claims(_execution_route(state, topology))
 
 
+def require_pro_service_replay(state: TaskState, verb: str) -> None:
+    """Fence Pro cleanup and cancellation independently of family authority."""
+    cancellation = state.cancellation or {}
+    if verb == "cancel":
+        if (state.status != "cancelling" or cancellation.get("attempt") != state.attempt
+                or not state.session or state.session.get("adapter") != "heavy-codex"
+                or state.session.get("session_id") != state.task_id):
+            raise AiLinkError("cancellation replay requires the exact cancelling attempt")
+        return
+    if verb != "cleanup":
+        raise AiLinkError("unsupported Pro service replay verb")
+    cleanup = state.terminal_cleanup or {}
+    binding = terminal_cleanup_binding(state) or {}
+    # A retry keeps the earlier attempt's cancellation record (for example a
+    # provider-start failure); only a cancellation of this attempt fences it.
+    current_cancellation = cancellation.get("attempt", state.attempt) == state.attempt
+    if (state.status not in {"completed", "failed", "cancelled"}
+            or binding.get("adapter") != "heavy-codex"
+            or binding.get("session_id") != state.task_id
+            or not binding.get("workdir")
+            or cleanup.get("state") != "pending"
+            or cleanup.get("attempt") != state.attempt
+            or cleanup.get("lane") != state.lane
+            or cleanup.get("session_id") != state.task_id
+            or cleanup.get("worktree") != binding["workdir"]
+            or cleanup.get("terminal_status") != state.status
+            or (current_cancellation and cancellation.get("remote_state") == "unconfirmed")
+            or (state.status == "cancelled" and not current_cancellation)):
+        raise AiLinkError("cleanup replay requires the exact pending terminal attempt")
+
+
 def _binding_claims(route: ExecutionRoute) -> dict[str, Any]:
     fields = route.binding_fields()
     # The node's authority epoch is a different fence from the *control plane's*
@@ -290,6 +352,27 @@ def expected_remote_request(
     *,
     managed_agent_capability: bytes | None = None,
 ) -> dict[str, Any]:
+    from .dot import DOT_MODE_FIELD, DOT_VERBS, send_payload
+    if (verb in DOT_VERBS) != (state.mode == "dot"):
+        raise AiLinkError("Dot transport requires an exact Dot task and verb")
+    if verb in DOT_VERBS:
+        if verb == "dot-send" and DOT_MODE_FIELD not in state.packet:
+            raise AiLinkError("legacy Dot tasks can only recover an earlier send")
+        route = _execution_route(state, topology)
+        if (route.target_agent != "codex" or route.host_token != CODEX_MAC
+                or route.transport != "ssh" or route.lane != state.lane or state.approval is None):
+            raise AiLinkError("Dot is unavailable on this route")
+        project = Path(registry.host(state.repo, CODEX_MAC)["path"]).name
+        digest = sha256(send_payload(state.packet))
+        lease_id, lease_owner = fencing_identity(state)
+        return {
+            "provider": "codex", "host": CODEX_MAC, "endpoint": route.endpoint,
+            "binding": _binding_claims(route), "verb": verb, "task_id": state.task_id,
+            "attempt": state.attempt, "packet_sha256": state.packet_sha256,
+            "operands": [project, state.task_id, str(state.attempt), digest],
+            "payload_sha256": digest if verb == "dot-send" else EMPTY_SHA256,
+            "lease_id": lease_id, "lease_owner": lease_owner,
+        }
     if verb == "export-base":
         if not reverse_base_transfer_allowed(state):
             raise AiLinkError("reverse base export is not authorized for this inherited task")
@@ -314,7 +397,10 @@ def expected_remote_request(
     target = lane_target(state.lane)
     if route.lane != state.lane or (target is not None and target[0] != provider):
         raise AiLinkError("the bound remote endpoint differs from the task lane")
-    if provider == "codex":
+    project_operands = node_protocol(provider, route.protocol)
+    if project_operands:
+        if state.mode not in transport_for(endpoint).modes:
+            raise AiLinkError("the node endpoint does not serve this mode")
         if route.transport != "ssh" or target != (provider, host):
             raise AiLinkError("the bound remote Codex endpoint differs from the task lane")
     else:
@@ -331,19 +417,21 @@ def expected_remote_request(
         if state.mode not in {"ask", "review", "audit"}:
             raise AiLinkError("a read-agent endpoint never receives a writing task")
     attempt = state.attempt + 1 if verb in {"preflight", "import-base"} else state.attempt
+    if verb == "cleanup" and linux_cleanup_lane(state):
+        attempt = terminal_cleanup_attempt(state)
     if not 1 <= attempt <= 5:
         raise AiLinkError("the remote capability attempt is outside the approved budget")
-    if provider == "codex":
-        project = Path(registry.host(state.repo, host)["path"]).name
+    if project_operands:
+        if verb == "cleanup" and recorded_kind(state.lane, state.route_binding).codex_on_darwin():
+            project = registry.cleanup_project(state, host)
+        else:
+            project = Path(registry.host(state.repo, host)["path"]).name
         if verb == "preflight":
             operands = [
                 project, state.task_id, str(attempt), state.packet_sha256,
                 state.packet["base_sha"], state.packet["mode"],
                 hash_object(list(state.packet["scope"])), state.packet["repo_identity"],
             ]
-            profile = profile_for(state.packet)
-            if profile in READ_PROFILES | WRITE_PROFILES:
-                operands.append(profile)
             payload_sha = EMPTY_SHA256
         elif verb == "import-base":
             operands = [
@@ -352,13 +440,17 @@ def expected_remote_request(
             ]
             payload_sha = EMPTY_SHA256
         else:
-            identity_sha = sha256(
-                execution_payload(
-                    state,
-                    provider,
-                    managed_agent_capability=managed_agent_capability,
-                )
-            )
+            if verb == "cleanup" and attempt > state.attempt:
+                identity_sha = state.packet_sha256
+            elif verb == "cleanup" and state.cleanup_launch_sha256:
+                identity_sha = state.cleanup_launch_sha256
+            else:
+                identity_sha = sha256(execution_payload(
+                    state, provider, managed_agent_capability=managed_agent_capability,
+                    project_operands=True,
+                    require_recorded_match=(managed_agent_capability is not None
+                                            and verb in {"cleanup", "cancel"}),
+                ))
             payload_sha = identity_sha if verb == "start" else EMPTY_SHA256
             operands = [project, state.task_id, str(attempt), identity_sha]
             if verb == "prepare":
@@ -380,10 +472,9 @@ def expected_remote_request(
                 operands.append("--write")
             elif verb == "start":
                 operands += ["--read-only-base", state.packet["base_sha"]]
-            if verb == "start":
-                profile = profile_for(state.packet)
-                if profile in READ_PROFILES | WRITE_PROFILES:
-                    operands.append(profile)
+        if verb in {"preflight", "start"}:
+            from .adapters.codex_pro import profile_operands
+            operands.extend(profile_operands(profile_for(state.packet), state.packet.get("model"), provider))
     else:
         if verb == "preflight":
             operands = [
@@ -429,6 +520,8 @@ def validate_mint_request(
         raise AiLinkError("malformed remote capability request")
     verb = str(request["verb"])
     allowed_statuses = {
+        "dot-send": {"running"},
+        "dot-poll": {"running", "completed"},
         "preflight": {"prepared", "queued"},
         "import-base": {"prepared", "queued"},
         "export-base": {"prepared", "queued"},
@@ -444,7 +537,7 @@ def validate_mint_request(
     }
     if verb not in allowed_statuses:
         raise AiLinkError("the remote verb is not capability-bound")
-    if verb == "import-base" and not delegated_base_transfer_allowed(state):
+    if verb == "import-base" and not delegated_base_transfer_allowed(state, registry):
         raise AiLinkError(
             "remote base import is limited to an authorized delegated preflight"
         )
@@ -452,6 +545,20 @@ def validate_mint_request(
         raise AiLinkError("remote base export is not authorized for this inherited task")
     if state.status not in allowed_statuses[verb]:
         raise AiLinkError(f"remote {verb} is not allowed while the task is {state.status}")
+    if verb == "dot-send" and (state.lease is None or state.dot_sent_at is not None):
+        raise AiLinkError("Dot send requires an active lease and no send receipt")
+    if verb == "dot-poll" and (
+        (state.status == "completed" and not state.dot_lookup_seq)
+        or (state.status == "running" and state.lease is None)
+    ):
+        raise AiLinkError("Dot poll has no active wait or requested lookup")
+    if verb == "cleanup" and linux_cleanup_lane(state):
+        cleanup = state.terminal_cleanup or {}
+        if (cleanup.get("state") != "pending" or state.unfinished_transfers
+                or (state.cancellation or {}).get("remote_state") == "unconfirmed"):
+            raise AiLinkError("Linux terminal cleanup requires a confirmed, pending cleanup")
+    if verb in {"cleanup", "cancel"} and recorded_kind(state.lane, state.route_binding).codex_on_darwin():
+        require_pro_service_replay(state, verb)
     expected = expected_remote_request(
         state,
         registry,
@@ -459,6 +566,14 @@ def validate_mint_request(
         topology,
         managed_agent_capability=managed_agent_capability,
     )
+    if (verb == "import-base" and not delegated_base_transfer_allowed(state)
+            and named_linux_base_target(state, expected["binding"]) != (expected["provider"], expected["host"])):
+        raise AiLinkError("source pack import requires the authorized Linux pair")
+    if verb == "start" and expected["provider"] == "claude" and state.mode == "implement":
+        if not state.packet["scope"]:
+            raise AiLinkError(CLAUDE_WRITE_SCOPE_REQUIRED)
+        if error := claude_write_scope_error(state.packet, (state.target_preflight or {}).get("receipt")):
+            raise AiLinkError(error)
     test_policy_claim = {}
     if verb == "start" and state.packet.get("test_policy") == TARGETED_TEST_POLICY:
         preflight = state.target_preflight or {}
@@ -487,7 +602,7 @@ def validate_mint_request(
             raise AiLinkError("the remote operation has no exact ledger endpoint binding")
         if verb == 'cleanup' and state.session is None:
             cleanup = state.terminal_cleanup or {}
-            if (cleanup.get('state') != 'pending' or cleanup.get('attempt') != state.attempt
+            if (cleanup.get('state') != 'pending' or cleanup.get('attempt') != expected['attempt']
                     or cleanup.get('session_id') != binding['session_id']
                     or cleanup.get('worktree') != binding['workdir']
                     or cleanup.get('terminal_status') != state.status):
@@ -543,6 +658,9 @@ def validate_mint_request(
         raise AiLinkError("the remote capability operands differ from authoritative state")
     retention = {}
     if verb == "cleanup" and recorded_kind(state.lane, state.route_binding).codex_on_darwin():
+        cleanup = state.terminal_cleanup or {}
+        if cleanup.get("state") == "pending" and "salvage" in cleanup:
+            retention["salvage"] = cleanup["salvage"]
         if state.unfinished_transfers:
             raise AiLinkError("remote result transfer is unfinished")
         if (state.terminal_cleanup or {}).get("expire_attempts"):
@@ -550,14 +668,24 @@ def validate_mint_request(
                     or not retention_enabled()
                     or not pro_expiry_due(state, dt.datetime.now(dt.timezone.utc))):
                 raise AiLinkError("macOS Codex attempt expiry disabled or outside retention policy")
+        discard_work = (retention_enabled() and cleanup.get("salvage") is not True
+                        and pro_work_discard_due(state, dt.datetime.now(dt.timezone.utc)))
+        if cleanup.get("expire_attempts") or discard_work:
             # Bind each published endpoint snapshot to a persisted ledger
             # generation. A retry may leave older, undelivered snapshots.
-            generations = {}
+            generations = {index: list(items) for index, items in state.cleanup_generations.items()}
             for result in state.results.values():
                 if pro_result_delivered(state, result):
                     generations.setdefault(str(result["attempt"]), []).append(result_global_index(state, result))
-            retention["expire_attempts"] = generations
+            if cleanup.get("expire_attempts"):
+                retention["expire_attempts"] = generations
+            if discard_work:
+                retention["discard_work"] = generations
+    profile_claims = {}
+    if verb in {"preflight", "start"}:
+        profile_claims = _node_profile_claims(expected, state, verb)
     return {
+        **profile_claims,
         **retention,
         **test_policy_claim,
         "schema_version": SCHEMA_VERSION,
@@ -636,9 +764,62 @@ def token_claims(token: str) -> dict[str, Any]:
     return claims
 
 
+def _node_profile_claims(expected: dict[str, Any], state: TaskState, verb: str) -> dict[str, str]:
+    requested = {key: state.packet[key] for key in PROFILE_BINDING_FIELDS if key in state.packet}
+    provider = expected["provider"]
+    if not requested and provider == "codex":
+        return {}  # The legacy start must survive an endpoint rollback after preflight.
+    record = transport_for(expected["endpoint"])
+    if not requested:
+        if node_protocol(provider, record.protocol):
+            raise AiLinkError("a Linux node agent requires an approved execution profile")
+        return {}  # A read-agent endpoint uses a separate protocol.
+    if not node_protocol(provider, record.protocol) or f"{provider}-linux" not in record.profiles:
+        raise AiLinkError("node execution profile requires a Linux node endpoint")
+    validate_profile_claims(requested, verb)
+    if verb == "start":
+        target = state.target_preflight or {}
+        if (target.get("ok") is not True or target.get("attempt") != state.attempt
+                or target.get("target_host") != expected["host"]
+                or target.get("packet_sha256") != state.packet_sha256):
+            raise AiLinkError("start requires a matching node execution profile preflight")
+        error = profile_receipt_error(requested, target.get("receipt") or {})
+        if error:
+            raise AiLinkError(error)
+    model = state.packet.get("model")
+    if provider == "claude" and model not in (None, CLAUDE_MODEL):
+        if not valid_claude_model(model):
+            raise AiLinkError("malformed remote capability Claude model")
+        if verb == "start":
+            receipt = (state.target_preflight or {}).get("receipt") or {}
+            if not supports_claude_models(receipt):
+                raise AiLinkError(CLAUDE_MODEL_UPGRADE)
+            if receipt.get("model") != model:
+                raise AiLinkError("target receipt model differs from the task binding")
+        requested["model"] = model
+    return requested
+
+
+def validate_profile_claims(claims: dict[str, Any], verb: str) -> None:
+    if not any(key in claims for key in PROFILE_BINDING_FIELDS):
+        return
+    name = claims.get("node_execution_profile")
+    digest = claims.get("node_execution_profile_sha256")
+    if (verb not in {"start", "preflight"}
+            or not isinstance(name, str) or not PROFILE_NAME_RE.fullmatch(name)
+            or not isinstance(digest, str) or not PROFILE_DIGEST_RE.fullmatch(digest)):
+        raise AiLinkError("malformed remote capability node execution profile")
+
+
 def validate_claim_shape(claims: dict[str, Any]) -> None:
     if set(claims) - OPTIONAL_CLAIM_KEYS != CLAIM_KEYS:
         raise AiLinkError("malformed remote capability claims")
+    validate_profile_claims(claims, claims["verb"])
+    if "model" in claims and (
+        claims["provider"] != "claude" or claims["verb"] not in {"preflight", "start"}
+        or "node_execution_profile" not in claims or not valid_claude_model(claims["model"])
+    ):
+        raise AiLinkError("malformed remote capability Claude model")
     if "test_policy" in claims and (
         claims["test_policy"] != TARGETED_TEST_POLICY
         or claims["provider"] != "codex"
@@ -705,6 +886,7 @@ def verify(
     endpoint: str | None = None,
     now: int | None = None,
     pass_fds: tuple[int, ...] = (),
+    project_operands: bool = False,
 ) -> dict[str, Any]:
     if len(token) > 8192:
         raise AiLinkError("malformed remote capability")
@@ -713,6 +895,7 @@ def verify(
         body, signature = _unb64(encoded), _unb64(signed)
     except (ValueError, UnicodeDecodeError) as error:
         raise AiLinkError("malformed remote capability") from error
+    principal_id = f"{host}-{provider}" if project_operands and provider != "codex" else host
     import tempfile
     with tempfile.TemporaryDirectory(prefix="ai-link-verify-") as temporary:
         signature_file = Path(temporary) / "claim.sig"
@@ -720,7 +903,7 @@ def verify(
         completed = subprocess.run(
             [
                 "/usr/bin/ssh-keygen", "-Y", "verify", "-f", str(allowed_signers),
-                "-I", f"ai-link-control:{host}", "-n", "ai-link-remote",
+                "-I", f"ai-link-control:{principal_id}", "-n", "ai-link-remote",
                 "-s", str(signature_file),
             ],
             input=body, capture_output=True, shell=False, check=False, timeout=15,
@@ -758,7 +941,7 @@ def verify(
             f"remote capability was minted for endpoint {claims['endpoint']!r} and "
             f"is being presented at {endpoint!r}"
         )
-    task_index = 1 if provider == "codex" else 0
+    task_index = 1 if provider == "codex" or project_operands else 0
     if claims.get("task_id") != operands[task_index]:
         raise AiLinkError("remote capability does not bind exact task")
     if claims.get("attempt") != int(operands[task_index + 1]):

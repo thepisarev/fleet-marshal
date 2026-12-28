@@ -438,6 +438,7 @@ def fallback_compatible(
     from_lane: str,
     to_lane: str,
     lanes: dict[str, Any],
+    target_kind=None,
 ) -> FallbackDecision:
     """Whether work approved for one lane may run in another.
 
@@ -460,7 +461,12 @@ def fallback_compatible(
         return FallbackDecision(False, "a worker lane cannot stand in for an agent lane")
     checks.append("lane_known")
 
-    if mode == "implement" and target.target_agent != "claude":
+    from .topology import recorded_kind
+    kind = target_kind or recorded_kind(to_lane)
+    if not kind.admits_node_mode(mode):
+        return FallbackDecision(False, f"{to_lane} has no installed driver for {mode}", checks=checks)
+    local_checkout = kind.coordinator_checkout()
+    if mode == "implement" and not local_checkout:
         return FallbackDecision(
             False,
             f"{to_lane} cannot implement in an isolated worktree; only a Claude lane can",
@@ -468,7 +474,7 @@ def fallback_compatible(
         )
     checks.append("write_scope")
 
-    if memory_policy == "project_readonly" and target.target_agent != "claude":
+    if memory_policy == "project_readonly" and not local_checkout:
         return FallbackDecision(
             False,
             f"{to_lane} cannot bind the {COORDINATOR_LABEL} project memory this task was approved with",

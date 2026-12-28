@@ -1,6 +1,7 @@
 """Read-agent capabilities bind the installed endpoint and the adapter's exact argv."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from .harness import TempCase
@@ -14,7 +15,7 @@ from fleet_marshal.execution_routes import (
 )
 from fleet_marshal.memory import MemoryResult
 from fleet_marshal.prompts import build_envelope
-from fleet_marshal.remote_capability import expected_remote_request, validate_mint_request
+from fleet_marshal.remote_capability import _node_profile_claims, expected_remote_request, validate_mint_request
 from fleet_marshal.util import hash_object, sha256
 
 
@@ -84,6 +85,45 @@ class ReadAgentCapabilityTests(TempCase):
         self.state.packet["mode"] = "implement"
         with self.assertRaisesRegex(AiLinkError, "writing task"):
             expected_remote_request(self.state, self.registry, "preflight")
+
+    def test_default_linux_start_claim_bytes_match_pre_profile_authority(self):
+        task_id = "task-11111111-1111-4111-8111-111111111111"
+        request = dict(provider="codex", host="lab", endpoint="lab-ssh", verb="start",
+                       task_id=task_id, attempt=1, operands=["project", task_id, "1", "b" * 64],
+                       payload_sha256="b" * 64)
+        expected = dict(**request, packet_sha256="a" * 64, lease_id="fixture-lease",
+                        lease_owner="fixture-scheduler",
+                        binding={"endpoint": "lab-ssh", "lane": "lab-codex", "profile": "codex-linux"})
+        state = SimpleNamespace(packet={}, task_id=task_id, status="running",
+                                session={"adapter": "heavy-codex", "session_id": task_id},
+                                target_preflight={"receipt": {"features": {"node_execution_profile": 1}}})
+        # Freeze the request operands and lease. Hash the complete canonical
+        # signing input against the same fixture minted by b5151b1394.
+        with patch("fleet_marshal.remote_capability.expected_remote_request", return_value=expected):
+            claims = validate_mint_request(request, state, self.registry)
+        self.assertEqual(hash_object(claims), "9d1e9adcf49c752e9a589cbc66f54e28a2f0faeea647b9f595f05dc440241818")
+
+    def test_start_claims_bind_only_negotiated_and_approved_settings(self):
+        record = TransportRecord("lab-ssh", "codex", "ssh", "lab", "gate", profiles=("codex-linux",))
+        expected = {"endpoint": "lab-ssh", "provider": "codex", "host": "lab"}
+        state = self.codex
+        with patch.dict(INSTALLED_TRANSPORTS, {record.endpoint: record}):
+            self.assertEqual(_node_profile_claims(expected, state, "start"), {})
+            profile = {"node_execution_profile": "restricted", "node_execution_profile_sha256": "e" * 64}
+            state.packet.update(profile)
+            self.assertEqual(_node_profile_claims(expected, state, "preflight"), profile)
+            with self.assertRaisesRegex(AiLinkError, "matching.*preflight"):
+                _node_profile_claims(expected, state, "start")
+            receipt = {"features": {"node_execution_profile": 1}, **profile}
+            state.target_preflight = {"attempt": state.attempt, "ok": True, "target_host": "lab",
+                                      "packet_sha256": state.packet_sha256, "receipt": receipt}
+            self.assertEqual(_node_profile_claims(expected, state, "start"), profile)
+            receipt["node_execution_profile_sha256"] = "0" * 64
+            with self.assertRaisesRegex(AiLinkError, "differs"):
+                _node_profile_claims(expected, state, "start")
+            for key in profile:
+                state.packet.pop(key)
+            self.assertEqual(_node_profile_claims(expected, state, "start"), {})
 
     def test_codex_preflight_retains_project_operand_and_legacy_route(self):
         state = self.codex

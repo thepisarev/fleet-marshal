@@ -1,11 +1,18 @@
 """Task cleanup regression checks using disposable Git repositories; no ps/lsof."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "marshal"))
+from fleet_marshal import pro_salvage
 
 SOURCE = Path(__file__).with_name('ai-link-codex-task').read_text()
 CLEANUP = SOURCE.split('<<\'PY\' || die "private task cleanup incomplete; preserved identity allows retry" 70\n', 1)[1].split('\nPY\n', 1)[0]
@@ -21,7 +28,8 @@ class TerminalWorktreeCleanupTests(unittest.TestCase):
         self.project = self.root / 'project'
         self.project.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-        self.env.update(GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null',
+        self.env.update(HOME=str(self.root), AI_LINK_PACKAGE_ROOT=str(Path(__file__).resolve().parents[1] / "marshal"),
+                        AI_LINK_PACKAGE_NAME="fleet_marshal", GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null',
                         GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.invalid',
                         GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.invalid')
         self.git(self.project, 'init', '-q')
@@ -36,7 +44,8 @@ class TerminalWorktreeCleanupTests(unittest.TestCase):
         self.tree.parent.mkdir(parents=True)
         self.tree.mkdir()
         self.git(self.tree, 'init', '-q')
-        self.git(self.tree, 'fetch', '-q', str(self.project), self.base)
+        (self.tree / '.git/objects/info/alternates').write_text(
+            str(self.project / '.git/objects') + '\n')
         self.git(self.tree, 'checkout', '-q', self.base)
         self.git(self.tree, 'checkout', '-qb', self.branch)
         self.attempt = self.root / 'tasks' / ('task-' + self.task) / 'attempt-1'
@@ -150,6 +159,131 @@ class TerminalWorktreeCleanupTests(unittest.TestCase):
         self.assertEqual(subprocess.run(['bash', '-c', script, 'test', str(self.attempt), str(self.tree)]).returncode, 1)
         (self.attempt / 'review-repo').mkdir()
         self.assertEqual(subprocess.run(['bash', '-c', script, 'test', str(self.attempt), str(self.tree)]).returncode, 0)
+
+    def test_cleanup_without_registered_project_requires_proven_unchanged_base(self):
+        self.git(self.tree, 'repack', '-a', '-d')
+        (self.tree / '.git/objects/info/alternates').unlink()
+        self.project.rename(self.root / 'retired-project')
+        (self.tree / 'draft').write_text('untracked')
+        self.assertNotEqual(self.cleanup().returncode, 0)
+        self.assertTrue(self.tree.exists())
+        (self.tree / 'draft').unlink()
+        result = self.cleanup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.tree.exists())
+
+    def test_salvage_bundle_fetches_attempt_commit_into_registered_base(self):
+        # Reach a large loose alternate blob outside the prepared base's history.
+        # Excluding just ^base would copy this borrowed object into the bundle.
+        (self.project / 'borrowed').write_bytes(os.urandom(256 * 1024))
+        borrowed = self.git(self.project, 'hash-object', '-w', 'borrowed')
+        self.git(self.tree, 'update-index', '--add', '--cacheinfo', '100644', borrowed, 'borrowed')
+        (self.tree / 'only-here').write_bytes(b'attempt data')
+        self.git(self.tree, 'add', 'only-here')
+        self.git(self.tree, 'commit', '-qm', 'only in attempt')
+        head = self.git(self.tree, 'rev-parse', 'HEAD')
+        with patch.dict(os.environ, self.env):
+            record = pro_salvage.archive(self.root, 'example', 'task-' + self.task, 1,
+                                         'f' * 64, self.tree, self.attempt, True, self.project)
+        with tarfile.open(record['archive_path']) as archive:
+            contents = archive.extractfile('work.bundle').read()
+        bundle = self.root / 'attempt.bundle'
+        bundle.write_bytes(contents)
+        header, pack = contents.split(b'\n\n', 1)
+        self.assertIn(b'-' + self.base.encode('ascii'), header)
+        # Exactly the new commit, tree and blob. The base commit, tree and
+        # unchanged blob all live in the alternate object database.
+        self.assertEqual(int.from_bytes(pack[8:12], 'big'), 3)
+        self.assertLess(len(pack), 256 * 1024)
+        self.git(self.project, 'fetch', str(bundle), 'refs/heads/' + self.branch)
+        self.assertEqual(self.git(self.project, 'rev-parse', 'FETCH_HEAD'), head)
+        self.assertEqual(self.git(self.project, 'show', 'FETCH_HEAD:only-here'), 'attempt data')
+
+    def test_salvage_receipt_binds_restorable_work_before_cleanup(self):
+        (self.tree / 'source').write_text('staged\n')
+        self.git(self.tree, 'add', 'source')
+        (self.tree / 'source').write_text('working copy\n')
+        (self.tree / 'draft').write_bytes(b'new file\x00')
+        for name in ('meta.json', 'needs-finalize.json'):
+            (self.attempt / name).write_text('{"work_preserved":true}')
+        task = 'task-' + self.task
+        def salvage(claim):
+            with patch.dict(os.environ, self.env):
+                return pro_salvage.archive(self.root, 'example', task, 1, 'f' * 64,
+                                           self.tree, self.attempt, claim, self.project)
+        terminal = self.attempt / "terminal-1"
+        terminal.mkdir()
+        (terminal / "payload").write_bytes(b"undelivered")
+        (self.attempt / "final.txt").write_bytes(b"undelivered final")
+        record = salvage(True)
+        path = Path(record['archive_path'])
+        self.assertEqual(record['archive_size'], path.stat().st_size)
+        self.assertEqual(record['archive_sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+        # Simulate loss of the first reply. The archive and worktree remain.
+        self.assertTrue(self.tree.is_dir())
+        self.assertEqual(record, salvage(True))
+        with tarfile.open(path) as saved:
+            self.assertEqual(saved.extractfile("terminal-1/payload").read(), b"undelivered")
+            self.assertEqual(saved.extractfile("final.txt").read(), b"undelivered final")
+            self.assertEqual(saved.extractfile('worktree/draft').read(), b'new file\x00')
+            self.assertIn(b'+working copy', saved.extractfile('work.patch').read())
+            self.assertIn(b'+staged', saved.extractfile('staged.patch').read())
+            for name in ('meta.json', 'needs-finalize.json'):
+                self.assertEqual(saved.extractfile(name).read(), (self.attempt / name).read_bytes())
+            bundle = self.root / 'saved.bundle'
+            bundle.write_bytes(saved.extractfile('work.bundle').read())
+        restored = self.root / 'restored'
+        # The attempt borrows the registered base. No project objects are copied
+        # into this bundle (there is no new reachable commit in this attempt).
+        with bundle.open('rb') as stream:
+            header, pack = stream.read().split(b'\n\n', 1)
+        self.assertIn(b'-' + self.base.encode('ascii'), header)
+        self.assertEqual(pack[:4], b'PACK')
+        self.assertEqual(int.from_bytes(pack[8:12], 'big'), 0)
+        self.git(self.root, 'clone', '-q', str(self.project), str(restored))
+        self.git(restored, 'fetch', str(bundle), 'refs/heads/' + self.branch)
+        self.assertEqual(self.git(restored, 'rev-parse', 'FETCH_HEAD'), self.base)
+        with self.assertRaisesRegex(ValueError, 'center receipt'):
+            salvage([dict(record, archive_sha256='0' * 64)])
+        (self.tree / 'later').write_text('new work')
+        with self.assertRaisesRegex(ValueError, 'work changed'):
+            salvage([record])
+        previous = record
+        record = salvage(True)
+        self.assertNotEqual(previous['archive_path'], record['archive_path'])
+        self.assertTrue(path.is_file())
+        path = Path(record['archive_path'])
+        with path.open('ab') as stream:
+            stream.write(b'corrupt')
+        with self.assertRaisesRegex(ValueError, 'digest changed'):
+            salvage([record])
+        self.tree.chmod(0o500)
+        rebuilt = salvage(True)
+        self.assertNotEqual(rebuilt['archive_path'], record['archive_path'])
+        self.assertTrue(path.is_file())
+        path = Path(rebuilt['archive_path'])
+        self.tree.chmod(0o700)  # crash after chmod immediately before rename
+        self.assertEqual(salvage([rebuilt]), rebuilt)
+        old = time.time() - 31 * 86400
+        os.utime(path, (old, old))
+        result = subprocess.run([sys.executable, '-c', CLEANUP, str(self.tree), str(self.trees),
+            str(self.project), self.branch, str(self.verification), str(self.marker), 'true'],
+            env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.tree.exists())
+        (self.attempt / "cleaned.json").write_text('{"state":"cleaned"}')
+        (self.attempt / "final.txt").write_bytes(b"changed after archive")
+        with self.assertRaisesRegex(ValueError, "unarchived result"):
+            pro_salvage.expire_archived_attempts(self.root / "tasks", task, 1, [rebuilt])
+        self.assertTrue(self.attempt.is_dir())
+        residual = salvage(True)
+        self.assertNotEqual(residual["archive_path"], rebuilt["archive_path"])
+        with tarfile.open(residual["archive_path"]) as saved:
+            self.assertEqual(saved.extractfile("final.txt").read(), b"changed after archive")
+        pro_salvage.expire_archived_attempts(self.root / "tasks", task, 1, [residual])
+        self.assertFalse(self.attempt.exists())
+        pro_salvage.expire(self.root)
+        self.assertFalse(path.exists())
 
     def test_marker_migration_preserves_live_trees_and_conflicts(self):
         self.assertNotEqual(self.migrate().returncode, 0)

@@ -4,7 +4,7 @@ set -Eeuo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; helper="$here/linux-endpoint-transaction.py"
 root_prefix=/ test_mode=0 purge_state=0
 profile=/etc/ai-link/linux-node-install.json
-rollback_system=0
+rollback_system=0 agent=codex purge_token=0
 restore_installed_system() {
   local rc=$?
   local marker_now
@@ -43,12 +43,20 @@ check_executor_processes() {
 
 while (( $# )); do
   case "$1" in
+    --agent) agent="${2:?}"; shift 2;;
+    --purge-token) purge_token=1; shift;;
     --purge-state) purge_state=1; shift;;
     --profile) profile="${2:?}"; shift 2;;
     --test-root) root_prefix="${2:?}"; test_mode=1; shift 2;;
-    *) echo "usage: uninstall-ai-link-linux-node [--profile FILE] [--purge-state]" >&2; exit 64;;
+    *) echo "usage: uninstall-ai-link-linux-node [--profile FILE] [--purge-state] | --agent claude [--purge-token]" >&2; exit 64;;
   esac
 done
+if [[ "$agent" == claude ]]; then
+  (( ! test_mode && ! purge_state )) && [[ "$profile" == /etc/ai-link/linux-node-install.json ]] \
+    || { echo "Claude pair removal accepts only --purge-token" >&2; exit 64; }
+  exec python3 -B "$helper" uninstall-claude "$purge_token"
+fi
+[[ "$agent" == codex && "$purge_token" == 0 ]] || { echo "invalid agent or token option" >&2; exit 64; }
 profile_args=(--profile "$profile")
 if (( test_mode )); then
   profile_args+=(--test-root "$root_prefix")
@@ -60,8 +68,8 @@ settings="$(python3 -B "$here/linux_install_profile.py" "${profile_args[@]}")"
 {
   IFS= read -r executor
   IFS= read -r executor_home
-  IFS= read -r projects_dir
-  IFS= read -r state_dir
+  IFS= read -r _ # projects_dir
+  IFS= read -r _ # state_dir
   IFS= read -r _ # No verification command is needed for uninstall.
   IFS= read -r test_state_name
   IFS= read -r _ # install_marker is consumed by the transaction helper.
@@ -76,6 +84,7 @@ args=(--root "$root_prefix" --profile "$profile")
 system_json="$(python3 -B "$helper" marker "${args[@]}")"
 account_present=0
 if (( ! test_mode )); then
+  python3 -B "$helper" uninstall-codex-sweep
   created="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(int(json.loads(os.environ["SYSTEM_JSON"])["account"]["created"]))')"
   executor_uid="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(json.loads(os.environ["SYSTEM_JSON"])["account"]["uid"])')"
   phase="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(json.loads(os.environ["SYSTEM_JSON"])["uninstall_phase"])')"
@@ -94,11 +103,6 @@ if (( ! test_mode )); then
     [[ ! -e "$executor_home" && ! -L "$executor_home" ]] \
       || { echo "executor account absent but home remains after userdel" >&2; exit 75; }
   fi
-  if (( account_present && created )); then
-    [[ ! -e "$executor_home/.codex/auth.json" \
-      && -z "$(find "$projects_dir" "$state_dir" -mindepth 1 -print -quit 2>/dev/null)" ]] \
-      || { echo "created executor acquired auth/projects/results; refusing destructive inverse" >&2; exit 75; }
-  fi
   if (( account_present )); then
     manager_pid="$(systemctl show "user@$executor_uid.service" -p MainPID --value)"
     check_executor_processes "${manager_pid:-0}"
@@ -107,7 +111,11 @@ if (( ! test_mode )); then
     manager_before="$(SYSTEM_JSON="$system_json" python3 -c 'import json,os; print(json.loads(os.environ["SYSTEM_JSON"])["user_manager"]["before"])')"
     rollback_system=1
     (( linger_before )) || loginctl disable-linger "$executor"
-    (( created )) || usermod --shell "$original_shell" "$executor"
+    if (( created )); then
+      usermod --shell /usr/sbin/nologin "$executor"
+    else
+      usermod --shell "$original_shell" "$executor"
+    fi
     if [[ "$manager_before" != active ]]; then
       systemctl stop "user@$executor_uid.service"
       check_executor_processes 0
@@ -148,7 +156,10 @@ with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as str
 PY
 elif (( created && account_present )); then
   check_executor_processes 0
-  userdel --remove "$executor"
+  if [[ -e "$executor_home" || -L "$executor_home" ]]; then
+    rmdir -- "$executor_home" || { echo "created executor home contains acquired data" >&2; exit 75; }
+  fi
+  userdel "$executor"
 fi
 python3 -B "$helper" finalize-uninstall "${args[@]}"
 trap - EXIT

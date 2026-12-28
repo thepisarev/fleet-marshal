@@ -13,6 +13,9 @@ from dataclasses import dataclass, field
 import re
 from typing import Any, Iterable
 
+from .compaction import SEGMENT_EVENTS, apply_segment_event, verified_segment
+from .core_profile import CODEX_MAC, COORDINATOR
+from .linux_node_catalog import LEGACY_HOST
 from .errors import AiLinkError
 from .events import EVENT_SPECS, TERMINAL_STATES
 from .delegation import (
@@ -25,6 +28,7 @@ from .delegation import (
     changed_paths_within_scope,
 )
 from .lanes import lane_target
+from .node_contract import profile_receipt_error
 from .topology import recorded_kind
 
 # A released/expired lease may block overlapping work for seven idle days.
@@ -35,7 +39,8 @@ LANE_SLOT_STATES = frozenset({"claimed", "running", "needs_finalize"})
 EXECUTION_PROGRESS_EVENTS = frozenset({
     "task_claimed", "execution_started", "session_started", "prompt_delivered",
     "prompt_accepted", "task_live_updated", "answers_delivered",
-    "worker_receipt_recorded", "evidence_receipt_recorded", "run_result_recorded",
+    "worker_receipt_recorded", "evidence_receipt_recorded", "run_result_recorded", "dot_sent",
+    "dot_wait_observed",
 })
 QUESTION_UNANSWERED = "question_unanswered"
 QUESTION_CANCEL_NOTICE = "задача снята: вопрос остался без ответа: "
@@ -77,6 +82,36 @@ def pro_expiry_key(state):
     return f"pro-attempt-expiry:{state.attempt}"
 
 
+def preserved_cleanup_refusal(detail: str) -> bool:
+    return bool(re.fullmatch(
+        r"terminal cleanup unavailable \(exit 69\): (?:traceback \.\.\. )?(?:ai-link-codex-task: )?"
+        r"(?:refusing to clean up (?:Codex work awaiting finalization|preserved Codex work)"
+        # Pro keeps an attempt whose result never reached the center; past
+        # retention that is unfinished work too, and signed discard removes it.
+        r"|retaining attempt with an unconfirmed result transfer); "
+        r"owner salvage is required(?:: (?:ai-link|marshal) salvage .*| 69)?",
+        detail,
+    ))
+
+
+def pro_work_discard_due(state, now):
+    """Age from the terminal ledger event, independent of result acceptance."""
+    if (not _recorded_kind(state).codex_on_darwin() or state.unfinished_transfers
+            or (state.cancellation or {}).get("remote_state") == "unconfirmed"):
+        return False
+    if state.status == "completed":
+        stamp = (state.result or {}).get("completed_at")
+    elif state.status == "failed":
+        if (state.failure or {}).get("stage") == "terminal-transfer":
+            return False
+        stamp = (state.failure or {}).get("failed_at")
+    elif state.status == "cancelled":
+        stamp = (state.cancellation or {}).get("cancelled_at")
+    else:
+        return False
+    return bool(stamp and parse_iso(stamp) + PRO_ATTEMPT_RETENTION < now)
+
+
 def pro_expiry_due(state, now):
     if not _recorded_kind(state).codex_on_darwin() or state.unfinished_transfers:
         return False
@@ -95,6 +130,25 @@ def pro_expiry_due(state, now):
     return bool(stamp and parse_iso(stamp) + PRO_ATTEMPT_RETENTION < now)
 
 
+def linux_cleanup_lane(state):
+    """Identify the named project endpoints from immutable ledger fields."""
+    target = lane_target(state.lane)
+    if target is None or target != (state.packet.get("target_agent"), state.packet.get("target_host")):
+        return False
+    agent, host = target
+    binding = state.route_binding or {}
+    return (agent in {"claude", "codex"} and host not in {LEGACY_HOST, CODEX_MAC, COORDINATOR}
+            and binding.get("profile", f"{agent}-linux") == f"{agent}-linux")
+
+
+def terminal_cleanup_attempt(state):
+    if (linux_cleanup_lane(state) and state.session is None
+            and state.status in {"failed", "cancelled"} and state.attempt < state.max_attempts):
+        # Exact base import occurs before claim, including when the reply is lost.
+        return state.attempt + 1
+    return state.attempt
+
+
 def terminal_cleanup_binding(state):
     """Cleanup identity, not evidence that a provider ever started.
 
@@ -104,9 +158,10 @@ def terminal_cleanup_binding(state):
     """
     if state.session is not None:
         return state.session
-    if (getattr(state, 'lane', None) == MAC_CODEX
-            and state.status in {'failed', 'cancelled'} and 1 <= state.attempt <= 5):
-        return {'session_id': state.task_id, 'workdir': state.repo, 'adapter': 'heavy-codex'}
+    if ((getattr(state, 'lane', None) == MAC_CODEX or linux_cleanup_lane(state))
+            and state.status in {'failed', 'cancelled'} and 1 <= terminal_cleanup_attempt(state) <= 5):
+        adapter = 'claude' if state.packet.get('target_agent') == 'claude' else 'heavy-codex'
+        return {'session_id': state.task_id, 'workdir': state.repo, 'adapter': adapter}
     return None
 
 
@@ -137,6 +192,11 @@ except ModuleNotFoundError as error:
     LEGACY_WAITING_COMPAT_RECORDS: dict[str, tuple[str, int]] = {}
 
 
+def has_result(state, result_id):
+    """Acceptance can name a sealed result even after its public manifest expires."""
+    return result_id in state.results or result_id in getattr(state, "compacted_gc", {})
+
+
 @dataclass
 class Question:
     question_id: str
@@ -162,6 +222,8 @@ class TaskState:
     last_seq: int = 0
     event_count: int = 0
     attempt: int = 0
+    # Owner retries advance even when preflight fails before a claim.
+    retry_count: int = 0
     enqueued_at: str | None = None
     priority: int = 5
     #: The lane work actually runs in. Equal to the packet lane unless the owner
@@ -249,6 +311,24 @@ class TaskState:
     children: dict[str, dict[str, Any]] = field(default_factory=dict)
     scope_blocks: list[dict[str, Any]] = field(default_factory=list)
     idempotency_keys: set[str] = field(default_factory=set)
+    compacted: bool = False
+    compacted_model: str | None = None
+    compacted_result_link: str | None = None
+    cleanup_launch_sha256: str | None = None
+    cleanup_generations: dict = field(default_factory=dict)
+    cleanup_blobs: dict | None = None
+    cleanup_artifacts_sha256: str | None = None
+    cleanup_has_changes: bool = False
+    compacted_gc: dict[str, str] = field(default_factory=dict)
+
+    def completion_link_sha256(self):
+        return self.compacted_result_link or result_link_sha256(self.result)
+
+    dot_started_at: str | None = None
+    dot_sent_at: str | None = None
+    dot_wait_notice: str | None = None
+    dot_lookup_seq: int = 0
+    dot_lookup_finished_at: str | None = None
 
     @property
     def mode(self) -> str:
@@ -360,7 +440,13 @@ class TaskState:
     def cancellation_notice(self) -> str | None:
         cancellation = self.cancellation or {}
         reason = cancellation.get("reason", "")
-        if self.status != "cancelled" or reason.split(";", 1)[0] != QUESTION_UNANSWERED:
+        if self.status != "cancelled":
+            return None
+        if self.mode == "dot":
+            from .dot import DOT_APPROVAL_EXPIRED
+
+            return DOT_APPROVAL_EXPIRED if reason == DOT_APPROVAL_EXPIRED else None
+        if reason.split(";", 1)[0] != QUESTION_UNANSWERED:
             return None
         question = min((item for item in self.questions.values() if item.answer is None),
                        key=lambda item: parse_iso(item.asked_at), default=None)
@@ -373,6 +459,11 @@ class TaskState:
 
     def summary(self) -> dict[str, Any]:
         """The stable machine-readable view used by `status --json`."""
+        if self.compacted:
+            from .compact_task import public
+            return {**public(self), "prompt_available": False, "result_available": False}
+        receipt = (self.target_preflight or {}).get("receipt") or {}
+        profile = self.packet if "node_execution_profile" in self.packet else receipt
         return {
             "task_id": self.task_id,
             "display_title": display_title_from_prompt(
@@ -395,7 +486,12 @@ class TaskState:
             "cooldown_until": self.cooldown_until,
             "deferrals": list(self.deferrals),
             "mode": self.mode,
+            **{key: profile[key] for key in ("node_execution_profile", "node_execution_profile_sha256")
+               if key in profile},
+            **{key: receipt[key] for key in ("login_profile", "login_user", "login_uid")
+               if key in receipt},
             "execution_profile": self.packet.get("execution_profile", "packet-review"),
+            **({"model": self.packet["model"]} if "model" in self.packet else {}),
             "repo": self.repo,
             "repo_identity": self.packet["repo_identity"],
             "base_sha": self.packet["base_sha"],
@@ -614,9 +710,48 @@ def _legacy_waiting_compatibility(state: TaskState, record: dict[str, Any]) -> b
     return False
 
 
+def _reopen_parent(states: dict[str, TaskState], child: TaskState, status: str, attempt: int) -> None:
+    parent = states.get(child.packet.get("parent_task_id"))
+    if parent is not None and child.task_id in parent.children:
+        parent.children[child.task_id].update(
+            status=status, result_id=None, result_sha256=None, completed_at=None, attempt=attempt
+        )
+
+
+def _rescue_transition(child: TaskState, event: str) -> bool:
+    if event == "remote_terminal_transfer_pending":
+        return child.status == "failed"
+    return (event in {"task_completed", "task_failed"}
+            and child.status == "REMOTE_TERMINAL_TRANSFER_PENDING"
+            and f"transfer-rescue:{child.attempt}" in child.idempotency_keys)
+
+
+def _project_rescued_child(states: dict[str, TaskState], child: TaskState, recorded_at: str) -> None:
+    """Refresh a closed link from the child's own records, without a second suffix.
+
+    Older centers keep the first completion throughout transfer rescue. If it
+    was missing after a crash, leave the first suffix to the normal writer.
+    """
+    parent = states.get(child.packet.get("parent_task_id"))
+    link = parent.children.get(child.task_id) if parent else None
+    if link is None:
+        return
+    if not child.is_terminal:
+        if link["completed_at"] is not None:
+            _reopen_parent(states, child, child.status, child.attempt)
+    elif link["status"] == "REMOTE_TERMINAL_TRANSFER_PENDING":
+        link.update(
+            status=child.status, completed_at=recorded_at, attempt=child.attempt,
+            result_id=child.result["result_id"] if child.result else None,
+            result_sha256=child.completion_link_sha256(),
+        )
+
+
 def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskState:
     """Apply one verified record, enforcing the legal transition table."""
     event = record["event"]
+    if event in SEGMENT_EVENTS:
+        return apply_segment_event(states, record)
     task_id = record["task_id"]
     spec = EVENT_SPECS[event]
     payload = record["payload"]
@@ -662,6 +797,8 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
     else:
         if state is None:
             raise AiLinkError(f"event {event} references unknown task {task_id}")
+        if getattr(state, "compacted", False) and spec.target and spec.target not in TERMINAL_STATES:
+            raise AiLinkError("This task was compacted after seven days. Submit a new task.")
         legacy_waiting_compatibility = _legacy_waiting_compatibility(state, record)
         if (
             (
@@ -690,6 +827,10 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
             raise AiLinkError("target preflight does not name the next attempt")
         if state.target_preflight is not None and state.target_preflight["attempt"] == payload["attempt"]:
             raise AiLinkError("target preflight was already recorded for this task phase")
+        if payload["ok"]:
+            profile_error = profile_receipt_error(state.packet, payload["receipt"])
+            if profile_error:
+                raise AiLinkError(profile_error)
         state.target_preflight = dict(payload)
         state.target_preflight_failures = 0
         state.target_preflight_errors = 0
@@ -742,6 +883,46 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
     elif event == "approval_requested":
         if payload["packet_sha256"] != state.packet_sha256:
             raise AiLinkError("approval request is not bound to this task packet")
+        if state.mode == "dot" and state.packet.get("dot_approval_mode", "owner") != "owner":
+            raise AiLinkError("automatic Dot packet cannot enter owner approval")
+
+    elif event == "dot_policy_queued":
+        if state.mode != "dot" or not state.packet["dot_category"] or payload["packet_sha256"] != state.packet_sha256:
+            raise AiLinkError("Dot policy authorization differs from the task")
+        if "dot_approval_mode" in state.packet and (
+            state.packet["dot_approval_mode"] != "reference" or state.packet["dot_category"] != "reference"
+        ):
+            raise AiLinkError("automatic Dot packet must be a reference")
+        state.approval = {
+            "approval_id": state.packet_sha256,
+            "packet_sha256": state.packet_sha256,
+            "channel": "dot-policy",
+            "approved_at": record["recorded_at"],
+        }
+        state.enqueued_at = record["recorded_at"]
+
+    elif event == "dot_sent":
+        if state.mode != "dot" or state.dot_sent_at is not None:
+            raise AiLinkError("Dot send receipt differs from the task")
+        state.dot_sent_at = record["recorded_at"]
+
+    elif event == "dot_wait_observed":
+        if state.mode != "dot":
+            raise AiLinkError("Dot wait notice requires a Dot task")
+        state.dot_wait_notice = payload["notice"]
+
+    elif event == "dot_lookup_requested":
+        from .dot import lookup_due
+
+        if not lookup_due(state) or state.dot_lookup_seq:
+            raise AiLinkError("Dot task has no pending late reply to look up")
+        state.dot_lookup_seq = record["seq"]
+
+    elif event == "dot_lookup_finished":
+        if state.mode != "dot" or not state.dot_lookup_seq:
+            raise AiLinkError("Dot task has no requested lookup")
+        state.dot_lookup_seq = 0
+        state.dot_lookup_finished_at = record["recorded_at"]
 
     elif event in {
         "task_run_authorized",
@@ -828,7 +1009,7 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
         expected_result = child.result["result_id"] if child.result else None
         if payload["result_id"] != expected_result:
             raise AiLinkError("child completion cites another result generation")
-        expected_result_sha = result_link_sha256(child.result)
+        expected_result_sha = child.completion_link_sha256()
         legacy_result_sha = hash_object(child.result) if child.result else None
         if payload["result_sha256"] not in {expected_result_sha, legacy_result_sha}:
             raise AiLinkError("child completion changed the terminal result provenance")
@@ -886,6 +1067,11 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
             "channel": "preauthorized",
             "approved_at": record["recorded_at"],
         }
+        if "node_execution_profile" in state.packet and not (
+            state.target_preflight and state.target_preflight["ok"]
+            and state.target_preflight["attempt"] == payload["attempt"]
+        ):
+            raise AiLinkError("node execution profile requires target preflight before queueing")
         state.enqueued_at = record["recorded_at"]
         state.priority = payload["priority"]
 
@@ -1003,6 +1189,8 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
         state.attempt_lease_fences.add((payload["lease_id"], payload["lease_owner"]))
 
     elif event == "execution_started":
+        if state.mode == "dot" and state.dot_started_at is None:
+            state.dot_started_at = record["recorded_at"]
         _require_active_lease(state, payload["lease_id"], "execution")
         if payload["attempt"] != state.attempt:
             raise AiLinkError("execution attempt does not match the claimed attempt")
@@ -1290,6 +1478,19 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
         state.evidence_receipts[receipt["receipt_id"]] = dict(receipt)
 
     elif event == "run_result_recorded":
+        if state.status == "completed":
+            from .dot import DOT_PENDING, DOT_UNSENT, lookup_due
+
+            allowed = {0, DOT_PENDING} if state.dot_sent_at else {0, DOT_PENDING, DOT_UNSENT}
+            if not lookup_due(state) or not state.dot_lookup_seq or payload["exit_code"] not in allowed:
+                raise AiLinkError("a completed task can only persist a requested late Dot lookup")
+            state.result = {
+                **state.result, "result_id": payload["result_id"], "exit_code": payload["exit_code"],
+                "report_sha256": payload["blobs"]["final"]["sha256"],
+                "provenance": payload.get("provenance"),
+            }
+            state.dot_lookup_seq = 0
+            state.dot_lookup_finished_at = record["recorded_at"]
         if payload["attempt"] != state.attempt:
             raise AiLinkError("result attempt does not match the claimed attempt")
         if payload["lane"] != state.lane:
@@ -1308,7 +1509,9 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
             ):
                 raise AiLinkError("read-only result provenance claims repository mutation")
             if not changed_paths_within_scope(
-                state.packet["scope"], provenance["changed_paths"]
+                state.packet["scope"], provenance["changed_paths"],
+                # Keep replay compatible with historical unscoped packets.
+                allow_unscoped=True,
             ):
                 raise AiLinkError("result provenance contains a changed path outside task scope")
             if provenance["artifacts"] != payload["artifacts"]:
@@ -1318,7 +1521,7 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
 
     elif event == "result_accepted":
         result_id = payload["result_id"]
-        if result_id not in state.results or result_id in state.accepted_results:
+        if not has_result(state, result_id) or result_id in state.accepted_results:
             raise AiLinkError("acceptance requires one unaccepted persisted result on this task")
         actor = payload["accepted_by"]
         if actor != "owner":
@@ -1374,7 +1577,7 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
             raise AiLinkError("completion exit code differs from the persisted result")
         stored_provenance = stored.get("provenance")
         grant = state.packet.get("delegation_authority") or {}
-        requires_provenance = "allowed_target_agents" in grant
+        requires_provenance = state.mode != "dot" and "allowed_target_agents" in grant
         if requires_provenance and stored_provenance is None:
             raise AiLinkError("new inherited completion requires structured result provenance")
         if payload.get("provenance") != stored_provenance:
@@ -1496,8 +1699,10 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
             raise AiLinkError("retry attempt number is not the next attempt")
         if payload["attempt"] > state.max_attempts:
             raise AiLinkError("retry exceeds the approved attempt budget")
+        state.retry_count += 1
         state.failure = None
-        if _recorded_kind(state).codex_on_darwin() or (state.terminal_cleanup or {}).get("state") == "completed":
+        if (linux_cleanup_lane(state) or _recorded_kind(state).codex_on_darwin()
+                or (state.terminal_cleanup or {}).get("state") == "completed"):
             state.terminal_cleanup = None
         state.target_preflight = None
         state.target_preflight_failures = 0
@@ -1519,22 +1724,7 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
         state.provider_start_detail = None
         state.provider_start_deadline_at = None
         state.priority = payload["priority"]
-        parent_id = state.packet.get("parent_task_id")
-        if parent_id is not None:
-            parent = states.get(str(parent_id))
-            link = parent.children.get(state.task_id) if parent is not None else None
-            if link is not None:
-                # The link is durable lineage, while completion is versioned by
-                # provider attempt. A retry re-opens only the completion view.
-                link.update(
-                    {
-                        "status": "prepared",
-                        "result_id": None,
-                        "result_sha256": None,
-                        "completed_at": None,
-                        "attempt": payload["attempt"],
-                    }
-                )
+        _reopen_parent(states, state, "prepared", payload["attempt"])
 
     elif event == "task_requeued":
         if state.approval is None:
@@ -1549,7 +1739,7 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
             _recorded_kind(state).remote_codex()
             or _recorded_kind(state).remote_read_endpoint()
             or (
-                state.packet["target_agent"] == "claude"
+                _recorded_kind(state).agent_boundary("claude")
                 and (state.preflight or {}).get("host") != state.packet["target_host"]
             )
         )
@@ -1559,7 +1749,8 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
             if state.target_preflight["attempt"] != payload["attempt"]:
                 raise AiLinkError("retry target preflight names a different attempt")
         state.failure = None
-        if _recorded_kind(state).codex_on_darwin() or (state.terminal_cleanup or {}).get("state") == "completed":
+        if (linux_cleanup_lane(state) or _recorded_kind(state).codex_on_darwin()
+                or (state.terminal_cleanup or {}).get("state") == "completed"):
             state.terminal_cleanup = None
         # An owner retry is a new provider attempt.  Remote endpoints key it by
         # attempt/token and Claude gets a fresh task session; stale terminal
@@ -1578,13 +1769,21 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
         state.lease_recovery = None
         state.priority = payload["priority"]
 
-    elif event in {"task_cancelled", "waiting_question_expired"}:
+    elif event in {"task_cancelled", "waiting_question_expired", "dot_approval_expired"}:
         # The broker supplies recorded_at. A runner cannot backdate the deadline
         # or cancel a question that received an answer after its scan.
         if event == "waiting_question_expired" and not state.waiting_expiry_due(parse_iso(record["recorded_at"])):
             raise AiLinkError("waiting question has not expired")
+        if event == "dot_approval_expired":
+            from .dot import DOT_APPROVAL_EXPIRED, approval_expired
+
+            if not approval_expired(state, parse_iso(record["recorded_at"])):
+                raise AiLinkError("Dot approval has not expired")
+            reason = DOT_APPROVAL_EXPIRED
+        else:
+            reason = payload["reason"]
         state.cancellation = {
-            "reason": payload["reason"],
+            "reason": reason,
             "cancelled_at": record["recorded_at"],
         }
         state.lease = None
@@ -1633,10 +1832,12 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
         )
 
     elif event == "terminal_cleanup_requested":
+        previously_blocked = (state.terminal_cleanup or {}).get("state") == "blocked"
         previous_cleaned = (state.terminal_cleanup or {}).get("state") == "completed"
+        previous_archives = (state.terminal_cleanup or {}).get("salvage")
         previous_expiry = (state.terminal_cleanup or {}).get("expire_attempts")
         previous_failures = int((state.terminal_cleanup or {}).get("failure_count", 0))
-        if payload["attempt"] != state.attempt:
+        if payload["attempt"] != terminal_cleanup_attempt(state):
             raise AiLinkError("terminal cleanup belongs to another attempt")
         if payload["lane"] != state.lane:
             raise AiLinkError("terminal cleanup belongs to another lane")
@@ -1659,10 +1860,25 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
             "next_retry_at": None,
         }
 
-        if key == pro_expiry_key(state) and not previous_cleaned:
-            raise AiLinkError("attempt expiry requires a completed Pro cleanup receipt")
+        if isinstance(previous_archives, list):
+            state.terminal_cleanup["salvage"] = previous_archives
+        if key.startswith("salvage:"):
+            if not _recorded_kind(state).codex_on_darwin() or not previously_blocked:
+                raise AiLinkError("salvage requires a blocked macOS cleanup")
+            state.terminal_cleanup["salvage"] = True
+        if key == pro_expiry_key(state):
+            if not previous_cleaned:
+                raise AiLinkError("attempt expiry requires a completed Pro cleanup receipt")
         if previous_expiry or key == pro_expiry_key(state):
             state.terminal_cleanup["expire_attempts"] = True
+
+    elif event == "terminal_cleanup_salvaged":
+        cleanup = state.terminal_cleanup or {}
+        if (cleanup.get("state") != "pending" or cleanup.get("salvage") is not True
+                or cleanup.get("request_seq") != payload["request_seq"]
+                or cleanup.get("attempt") != payload["attempt"]):
+            raise AiLinkError("salvage receipt has no matching owner request")
+        cleanup["salvage"] = payload["archives"]
 
     elif event == "terminal_cleanup_deferred":
         if state.terminal_cleanup is None or state.terminal_cleanup.get("state") != "pending":
@@ -1708,8 +1924,11 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
         and bool(state.open_questions())
         and not legacy_waiting_compatibility
     )
+    rescue = _rescue_transition(state, event)
     if spec.target is not None and not waiting_for_answer:
         state.status = spec.target
+    if rescue:
+        _project_rescued_child(states, state, record["recorded_at"])
     if event in EXECUTION_PROGRESS_EVENTS:
         state.last_progress_at = record["recorded_at"]
     state.updated_at = record["recorded_at"]
@@ -1720,7 +1939,7 @@ def apply_event(states: dict[str, TaskState], record: dict[str, Any]) -> TaskSta
 
 def project(records: Iterable[dict[str, Any]]) -> dict[str, TaskState]:
     states: dict[str, TaskState] = {}
-    for record in records:
+    for record in verified_segment(records):
         apply_event(states, record)
     return states
 
@@ -1732,11 +1951,14 @@ def extend_projection(
     states = dict(previous)
     detached: set[str] = set()
     for record in records:
+        if record["event"] in SEGMENT_EVENTS:
+            raise AiLinkError("checkpoint records require full segment replay")
         task_id = record["task_id"]
         affected = [task_id]
-        if record["event"] == "task_retry_requested" and task_id in states:
-            # Retry also reopens the parent's durable completion link. Other
-            # cross-task references in apply_event are read-only.
+        if task_id in states and (
+            record["event"] == "task_retry_requested" or _rescue_transition(states[task_id], record["event"])
+        ):
+            # Retry and both ends of rescue may update the parent's link.
             parent_id = states[task_id].packet.get("parent_task_id")
             if parent_id is not None:
                 affected.append(str(parent_id))
@@ -1763,5 +1985,5 @@ def lane_busy(states: Iterable[TaskState], lane: str) -> list[TaskState]:
     return [
         state
         for state in states
-        if state.lane == lane and state.status in LANE_SLOT_STATES
+        if state.status in LANE_SLOT_STATES and state.lane == lane and state.mode != "dot"
     ]

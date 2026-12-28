@@ -86,16 +86,18 @@ class RemoteSigningKeyTests(unittest.TestCase):
             directory = Path(temporary)
             deployment = module.ControlDeployment(
                 linux_hosts=("lab-a", "lab-b"), named_mac_hosts=("lab-mac",),
+                node_agent_keys=("lab-a-claude", "lab-a-antigravity"),
             )
             keys = {}
-            for host in (deployment.mac_host, "lab-a", "lab-b", "lab-mac", "other-node"):
+            for host in (deployment.mac_host, "lab-a", "lab-b", "lab-mac", *deployment.node_agent_keys, "other-node"):
                 key = directory / f"{host}.ed25519"
                 subprocess.run(
                     ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
                     check=True,
                 )
                 keys[host] = key
-            installed = {host: keys[host] for host in (deployment.mac_host, "lab-a", "lab-b", "lab-mac")}
+            installed = {host: keys[host] for host in (deployment.mac_host, "lab-a", "lab-b", "lab-mac",
+                                                        *deployment.node_agent_keys)}
             self.assertEqual(module.load_remote_keys(directory, deployment), installed)
             self.assertNotIn("codex@lab-mac", deployment.principals.values())
 
@@ -145,7 +147,10 @@ class HistoryResponseTests(unittest.TestCase):
         for page in ([], {}, [{"seq": 2}], [{"seq": 0}], [{"seq": True}], [{"seq": 1.0}], [{"seq": 1, "record_sha256": "wrong"}]):
             with self.subTest(page=page):
                 client = BrokerBackend("/unused")
-                with patch.object(client, "_call", side_effect=[{"seq": 1, "head_sha256": "right"}, {"records": page}]):
+                head = {"seq": 1, "head_sha256": "right"}
+                # A bad page triggers a second head read to distinguish a
+                # concurrent cut from corruption in a stable segment.
+                with patch.object(client, "_call", side_effect=[head, {"records": page}, head]):
                     with self.assertRaises(AiLinkError):
                         client.records()
 
@@ -560,8 +565,7 @@ class ProjectionCacheTests(TempCase):
             self.assertEqual(self.store._projection_unlocked(), before)
             full.assert_called_once()
 
-    def test_changed_prefix_with_advancing_head_rebuilds(self):
-        from fleet_marshal.state import project
+    def test_changed_prefix_with_advancing_head_rejects_corruption(self):
         task, before = self.prepare_store()
         engine = self.engine()
         engine.cancel(task.task_id, "fixture suffix")
@@ -569,10 +573,8 @@ class ProjectionCacheTests(TempCase):
         with sqlite3.connect(self.store_path) as writer:
             writer.execute("UPDATE events SET record_sha256=? WHERE seq=1", ("f" * 64,))
             self.insert_record(writer, record)
-        with patch.object(self.controld, "project", wraps=project) as full:
-            after = self.store._projection_unlocked()
-            full.assert_called_once()
-        self.assertEqual(after, project(self.store.records()))
+        with self.assertRaisesRegex(AiLinkError, "invalid control ledger"):
+            self.store._projection_unlocked()
         self.assertEqual(before[task.task_id].status, "prepared")
 
     def test_unsupported_expiry_receipt_raises_projection_version(self):
@@ -1700,6 +1702,12 @@ class ServerSideRoleTests(TempCase):
             self.assertEqual(restarted.question_expiry_ttl(), DEFAULT_QUESTION_TTL)
             self.assertEqual(runner.question_expiry_ttl(), 11)
 
+    def test_pro_service_replay_rpc_is_runner_only(self):
+        task_id = "task-00000000-0000-4000-8000-000000000001"
+        for role in ("owner", "agent", "boundary"):
+            with self.subTest(role=role), self.assertRaisesRegex(ForbiddenError, "fenced scheduler"):
+                self.start(role).pro_service_digest(task_id, 1, "cleanup")
+
     def test_owner_cleanup_retry_through_role_enforced_broker(self):
         from fleet_marshal.adapters import CommandOutcome
         from fleet_marshal.roles import EVENT_ROLES
@@ -1732,6 +1740,9 @@ class ServerSideRoleTests(TempCase):
         binding = {key: state.terminal_cleanup[key] for key in
                    ('attempt', 'lane', 'session_id', 'worktree', 'terminal_status')}
         count = len(engine.ledger.read_verified())
+        with self.assertRaises(ForbiddenError):
+            clients['runner'].append(event='terminal_cleanup_requested', task_id=state.task_id,
+                                     payload=binding, idempotency_key='salvage:forged-owner')
         for key, value in (('attempt', state.attempt + 1), ('lane', MAC_CODEX),
                            ('session_id', 'other-session'), ('worktree', '/other/tree'),
                            ('terminal_status', 'failed')):
@@ -3682,6 +3693,9 @@ class InstallerBoundaryTransactionTests(unittest.TestCase):
         package = source / "ops/marshal/fleet_marshal"
         package.chmod(0o700)
         (package / "__init__.py").chmod(0o666)
+        foreign = package / "__pycache__" / "foreign.cpython-399.pyc"
+        foreign.parent.mkdir(exist_ok=True)
+        foreign.write_bytes(b"stale")
         result = self.run_installer(installer=installer)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -3689,14 +3703,19 @@ class InstallerBoundaryTransactionTests(unittest.TestCase):
         self.assertTrue((installed / "__init__.py").is_file())
         self.assertIn(f"recursive owner root:root inode {installed.stat().st_ino}",
                       self.log.read_text().splitlines())
+        self.assertTrue(list(installed.glob("__pycache__/util.*.pyc")), "each command would compile the package")
+        self.assertFalse(list(installed.rglob("foreign*")), "a cache from the source is never installed")
         for entry in (installed, *installed.rglob("*")):
-            self.assertNotEqual(entry.name, "__pycache__")
             self.assertEqual(stat.S_IMODE(entry.stat().st_mode),
                              0o755 if entry.is_dir() else 0o644, entry)
 
     def test_fresh_install_applies_exact_split_groups_and_private_state_group(self) -> None:
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stderr)
+        for suffix in ("timer", "service"):
+            unit = "ai-link-control-compaction." + suffix
+            self.assertTrue((self.root / "etc/systemd/system" / unit).is_file())
+        self.assertNotRegex(self.log.read_text(), r"systemctl enable[^\n]*ai-link-control-compaction")
         served_lanes = self.root / "etc/ai-link/served-lanes.json"
         if "runner_lanes" in self.profile:
             self.assertEqual(

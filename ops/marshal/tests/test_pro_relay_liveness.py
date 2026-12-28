@@ -384,7 +384,10 @@ kill() { if [[ "$1" == -0 ]]; then builtin kill "$@"; else echo 'unexpected sign
     def test_readonly_crash_publishes_metadata_without_write_baseline(self):
         package = Path(__file__).resolve().parents[1]
         source = CODEX_ENDPOINT.read_text()
-        function = 'write_crash_meta() {' + source.split('write_crash_meta() {', 1)[1].split('\ninstall -d', 1)[0]
+        # The function embeds Python (including unindented braces). Stop at
+        # the next shell declaration instead of collecting the endpoint dispatcher.
+        start = source.index('write_crash_meta() {')
+        function = source[start:source.index('\nobserve_attempt() {', start)]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'mode').write_text('read-only\n')

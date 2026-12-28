@@ -38,12 +38,12 @@ sys.path.insert(0, str(_source_root))
 if PACKAGE_NAME == "ai_link":
     from ai_link.agent_protocol import MAX_RESPONSE_BYTES
     from ai_link.errors import AiLinkError, UnavailableError
-    from ai_link.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES
+    from ai_link.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES, validate_model
     from ai_link.util import TASK_ID_RE, canonical_json, sha256
 else:
     from fleet_marshal.agent_protocol import MAX_RESPONSE_BYTES
     from fleet_marshal.errors import AiLinkError, UnavailableError
-    from fleet_marshal.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES
+    from fleet_marshal.investigator import PROFILES, READ_PROFILES, WRITE_PROFILES, validate_model
     from fleet_marshal.util import TASK_ID_RE, canonical_json, sha256
 
 
@@ -62,6 +62,7 @@ def registration(
     write: bool,
     read_only_base: str | None = None,
     execution_profile: str = "packet-review",
+    model: str | None = None,
     launch: bytes | None = None,
     provider_pid: int | None = None,
     provider_start: str | None = None,
@@ -106,6 +107,9 @@ def registration(
     # the root relay still reconstructs the exact signed start operands.
     if execution_profile != "packet-review":
         value["execution_profile"] = execution_profile
+    validate_model(execution_profile, model)
+    if model is not None:
+        value["model"] = model
     if operation == "admit":
         if not launch or len(launch) > MAX_LAUNCH_BYTES or sha256(launch) != payload_sha256:
             raise AiLinkError("managed launch bytes differ from the endpoint payload")
@@ -192,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         child.add_argument("--payload-sha256", required=True)
         child.add_argument("--write", action="store_true")
         child.add_argument("--read-only-base")
+        child.add_argument("--model")
         child.add_argument(
             "--execution-profile",
             choices=PROFILES,
@@ -236,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
                 write=args.write,
                 read_only_base=args.read_only_base,
                 execution_profile=args.execution_profile,
+                model=args.model,
                 launch=launch,
                 provider_pid=getattr(args, "provider_pid", None),
                 provider_start=getattr(args, "provider_start", None),

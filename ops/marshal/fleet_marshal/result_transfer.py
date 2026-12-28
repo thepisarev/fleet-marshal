@@ -33,6 +33,11 @@ TERMINAL_TRANSFER_BUSY_MESSAGE = (
     "terminal snapshot freeze is busy; retry transfer only"
 )
 MAX_MANIFEST_BYTES = 128 * 1024
+MAX_PUSHED_RESULT_BYTES = 5 * 1024 * 1024 // 2
+FROZEN_RESULT_FILES = {
+    "meta": "meta.json", "final": "final.txt", "patch": "result.patch",
+    "agent_result": "agent-result.json",
+}
 # Each range is a separately authorized remote invocation. Keep chunks large
 # enough to limit authorization and connection overhead on large transfers.
 MAX_CHUNK_BYTES = 4 * 1024 * 1024
@@ -43,14 +48,8 @@ MAX_TRANSFER_BYTES = 64 * 1024 * 1024
 # an unbounded sequence of remote calls.
 MAX_CHUNKS_PER_FILE = (MAX_TRANSFER_BYTES + MAX_CHUNK_BYTES - 1) // MAX_CHUNK_BYTES
 MAX_OFFSET_DIGITS = len(str(MAX_TRANSFER_BYTES))
-TRANSFER_FILES = frozenset(
-    {
-        # Provider stdout/stderr are endpoint-local diagnostics.  Pulling them
-        # into the control plane would both defeat the bounded transfer design
-        # and make a normal terminal result depend on arbitrary provider logs.
-        "meta", "final", "patch", "agent_result",
-    }
-)
+# Provider stdout/stderr stay endpoint-local.
+TRANSFER_FILES = frozenset(FROZEN_RESULT_FILES)
 HEX64 = frozenset("0123456789abcdef")
 
 
@@ -374,6 +373,38 @@ class TerminalManifest:
         if files[0].name != "meta":
             raise AiLinkError("terminal manifest must lead with meta")
         return cls(task_id, attempt, generation, packet_sha256, value["remote_state"], files)
+
+
+class PushedResultError(AiLinkError):
+    """A bounded diagnostic that does not include provider data."""
+
+
+def parse_pushed_manifest(data: bytes, task_id: str, attempt: int) -> TerminalManifest:
+    try:
+        value = parse_terminal_json_frame(data, what="pushed manifest")
+        packet = _digest(value.get("packet_sha256"), "packet_sha256")
+        proof = TerminalManifest.parse(data, task_id=task_id, attempt=attempt,
+                                       generation=1, packet_sha256=packet)
+    except (AiLinkError, RecursionError, TypeError) as error:
+        raise PushedResultError("invalid-manifest") from error
+    names = [item.name for item in proof.files]
+    # Match the normal endpoint's validated replay, including the ordering
+    # and exact encoding of its frozen manifest.
+    if (proof.remote_state != "done" or names[:2] != ["meta", "final"]
+            or names != [name for name in FROZEN_RESULT_FILES if name in names]
+            or proof.bytes() != data):
+        raise PushedResultError("invalid-manifest")
+    if len(data) + sum(item.bytes for item in proof.files) > MAX_PUSHED_RESULT_BYTES:
+        raise PushedResultError("oversized-result")
+    return proof
+
+
+def check_pushed_file(descriptor: TransferFile, data: bytes | None) -> bytes:
+    if data is None or len(data) != descriptor.bytes:
+        raise PushedResultError("unreadable-file" if data is None else "wrong-size")
+    if sha256(data) != descriptor.sha256:
+        raise PushedResultError("wrong-digest")
+    return data
 
 
 def transfer_forensics(

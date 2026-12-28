@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -164,6 +165,67 @@ class ControlLedgerCacheTests(TempCase):
         anchor = history[-1]["seq"] - 1
         self.assertEqual(backend.calls, [0, anchor, anchor])
 
+    def test_client_replays_checkpoint_across_a_paged_tail_read(self):
+        engine, task_id, _prepared, _ = self.approval_history()
+        old = self.submit(engine, prompt="Old terminal task.").task
+        engine.cancel(old.task_id, "finished")
+        history = engine.ledger.read_verified()
+        # Keep an unfinished task in the segment, with its original watch cursors.
+        before = project(history)[task_id]
+        from fleet_marshal.compaction import build_segment
+        future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8)
+        segment, stats = build_segment(history, project(history), future)
+        self.assertEqual(stats["compacted_tasks"], 1)
+        original = [r for r in history if r["task_id"] == task_id]
+
+        active = history
+        pending_rotation = False
+        backend = BrokerBackend("/unused")
+
+        def call(request):
+            nonlocal active, pending_rotation
+            if request["op"] == "head":
+                head = {"seq": active[-1]["seq"], "head_sha256": active[-1]["record_sha256"]}
+                if active is segment:
+                    head["segment_sha256"] = active[0]["record_sha256"]
+                return head
+            if pending_rotation:
+                # The head has been pinned; the first page now belongs to a new segment.
+                active, pending_rotation = segment, False
+            rows = [row for row in active if request["since"] < row["seq"] <= request["until"]]
+            return {"records": rows[:1]}
+
+        ledger = ControlLedger(backend)
+        with patch.object(backend, "_call", side_effect=call), patch.object(broker_module, "TAIL_WINDOW", 1):
+            ledger._read_snapshot()
+            pending_rotation = True
+            with ledger.transaction() as tx:
+                self.assertEqual(tx.task(task_id), before)
+                self.assertEqual(tx.task(old.task_id).status, "cancelled")
+            self.assertEqual(ledger.task_events(task_id, original[0]["seq"], 512), original[1:])
+            self.assertEqual(ledger.digest()["records"], len(segment))
+            self.assertEqual(ledger.read_verified(), segment)
+
+    def test_checkpoint_disagrees_with_the_clients_exact_old_head(self):
+        from fleet_marshal.compaction import build_segment
+
+        engine, old, _ = self.prepared_history()
+        engine.cancel(old.task_id, "finished")
+        history = engine.ledger.read_verified()
+        backend = RecordingBackend(history)
+        client = ControlLedger(backend)
+        client._read_snapshot()
+        future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8)
+        fork, _ = build_segment(history, project(history), future)
+        fork[0]["payload"]["old_head"] = "f" * 64
+        for i, record in enumerate(fork):
+            if i:
+                record["previous_record_sha256"] = fork[i - 1]["record_sha256"]
+            self.reseal(record)
+        backend.replace(fork)
+        with self.assertRaisesRegex(AiLinkError, "different verified head"):
+            client._read_snapshot()
+
     def test_next_read_observes_a_journal_rollback(self):
         _engine, task_id, prepared, history = self.approval_history()
         backend = RecordingBackend(history)
@@ -229,7 +291,7 @@ class ControlLedgerCacheTests(TempCase):
             linked.event_count += 1
             def refresh_child_link():
                 txn.states = {claimed.task_id: linked}
-                txn.records = [*history, {
+                txn._records = [*history, {
                     "seq": history[-1]["seq"] + 1,
                     "task_id": claimed.task_id,
                     "event": "task_child_linked",
@@ -301,7 +363,7 @@ class ControlLedgerCacheTests(TempCase):
         ledger = ControlLedger(RecordingBackend(history))
         with ledger.transaction() as txn:
             before = txn.task(claimed.task_id)
-            txn.records = []  # nothing verified reaches back to the task
+            txn._records = []  # nothing verified reaches back to the task
             with patch.object(txn, "refresh"):
                 self.assertFalse(txn.refresh_after_same_lease_renewals(claimed.task_id, before))
 

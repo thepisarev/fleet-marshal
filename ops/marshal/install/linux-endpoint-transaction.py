@@ -894,7 +894,7 @@ def persist_purge_intent(args, doc: dict):
                 pass
 
 
-def uninstall_files(args, doc: dict):
+def uninstall_files(args, doc: dict, skeleton=()):
     config = args.config
     hashes = check_installed_sources(args.root, doc, args.owner)
     signer = logical(args.root, config["allowed_signers"])
@@ -915,6 +915,8 @@ def uninstall_files(args, doc: dict):
             and (not suffix or suffix.startswith(b"\n"))):
         prefix = prefix[:-1]
     restored = prefix + suffix
+    if args.defer_finalize and system["created"] and restored:
+        raise Refusal("executor home contains an acquired authorization")
     preimages = doc.get("transaction_directory_preimages", {})
     with ExitStack() as stack:
         # Refuse changed directories before removing files and save the verified handles.
@@ -927,6 +929,8 @@ def uninstall_files(args, doc: dict):
             directories.append((path, before, fd))
         installed_metadata = ExitStack()
         try:
+            for name, version in skeleton:
+                tx.remove(name, expected=version)
             for name in hashes: tx.remove(name)
             tx.remove(config["allowed_signers"])
             if not preimage.get("exists") and not restored:
@@ -984,6 +988,55 @@ def remove_uninstall_directories(args, doc: dict, *, marker_parents: bool):
         remove_created_directory(args.root, logical(args.root, name), expected)
 
 
+def check_created_home(args, doc, *, allow_state):
+    """Account removal is safe only for the directories and key installed here."""
+    if not doc["system"]["account"]["created"]:
+        return []
+    home = logical(args.root, args.config["home"])
+    known = {logical(args.root, name) for name in doc["transaction_directory_preimages"]}
+    key = logical(args.root, args.config["authorized_keys"])
+    state = logical(args.root, args.config["state_dir"])
+
+    skeleton = []
+
+    def walk(directory, fd):
+        for name in os.listdir(fd):
+            path = directory / name
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (directory == home and name in (".bashrc", ".profile", ".bash_logout")
+                    and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and info.st_size <= MAX_INPUT and not doc.get("uninstall_phase")):
+                source = logical(args.root, "/etc/skel") / name
+                if source.is_file() and not source.is_symlink() and source.stat().st_size == info.st_size:
+                    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                           dir_fd=fd), "rb") as stream:
+                        if (file_version(os.fstat(stream.fileno())) == file_version(info)
+                                and sha(stream.read(MAX_INPUT + 1)) == sha(source.read_bytes())):
+                            skeleton.append(("/" + path.relative_to(args.root).as_posix(), file_version(info)))
+                            continue
+            if path == key and stat.S_ISREG(info.st_mode) and not doc.get("uninstall_phase"):
+                continue  # uninstall_files validates the exact managed key block.
+            if path not in known or not stat.S_ISDIR(info.st_mode):
+                raise Refusal(f"executor home contains acquired data: {path}")
+            if path == state and allow_state:
+                continue  # purge_state checks the pinned directory identity and mount.
+            child = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
+            try:
+                walk(path, child)
+            finally:
+                os.close(child)
+
+    try:
+        fd = os.open(home, DIRECTORY_FLAGS)
+    except FileNotFoundError:
+        return []
+    try:
+        walk(home, fd)
+    finally:
+        os.close(fd)
+    return skeleton
+
+
 def uninstall(args):
     doc = marker(args.root, args.config, args.owner)
     phase = doc.get("uninstall_phase")
@@ -992,6 +1045,9 @@ def uninstall(args):
     pending_purge = doc.get("uninstall_purge_state")
     if phase is None:
         recover_retirement(args.root, doc, args.owner)
+    skeleton = []
+    if args.defer_finalize:
+        skeleton = check_created_home(args, doc, allow_state=args.purge_state or pending_purge)
     if args.purge_state or pending_purge:
         if phase is None or not pending_purge:
             purge_state(args, doc, check_only=True)
@@ -999,7 +1055,7 @@ def uninstall(args):
             # Preserve explicit consent across both phases and subsequent retries.
             persist_purge_intent(args, doc)
     if phase is None:
-        uninstall_files(args, doc)
+        uninstall_files(args, doc, skeleton)
     if args.defer_finalize:
         finish_uninstall_files(args, doc)
     else:
@@ -1007,6 +1063,23 @@ def uninstall(args):
 
 
 def main(argv: list[str]) -> int:
+    if argv == ["uninstall-codex-sweep"]:
+        import importlib
+        package = source_package(HERE.parent)
+        sys.path.insert(0, str(package.parent))
+        importlib.import_module(package.name + ".linux_node_sweep").uninstall_timer("codex")
+        return 0
+    if argv in (["uninstall-claude", "0"], ["uninstall-claude", "1"]):
+        import importlib
+        package = source_package(HERE.parent)
+        sys.path.insert(0, str(package.parent))
+        try:
+            pair = importlib.import_module(package.name + ".claude_pair_transaction")
+            pair.uninstall(purge_token=argv[-1] == "1")
+            return 0
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f"Claude pair removal failed: {exc}", file=sys.stderr)
+            return 70
     p = argparse.ArgumentParser(); p.add_argument("operation", choices=("preflight", "install", "uninstall", "marker", "finalize-uninstall"))
     p.add_argument("--root", type=Path, default=Path("/")); p.add_argument("--bundle", type=Path); p.add_argument("--bundle-sha256", default="")
     p.add_argument("--allowed-signers", type=Path); p.add_argument("--allowed-signers-sha256", default="")

@@ -29,6 +29,7 @@ profile) drops from 11 json_string calls + 1 rewrite to 1 record writer.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -109,7 +110,7 @@ mode=read-only; capability_claims='{}'; execution_profile=packet-review; model=f
 
     def test_existing_binding_still_validates_value_and_rejects_symlink(self):
         source = CODEX_ENDPOINT.read_text()
-        funcs = source[source.index("publish_bound_value() {"):source.index("runtime_alive() {")]
+        funcs = source[source.index("publish_bound_values() {"):source.index("runtime_alive() {")]
         script = 'set -eu\ndie() { exit "$2"; }\n' + funcs + '\nbind_value "$1" model "$2"'
         def bind(value):
             return subprocess.run(["/bin/bash", "-c", script, "_", str(self.directory), value]).returncode
@@ -122,3 +123,34 @@ mode=read-only; capability_claims='{}'; execution_profile=packet-review; model=f
         marker.rename(self.directory / "original")
         marker.symlink_to(self.directory / "original")
         self.assertEqual(bind("original"), 70)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_an_unreadable_binding_is_refused_as_a_conflict(self):
+        directory = self.directory / "attempt"
+        directory.mkdir()
+        source = CODEX_ENDPOINT.read_text()
+        funcs = source[source.index("publish_bound_values() {"):source.index("runtime_alive() {")]
+        (directory / "mode").write_text("read-only\n")
+        (directory / "mode").chmod(0)
+        result = subprocess.run(
+            ["/bin/bash", "-c", "set -eu\n" + funcs + '\nbind_value "$1" mode read-only', "_", str(directory)],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 65)
+        self.assertIn("already bound to a different mode", result.stderr)
+
+    def test_start_bindings_stop_at_the_first_conflict(self):
+        directory = self.directory / "attempt"  # its parent gets private modes
+        directory.mkdir()
+        source = CODEX_ENDPOINT.read_text()
+        funcs = source[source.index("publish_bound_values() {"):source.index("runtime_alive() {")]
+        script = ('set -eu\n' + funcs
+                  + '\nbind_identity "$1" demo payload mode readonly execution-profile fixture model test')
+        (directory / "mode").write_text("write\n")
+        result = subprocess.run(["/bin/bash", "-c", script, "_", str(directory)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 65)
+        self.assertIn("already bound to a different mode", result.stderr)
+        self.assertEqual((directory / "identity").read_text(), "demo|payload\n")
+        self.assertEqual((directory / "mode").read_text(), "write\n")
+        self.assertFalse((directory / "execution-profile").exists())
+        self.assertFalse((directory / "model").exists())

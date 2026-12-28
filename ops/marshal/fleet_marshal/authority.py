@@ -210,7 +210,7 @@ def write_authority(authority: Authority, path: Path | str = AUTHORITY_PATH) -> 
     return authority
 
 
-def _atomic_write(target: Path, data: bytes, *, mode: int) -> None:
+def _atomic_write(target: Path, data: bytes, *, mode: int, group: int | None = None) -> None:
     """Write via a unique temporary file in the same directory, then rename.
 
     A fixed `.tmp` name is a collision between two concurrent writers, and a
@@ -222,19 +222,21 @@ def _atomic_write(target: Path, data: bytes, *, mode: int) -> None:
     directory = target.parent
     handle, temporary = tempfile.mkstemp(dir=str(directory), prefix=target.name + ".tmp.")
     try:
-        os.fchmod(handle, mode)
-        written = 0
-        while written < len(data):
-            count = os.write(handle, data[written:])
-            if count <= 0:  # pragma: no cover - os.write raises instead
-                raise AiLinkError(f"short write to {target}")
-            written += count
-        os.fsync(handle)
-    finally:
-        os.close(handle)
-    try:
+        try:
+            if group is not None:
+                os.fchown(handle, -1, group)
+            os.fchmod(handle, mode)
+            written = 0
+            while written < len(data):
+                count = os.write(handle, data[written:])
+                if count <= 0:  # pragma: no cover - os.write raises instead
+                    raise AiLinkError(f"short write to {target}")
+                written += count
+            os.fsync(handle)
+        finally:
+            os.close(handle)
         os.replace(temporary, target)
-    except OSError:
+    except (AiLinkError, OSError):
         os.unlink(temporary)
         raise
     directory_handle = os.open(str(directory), os.O_RDONLY)

@@ -41,8 +41,7 @@ def unique_fields(pairs):
     return fields
 
 
-def read_executor_profile(entry: Path):
-    path = entry.with_name(entry.name + ".json")
+def read_trusted_file(path: Path):
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(TRUST_ROOT, directory_flags)
     try:
@@ -66,8 +65,30 @@ def read_executor_profile(entry: Path):
         os.close(fd)
     if len(data) > 16384:
         raise Refused("oversized executor profile")
-    profile = json.loads(data, object_pairs_hook=unique_fields)
-    if (not isinstance(profile, dict) or set(profile) != PROFILE_FIELDS.keys() | {"schema_version"}
+    return data
+
+
+def node_contract():
+    # Standalone and private Codex verifiers retain their historical no-import
+    # path. Only an extended Linux request needs the installed shared contract.
+    root = TRUST_ROOT / "usr/local/lib/ai-link"
+    if Path(__file__).name == "ai-link-claude-verify-capability":
+        root = TRUST_ROOT / "usr/local/lib/ai-link-claude"
+    packages = [root / name for name in ("fleet_marshal", "ai_link") if os.path.lexists(root / name)]
+    if len(packages) != 1:
+        raise Refused("profile verification requires one unambiguous installed node package")
+    path = packages[0] / "node_contract.py"
+    contract = {}
+    exec(compile(read_trusted_file(path), str(path), "exec"), contract)
+    return contract
+
+
+def read_executor_profile(entry: Path):
+    path = entry.with_name(entry.name + ".json")
+    profile = json.loads(read_trusted_file(path), object_pairs_hook=unique_fields)
+    if (not isinstance(profile, dict) or set(profile) - {"provider"} != PROFILE_FIELDS.keys() | {"schema_version"}
+            or (profile.get("provider", "codex") != "codex"
+                and profile.get("provider") not in node_contract()["NODE_AGENTS"])
             or type(profile["schema_version"]) is not int or profile["schema_version"] != 1):
         raise Refused("expected a complete executor profile of schema 1")
     for key, pattern in PROFILE_FIELDS.items():
@@ -145,6 +166,19 @@ def verify(token, allowed_signers: Path, provider, host, verb, operands, payload
     # can write any integer it likes.
     if set(claims) - OPTIONAL_CLAIM_KEYS != claim_keys:
         raise Refused("malformed remote capability claims")
+    if {"node_execution_profile", "node_execution_profile_sha256"}.intersection(claims):
+        name = claims.get("node_execution_profile")
+        digest = claims.get("node_execution_profile_sha256")
+        contract = node_contract()
+        if (verb not in {"preflight", "start"} or not isinstance(name, str)
+                or not contract["PROFILE_NAME_RE"].fullmatch(name) or not isinstance(digest, str)
+                or not contract["PROFILE_DIGEST_RE"].fullmatch(digest)):
+            raise Refused("malformed remote capability node execution profile")
+    if "model" in claims and (
+        provider != "claude" or verb not in {"preflight", "start"}
+        or not node_contract()["valid_claude_model"](claims["model"])
+    ):
+        raise Refused("malformed remote capability Claude model")
     if "capacity_class" in claims and claims["capacity_class"] != "partner":
         raise Refused("malformed remote capability capacity_class")
     if "test_policy" in claims and (
@@ -202,7 +236,7 @@ def verify(token, allowed_signers: Path, provider, host, verb, operands, payload
     for field, value in expected.items():
         if claims.get(field) != value:
             raise Refused(f"remote capability does not bind exact {field}")
-    task_index = 1 if provider == "codex" else 0
+    task_index = 1 if provider == "codex" or endpoint_id is not None else 0
     if claims.get("task_id") != operands[task_index]:
         raise Refused("remote capability does not bind exact task")
     if claims.get("attempt") != int(operands[task_index + 1]):
@@ -224,10 +258,10 @@ KEY_ID_RE = re.compile(r"^ak-[0-9a-f]{32}$")
 #: Claims a token may carry beyond the mandatory set. All three are optional
 #: together so the endpoint can be deployed before the control plane stamps them.
 OPTIONAL_CLAIM_KEYS = {
-    "authority_epoch", "authority_id", "authority_key_id", "capacity_class", "expire_attempts",
+    "authority_epoch", "authority_id", "authority_key_id", "capacity_class", "expire_attempts", "discard_work", "salvage",
     "endpoint", "node_id", "instance_id", "lane", "profile", "target_agent",
     "inventory_generation", "route_generation", "node_authority_epoch",
-    "test_policy",
+    "test_policy", "node_execution_profile", "node_execution_profile_sha256", "model",
 }
 
 
@@ -388,12 +422,16 @@ def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "--read-executor-profile":
         try:
             endpoint = Path(argv[1]).absolute()
-            if endpoint.parent != entry.parent or endpoint.name not in {
-                "ai-link-codex-task", "ai-link-codex-linux-task",
-            }:
+            if endpoint.parent != entry.parent:
                 raise Refused("unexpected executor command path")
-            profile = read_executor_profile(entry)
-            if profile != read_executor_profile(endpoint):
+            profile = read_executor_profile(endpoint)
+            agent = profile.get("provider", "codex")
+            names = {f"ai-link-{agent}-linux-task"}
+            if agent == "codex":
+                names.add("ai-link-codex-task")
+            if endpoint.name not in names:
+                raise Refused("unexpected executor command path")
+            if agent == "codex" and profile != read_executor_profile(entry):
                 raise Refused("endpoint and verifier profiles differ")
         except (Refused, OSError, ValueError) as error:
             print(f"ai-link-verify-capability: {error}", file=sys.stderr)
@@ -406,7 +444,10 @@ def main(argv: list[str]) -> int:
         legacy_signers = Path(argv[1])
         argv = argv[2:]
     parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--check-salvage", action="store_true")
+    parser.add_argument("--check-discard-work", action="store_true")
     parser.add_argument("--print-claims", action="store_true")
+    parser.add_argument("--check-node-execution-profile", action="store_true")
     parser.add_argument("--check-targeted-test-policy", action="store_true")
     parser.add_argument("provider")
     parser.add_argument("host")
@@ -417,13 +458,20 @@ def main(argv: list[str]) -> int:
     arguments = parser.parse_args(argv)
     try:
         profile = None
+        # New pairs own a dedicated root-installed command sidecar. The
+        # original Codex pair retains its independent verifier sidecar.
+        pair_entry = entry
+        if arguments.provider != "codex" and re.fullmatch("[a-z][a-z0-9-]{0,63}", arguments.provider):
+            candidate = entry.with_name(f"ai-link-{arguments.provider}-linux-task")
+            if os.path.lexists(str(candidate) + ".json"):
+                pair_entry = candidate
         try:
-            entry.with_name(entry.name + ".json").lstat()
+            pair_entry.with_name(pair_entry.name + ".json").lstat()
         except FileNotFoundError:
             if arguments.provider == "codex" and not LEGACY_CODEX_RUNTIME:
                 raise Refused("executor profile is required") from None
         else:
-            profile = read_executor_profile(entry)
+            profile = read_executor_profile(pair_entry)
         if profile is None:
             # Private and non-Codex callers retain the existing signer contract.
             allowed_signers = legacy_signers or Path("/usr/local/libexec/ai-link/remote-authority.allowed_signers")
@@ -431,7 +479,8 @@ def main(argv: list[str]) -> int:
         else:
             if legacy_signers is not None:
                 raise Refused("executor profile does not allow a signer override")
-            if arguments.provider != "codex" or arguments.host != profile["host_id"]:
+            provider = profile.get("provider", "codex")
+            if arguments.provider != provider or arguments.host != profile["host_id"]:
                 raise Refused("remote capability does not bind exact provider and host")
             allowed_signers = Path(profile["allowed_signers"])
             bindings = dict(signer_principal=profile["signer_principal"], endpoint_id=profile["endpoint_id"])
@@ -450,6 +499,23 @@ def main(argv: list[str]) -> int:
         )
         # The relay only verifies the signature. A launching endpoint asks for
         # claims and must opt in to checking the marker before starting Codex.
+        if "node_execution_profile" in claims and profile is None:
+            raise Refused("a signed node execution profile requires an enrolled executor pair")
+        if "node_execution_profile" in claims and not arguments.check_node_execution_profile:
+            raise Refused("this endpoint cannot check the signed node execution profile")
+        if "model" in claims and ("node_execution_profile" not in claims or profile is None):
+            raise Refused("a signed Claude model requires an enrolled executor execution profile")
+        if "discard_work" in claims and (
+            arguments.verb != "cleanup" or arguments.provider != "codex"
+            or claims.get("profile") not in {None, "codex-darwin"}
+            or not isinstance(claims["discard_work"], dict)
+            or claims.get("salvage") is True
+            or (arguments.print_claims and not arguments.check_discard_work)
+        ):
+            raise Refused("this endpoint cannot check signed work discard")
+        if "salvage" in claims and (arguments.verb != "cleanup" or arguments.provider != "codex" or
+                (arguments.print_claims and not arguments.check_salvage)):
+            raise Refused("this endpoint cannot check signed salvage")
         if "test_policy" in claims and arguments.print_claims and not arguments.check_targeted_test_policy:
             raise Refused("this endpoint cannot check the signed targeted test policy")
     except (Refused, OSError, ValueError) as error:
@@ -464,6 +530,18 @@ def main(argv: list[str]) -> int:
                 "inventory_generation", "route_generation", "node_authority_epoch",
             )
         }
+        if arguments.verb in {"status", "cleanup"}:
+            # The operand identifies launch bytes. Import predates the launch
+            # and its receipt binds the immutable task packet instead.
+            public["packet_sha256"] = claims["packet_sha256"]
+        if "node_execution_profile" in claims:
+            public.update({key: claims[key] for key in ("node_execution_profile", "node_execution_profile_sha256")})
+        if "model" in claims:
+            public["model"] = claims["model"]
+        if "salvage" in claims:
+            public["salvage"] = claims["salvage"]
+        if "discard_work" in claims:
+            public["discard_work"] = claims["discard_work"]
         if isinstance(claims.get("expire_attempts"), dict) and arguments.verb == "cleanup":
             public["expire_attempts"] = claims["expire_attempts"]
         if "test_policy" in claims:

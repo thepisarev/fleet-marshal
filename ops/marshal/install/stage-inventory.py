@@ -88,6 +88,7 @@ from fleet_marshal.topology import (  # noqa: E402
 RETAIN = 10
 SYSTEM_NODE_STATE_DIR = Path("/var/lib/ai-link")
 CONTROL_UNIT = Path("/etc/systemd/system/ai-link-control.service")
+BLOB_SOCKET = Path("/etc/systemd/system/ai-link-blob.socket")
 
 
 class StagingError(RuntimeError):
@@ -420,10 +421,25 @@ def _assert_writers_stopped(args: argparse.Namespace) -> None:
         )
 
 
+def _inventory_gid(live: Path) -> int:
+    if live.resolve() != SYSTEM_INVENTORY_PATH.resolve():
+        return -1
+    # The inventory manifest uses the coordinator profile's blob group,
+    # which the installer also writes into the blob socket unit.
+    unit = configparser.ConfigParser(interpolation=None)
+    try:
+        with os.fdopen(open_trusted(BLOB_SOCKET), encoding="utf-8") as stream:
+            unit.read_file(stream, source=str(BLOB_SOCKET))
+        return grp.getgrnam(unit["Socket"]["SocketGroup"]).gr_gid
+    except (AiLinkError, configparser.Error, KeyError, OSError, ValueError) as error:
+        raise StagingError(f"cannot resolve the inventory group from {BLOB_SOCKET}: {error}") from error
+
+
 def command_activate(args: argparse.Namespace) -> int:
     _assert_writers_stopped(args)
     directory = Path(args.inventory_dir)
     live = Path(args.live)
+    gid = _inventory_gid(live)
     candidate = Path(args.source)
     # A prior crash is completed before another transaction can start.  The
     # journal contains exact old/new bytes, so recovery never guesses.
@@ -448,6 +464,7 @@ def command_activate(args: argparse.Namespace) -> int:
             Path(args.identity_floor),
             journal_path,
             expected_uid=os.geteuid(),
+            expected_gid=gid,
         )
         if expected_live is not None:
             print(json.dumps({"activated": inventory.generation_id, "live": str(live)}))
@@ -492,6 +509,7 @@ def command_activate(args: argparse.Namespace) -> int:
         Path(args.identity_floor),
         journal_path,
         expected_uid=os.geteuid(),
+        expected_gid=gid,
     )
     _prune(directory)
     topology = build_topology(inventory, require_compatible=False)
@@ -527,6 +545,7 @@ def command_rollback(args: argparse.Namespace) -> int:
             f"{target} contains {inventory.generation_id}, not {args.generation_id}"
         )
     live = Path(args.live)
+    gid = _inventory_gid(live)
     journal_path = Path(args.activation_journal)
     if load_journal(journal_path, expected_uid=os.geteuid()) is not None:
         finish_activation(
@@ -534,6 +553,7 @@ def command_rollback(args: argparse.Namespace) -> int:
             Path(args.identity_floor),
             journal_path,
             expected_uid=os.geteuid(),
+            expected_gid=gid,
         )
     current = load_inventory(live) if live.exists() else None
     previous, previous_floor, next_floor = _identity_transition(
@@ -556,6 +576,7 @@ def command_rollback(args: argparse.Namespace) -> int:
         Path(args.identity_floor),
         journal_path,
         expected_uid=os.geteuid(),
+        expected_gid=gid,
     )
     print(
         json.dumps(

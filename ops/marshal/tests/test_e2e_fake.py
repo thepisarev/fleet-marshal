@@ -30,7 +30,7 @@ from fleet_marshal.prompts import build_review_packet
 from fleet_marshal.resultfile import parse_result_file
 from fleet_marshal.util import hash_object, sha256_text
 
-from .harness import OTHER_SHA, TempCase
+from .harness import CODEX_RESULT_PURPOSES, OTHER_SHA, TempCase, terminal_reply
 
 
 COORDINATOR_BIN = Path(INSTALLED_TRANSPORTS[LEGACY_ENDPOINTS[COORDINATOR_CLAUDE]].wrapper).name
@@ -386,20 +386,15 @@ class ClaudeToCodexFlowTests(TempCase):
             "payload_sha256": hashlib.sha256(packet).hexdigest(),
             "acceptance_token": "e" * 64,
         }
-        payload = {
-            "meta": {
-                **identity,
-                "acceptance": acceptance,
-                "mode": "read-only",
-                "exit_code": exit_code,
-                "started_at": "2026-08-12T12:00:00Z",
-                "finished_at": "2026-08-12T12:05:00Z",
-            },
-            "final": final,
-            "stdout": "codex exec ...\n",
-            "stderr": "",
-            "patch": "",
+        meta = {
+            **identity,
+            "acceptance": acceptance,
+            "mode": "read-only",
+            "exit_code": exit_code,
+            "started_at": "2026-08-12T12:00:00Z",
+            "finished_at": "2026-08-12T12:05:00Z",
         }
+
         responses = {
             "codex-health": CommandOutcome(0, b'{"codex_rc":0,"busy":false}'),
             # The endpoint's own answer to "is it still going?" — the poll that
@@ -408,10 +403,15 @@ class ClaudeToCodexFlowTests(TempCase):
             "codex-status": CommandOutcome(
                 0, json.dumps({"state": "running", "acceptance": acceptance}).encode()
             ),
-            "codex-get": CommandOutcome(0, json.dumps(payload).encode()),
         }
         responses.update(extra)
-        return FakeExecutor(responses=responses)
+
+        def endpoint(command):
+            if command.purpose in CODEX_RESULT_PURPOSES and command.purpose not in responses:
+                return terminal_reply(command, meta=meta, final=final, transport_stderr=b"endpoint diagnostic\n")
+            return None
+
+        return FakeExecutor(responses=responses, handler=endpoint)
 
     def test_a_review_runs_through_the_durable_endpoint_and_is_persisted(self):
         engine = self.engine()
@@ -425,7 +425,7 @@ class ClaudeToCodexFlowTests(TempCase):
         start = [call for call in executor.calls if call.purpose == "codex-start"][0]
         self.assertEqual(list(start.argv[:4]), ["ai-link-remote", "codex", MAC_ENDPOINT, "start"])
         self.assertIn("Review this comparator", start.stdin.decode("utf-8"))
-        # `get` reads the macOS node's persisted result.
+        # The manifest and chunks read the macOS node's persisted result.
         self.assertIn("codex-get", [call.purpose for call in executor.calls])
 
     def test_broker_reply_lost_after_acceptance_does_not_restart_codex(self):
@@ -567,6 +567,10 @@ class ClaudeToCodexFlowTests(TempCase):
             "diff_sha256": "d" * 64,
         }
         self.assertEqual(adapter.verify_write_result(good, base_sha="a" * 40)["commit"], "b" * 40)
+        self.assertEqual(adapter.verify_write_result(good, base_sha="a" * 40, scope=["src"]), good)
+        for scope in ([], ["sr"], ["other"]):
+            with self.subTest(scope=scope), self.assertRaisesRegex(AiLinkError, "approved scope"):
+                adapter.verify_write_result(good, base_sha="a" * 40, scope=scope)
         for broken, expected in (
             ({**good, "base": "c" * 40}, "not the approved"),
             ({**good, "base_is_ancestor": False}, "does not descend"),
@@ -654,19 +658,19 @@ class ClaudeToCodexFlowTests(TempCase):
                     payload_sha256=payload_sha,
                 )
 
-    def test_a_disconnect_is_recovered_by_get_not_by_re_running(self):
+    def test_a_disconnect_is_recovered_by_manifest_not_by_re_running(self):
         adapter = CodexProAdapter()
         task_id = "task-00000000-0000-4000-8000-000000000000"
         payload_sha = hashlib.sha256(b"packet").hexdigest()
-        fetch = adapter.fetch("demo", task_id, 1, payload_sha)
+        fetch = adapter.fetch_manifest("demo", task_id, 1, payload_sha)
         self.assertEqual(
             list(fetch.argv),
             [
-                "ai-link-remote", "codex", MAC_ENDPOINT, "get", "demo",
-                task_id, "1", payload_sha,
+                "ai-link-remote", "codex", MAC_ENDPOINT, "manifest", "demo",
+                task_id, "1", payload_sha, "1",
             ],
         )
-        self.assertIsNone(fetch.stdin, "get must never re-send the packet")
+        self.assertIsNone(fetch.stdin, "manifest must never re-send the packet")
 
 
 class ExecutorBoundaryTests(TempCase):

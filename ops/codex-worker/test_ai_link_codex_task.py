@@ -132,7 +132,8 @@ class HealthTests(unittest.TestCase):
 
     def write_probe(self, path, output, rc=0):
         path.write_text(
-            f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(path.name)} >> {shlex.quote(str(self.trace))}\n"
+            '#!/bin/sh\n[ "$1" != app-server ] || exit 1\n'
+            f"printf '%s\\n' {shlex.quote(path.name)} >> {shlex.quote(str(self.trace))}\n"
             f"printf '%s\\n' {shlex.quote(output)}\nexit {rc}\n"
         )
         path.chmod(0o755)
@@ -143,7 +144,10 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         order = ("endpoint", "host", "codex_rc", "codex", "code_mode_host", "git",
-                 "disk_mb", "capacity", "active", "available", "busy")
+                 "disk_mb", "capacity", "active", "available", "busy", "endpoint_sha256")
+        if "codex_models" in report:
+            order += ("features", "codex_models_source", "codex_models")
+            self.assertEqual(report["features"]["generic_codex_profiles"], 1)
         expected = {key: report[key] for key in order}
         self.assertEqual(result.stdout, json.dumps(expected, separators=(",", ":")) + "\n")
         return report
@@ -153,6 +157,7 @@ class HealthTests(unittest.TestCase):
         self.assertEqual({**first, "host": "fixture"}, {
             "endpoint": "ai-link-codex-task", "host": "fixture", "codex_rc": 0,
             "codex": "codex fixture", "git": "git version fixture", "code_mode_host": "ok",
+            "endpoint_sha256": hashlib.sha256(self.endpoint.read_bytes()).hexdigest(),
             "disk_mb": 100, "capacity": 8, "active": 1, "available": 7, "busy": False,
         })
         self.env.update(HEALTH_DISK="20000",
@@ -160,6 +165,92 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(self.health(), {**first, "disk_mb": 20000, "active": 2,
                                          "available": 6, "busy": True})
         self.assertEqual(self.trace.read_text().splitlines(), ["codex", "git"])
+
+    def test_health_only_advertises_catalog_ids(self):
+        cache = self.home / ".codex/models_cache.json"
+        cache.parent.mkdir()
+        cache.write_text(json.dumps({"models": [
+            {"slug": "gpt-9.2-orbit", "other": "omitted"}, {"slug": "gpt-9.2-orbit"},
+            {"slug": "gpt-7-sol"}, {"slug": "bad id"}, None,
+        ]}))
+        report = self.health()
+        self.assertEqual(report["codex_models"], ["gpt-7-sol", "gpt-9.2-orbit"])
+        self.assertEqual(report["codex_models_source"], "models_cache.json")
+        cache.write_text("malformed")
+        self.assertNotIn("codex_models", self.health())
+
+    def test_health_uses_complete_live_catalog_before_shared_cache(self):
+        cache = self.home / ".codex/models_cache.json"
+        cache.parent.mkdir()
+        cache.write_text(json.dumps({"models": [{"slug": "gpt-6-sol"}]}))
+        self.codex.write_text("""#!/usr/bin/python3
+import json, sys
+if "--version" in sys.argv:
+    print("codex fixture")
+    raise SystemExit
+assert sys.argv[1:] == ["app-server"]
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    result = {}
+    if request["method"] == "model/list":
+        if request["params"]["cursor"] is None:
+            result = {"data": [{"model": "gpt-7-sol", "extra": "private"}], "nextCursor": "more"}
+        else:
+            result = {"data": [{"model": "gpt-7-astra-pro"}, {"model": "bad id"}]}
+    print(json.dumps({"id": request["id"], "result": result}), flush=True)
+""")
+        report = self.health()
+        self.assertEqual(report["codex_models_source"], "model/list")
+        self.assertEqual(report["codex_models"], ["gpt-7-astra-pro", "gpt-7-sol"])
+
+    def test_named_linux_health_negotiates_node_profiles_only_for_claude(self):
+        start = self.source.index("inspect_endpoint() {")
+        helper = self.source[start:self.source.index("\nPY\n}", start) + 5]
+        env = {**self.env, "endpoint_platform": "linux", "private_endpoint_profile": "false",
+               "ai_link_package_owner_uid": str(os.getuid()), "AI_LINK_PACKAGE_ROOT": str(AI_LINK),
+               "AI_LINK_PACKAGE_NAME": "fleet_marshal"}
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider):
+                report = subprocess.check_output(
+                    ["/bin/bash", "-ec", helper + '\ninspect_endpoint "$@"', "health",
+                     self.home / "cache.json", self.codex, "linux", self.capacity, "fixture-ssh", "fixture", "100"],
+                    env={**env, "AI_LINK_NODE_PROVIDER": provider})
+                self.assertEqual(json.loads(report).get("features"),
+                                 {"node_execution_profile": 1, "claude_model_selection": 1,
+                                  "node_write_scope_enforcement": 1}
+                                 if provider == "claude" else None)
+
+    def test_linux_health_and_admission_use_the_same_memory_floor(self):
+        start = self.source.index("require_available_memory() {")
+        admission = self.source[start:self.source.index("\n}", start) + 2]
+        start = self.source.index("health_report() {")
+        health = self.source[start:self.source.index("\nPY\n}", start) + 5]
+        meminfo = self.home / "meminfo"
+        script = """
+die() { echo "$1" >&2; exit "$2"; }
+declared_memory_floor() { printf '%s\n' "$DECLARED"; }
+read_codex_catalog() { return 0; }
+awk() { command awk "$1" "$2" "$3" "$MEMINFO"; }
+""" + admission + "\n" + health + '\nrequire_available_memory\nhealth_report fixture 5000'
+        env = {**self.env, "endpoint_platform": "linux", "private_endpoint_profile": "false",
+               "ai_link_package_owner_uid": str(os.getuid()), "AI_LINK_PACKAGE_ROOT": str(AI_LINK),
+               "AI_LINK_PACKAGE_NAME": "fleet_marshal", "AI_LINK_NODE_PROVIDER": "codex",
+               "endpoint_id": "fixture-ssh", "root": str(self.home), "codex": str(self.codex),
+               "capacity_helper": str(self.capacity), "min_free_mb": "1024", "MEMINFO": str(meminfo)}
+        for available, declared, effective in ((1024 * 1024, "", 1024), (883 * 1024, "", None),
+                                                (256 * 1024, "256", 256), (256 * 1024 - 1, "256", None)):
+            with self.subTest(available=available, declared=declared):
+                meminfo.write_text(f"MemAvailable: {available} kB\nSwapFree: 2097152 kB\n")
+                result = subprocess.run(["/bin/bash", "-ec", script], env={**env, "DECLARED": declared},
+                                        capture_output=True, text=True)
+                if effective is None:
+                    self.assertEqual(result.returncode, 69, result.stderr)
+                    self.assertIn("worker low on memory", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["min_mem_available_mib"], effective)
 
     def test_mtime_and_inode_invalidate_only_the_changed_binary(self):
         self.health()
@@ -182,6 +273,43 @@ class HealthTests(unittest.TestCase):
             report = self.health()
             self.assertEqual((report["codex_rc"], report["codex"]), (42, "codex unavailable"))
         self.assertEqual(self.trace.read_text().splitlines(), ["codex", "git", "codex"])
+
+    def test_dot_forced_command_binds_verb_and_payload_before_using_login(self):
+        self.write_probe(self.codex, "codex-cli 1.2.3")
+        key, allowed = signing_material(self.home, NODE)
+        install_endpoint_verifier(self.home, allowed)
+        verifier = self.bin / "ai-link-verify-capability"
+        endpoint = install_test_codex_endpoint(self.home, verifier)
+        payload = json.dumps({
+            "text": (f"[Маршал · одобрено владельцем · demo-slug · a123b456 · {TASK_ID}]\n"
+                     f"message\n[конец сообщения от Маршала · {TASK_ID}]"),
+            "reply_to": None,
+        }).encode()
+        operands = ("demo", TASK_ID, str(ATTEMPT), sha256(payload))
+        token = endpoint_token(key, "codex", NODE, "dot-send", operands, payload)
+
+        def call(verb, signed_token, body=b""):
+            forced = " ".join((verb, signed_token, *operands))
+            return subprocess.run(
+                ["/bin/bash", str(endpoint)], input=body,
+                env={**self.env, "SSH_ORIGINAL_COMMAND": forced},
+                capture_output=True, timeout=10,
+            )
+
+        refused = call("dot-poll", token)
+        self.assertEqual(refused.returncode, 65)
+        self.assertIn(b"remote capability refused", refused.stderr)
+        changed = call("dot-send", token, b"changed")
+        self.assertEqual(json.loads(changed.stdout)["state"], "error")
+        poll_token = endpoint_token(key, "codex", NODE, "dot-poll", operands, b"")
+        self.assertEqual(json.loads(call("dot-poll", poll_token).stdout), {"version": 2, "state": "unsent"})
+        self.assertFalse(self.trace.exists())
+        result = call("dot-send", token, payload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "version": 2, "state": "error", "error": "вход ChatGPT на Pro отсутствует",
+        })
+        self.assertEqual(self.trace.read_text().splitlines(), ["codex"])
 
     def test_low_disk_admission_schedules_cleanup_and_still_refuses(self):
         resources = self.source.split("schedule_low_disk_cleanup() {", 1)[1].split("\nhealth_report()", 1)[0]
@@ -225,6 +353,425 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(agent["Label"] + ".plist", path.name)
         self.assertEqual(agent["ProgramArguments"], [os.environ["AI_LINK_PRIVATE_CACHE_COMMAND"], "prune"])
         self.assertEqual(agent["StartInterval"], 3600)
+
+
+class TerminalPublicationTests(unittest.TestCase):
+    def test_readonly_loser_cannot_unlink_pending_cancel_metadata(self):
+        source = SOURCE.read_text()
+        functions = "".join(source[source.index(begin + "() {"):source.index(end + "() {")]
+                            for begin, end in (
+                                ("json_field", "sha256_of"),
+                                ("publish_readonly_meta", "publish_write_meta"),
+                                ("publish_file_once", "bind_identity"),
+                                ("claim_terminal", "terminal_owner_alive"),
+                                ("write_crash_meta", "observe_attempt"),
+                            ))
+        # Run the losing writer just before the winner links its fsynced file.
+        script = functions + """
+set -eu
+directory=$1
+export AI_LINK_PACKAGE_ROOT=$2 AI_LINK_PACKAGE_NAME=fleet_marshal
+ai_link_package_root=$2 ai_link_package_name=fleet_marshal
+task=$3 project_name=demo attempt=1 payload_sha=payload acceptance_token=token
+started=start finished=end reported_host=fixture rc=0 execution_profile='' model=''
+boot_identity() { echo boot; }
+process_start_identity() { echo start; }
+worktree_for() { echo "$directory/unused"; }
+remove_managed_launch_files() { (publish_readonly_meta); }
+claim_terminal "$directory" cancel
+write_crash_meta "$directory" "$task" demo 1 payload token
+"""
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            (directory / "acceptance.json").write_text("{}")
+            result = subprocess.run(["/bin/bash", "-c", script, "test", root, str(AI_LINK), TASK_ID],
+                                    env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads((directory / "meta.json").read_text())["state"], "crashed")
+            self.assertFalse(list(directory.glob(".meta.json.*")))
+
+
+class SalvageCleanupTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        home, storage = root / "home", root / "endpoint"
+        key, signers = signing_material(root / "signing", NODE)
+        install_endpoint_verifier(home, signers)
+        endpoint = install_test_codex_endpoint(root, home / ".local/bin/ai-link-verify-capability",
+                                               root / "unregistered-projects", storage)
+        # Only the system process census needs a host fixture. Keep the real
+        # signed verifier, all five attempt locks and every filesystem check.
+        endpoint.write_text(endpoint.read_text()
+            .replace('/usr/sbin/sysctl -n kern.bootsessionuuid', 'echo fixture-boot')
+            .replace('ps -p "$1" -o lstart=', 'echo fixture-start')
+            .replace('"/usr/sbin/lsof"', '"/usr/bin/true"'))
+        env = dict(os.environ, HOME=str(home), SSH_ORIGINAL_COMMAND="",
+                   GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+                   GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
+        payload_sha = "a" * 64
+        attempt = storage / "tasks" / TASK_ID / f"attempt-{ATTEMPT}"
+        attempt.mkdir(parents=True)
+        (attempt / "identity").write_text("demo|" + payload_sha)
+        (attempt / "meta.json").write_text('{"state":"crashed","work_preserved":true}')
+        (attempt / "needs-finalize.json").write_text("{}")
+        tree = storage / "worktrees" / TASK_ID.removeprefix("task-") / attempt.name
+        tree.mkdir(parents=True)
+        def git(*args):
+            return subprocess.check_output(["/usr/bin/git", "-C", str(tree), *args], env=env, text=True).strip()
+        git("init", "-q")
+        branch = f"ai-link/{TASK_ID[5:]}/{attempt.name}"
+        git("checkout", "-qb", branch)
+        (tree / "tracked.txt").write_text("before")
+        git("add", "tracked.txt")
+        git("commit", "-qm", "base")
+        tree.with_suffix(".isolated").write_text(json.dumps({
+            "task_id": TASK_ID, "attempt": int(ATTEMPT), "payload_sha256": payload_sha,
+            "branch": branch, "base_sha": git("rev-parse", "HEAD"),
+        }))
+        (tree / "tracked.txt").write_text("after")
+        (tree / "untracked.txt").write_text("preserved work")
+
+        def cleanup(index=ATTEMPT, **extra):
+            operands = ["demo", TASK_ID, index, payload_sha]
+            token = mint(dict(schema_version=1, provider="codex", host=NODE, verb="cleanup",
+                              task_id=TASK_ID, attempt=int(index), packet_sha256="f" * 64,
+                              operands_sha256=hash_object(operands), payload_sha256=sha256(b""),
+                              lease_id="lease", lease_owner="runner", **extra), key)
+            return subprocess.run([str(endpoint), "cleanup", token, *operands], env=env,
+                                  text=True, capture_output=True, timeout=240)
+
+        self.cleanup = cleanup
+        self.root, self.attempt, self.tree = root, attempt, tree
+        self.env, self.git, self.endpoint = env, git, endpoint
+
+    def second_attempt(self):
+        directory = self.attempt.with_name("attempt-2")
+        tree = self.tree.with_name("attempt-2")
+        directory.mkdir()
+        (directory / "identity").write_text((self.attempt / "identity").read_text())
+        def git(*args):
+            return subprocess.check_output(
+                ["/usr/bin/git", "-C", str(tree), *args], env=self.env, text=True).strip()
+        tree.mkdir(parents=True)
+        git("init", "-q")
+        branch = f"ai-link/{TASK_ID[5:]}/attempt-2"
+        git("checkout", "-qb", branch)
+        git("commit", "--allow-empty", "-qm", "prepared base")
+        tree.with_suffix(".isolated").write_text(json.dumps({
+            "task_id": TASK_ID, "attempt": 2, "payload_sha256": "a" * 64,
+            "branch": branch, "base_sha": git("rev-parse", "HEAD"),
+        }))
+        return directory, tree
+
+    def test_expired_work_is_removed_without_archive_and_receipt_replays(self):
+        (self.attempt / "meta.json").unlink()
+        (self.attempt / "recovery.patch").write_text("draft")
+        (self.attempt / "result.patch").write_text("draft copy")
+        young = self.cleanup()
+        self.assertEqual(young.returncode, 69, young.stderr)
+        self.assertIn("awaiting finalization", young.stderr)
+        (self.attempt / "runner.pid").write_text(str(os.getpid()))
+        live = self.cleanup(discard_work={})
+        self.assertNotEqual(live.returncode, 0)
+        self.assertIn("process is alive", live.stderr)
+        (self.attempt / "runner.pid").unlink()
+        self.assertTrue(self.tree.is_dir())
+        unreadable = self.tree / "unreadable"
+        unreadable.mkdir()
+        (unreadable / "draft").write_text("hidden draft")
+        unreadable.chmod(0)
+        self.addCleanup(lambda: unreadable.chmod(0o700) if unreadable.exists() else None)
+        finished = self.cleanup(discard_work={})
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        receipt = json.loads(finished.stdout)
+        self.assertGreater(receipt["discarded_work"][ATTEMPT], len("draftdraft copy"))
+        self.assertFalse(self.tree.exists())
+        self.assertFalse((self.attempt / "needs-finalize.json").exists())
+        self.assertFalse((self.attempt / "recovery.patch").exists())
+        self.assertFalse((self.attempt / "result.patch").exists())
+        self.assertFalse((self.attempt / "salvage-receipt.json").exists())
+        repeat = self.cleanup(discard_work={})
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        self.assertEqual(json.loads(repeat.stdout)["discarded_work"], receipt["discarded_work"])
+
+    def test_retry_can_clean_new_attempt_without_earlier_discard_authority(self):
+        (self.attempt / "meta.json").unlink()
+        original = self.cleanup(discard_work={})
+        self.assertEqual(original.returncode, 0, original.stderr)
+        marker = self.attempt / "discarded-work.json"
+        receipt = marker.read_bytes()
+        directory, tree = self.second_attempt()
+        (directory / "meta.json").write_text('{"state":"done"}')
+        finished = self.cleanup(index="2")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertEqual(json.loads(finished.stdout)["attempts_cleaned"], [2])
+        self.assertNotIn("discarded_work", json.loads(finished.stdout))
+        self.assertEqual(marker.read_bytes(), receipt)
+        self.assertFalse(tree.exists())
+
+    def test_marker_alone_does_not_authorize_removing_remaining_work(self):
+        marker = self.attempt / "discarded-work.json"
+        marker.write_text(json.dumps({"attempt": int(ATTEMPT), "payload_sha256": "a" * 64, "bytes": 100}))
+        refused = self.cleanup()
+        self.assertEqual(refused.returncode, 69, refused.stderr)
+        self.assertTrue(self.tree.is_dir())
+        self.assertTrue((self.attempt / "needs-finalize.json").is_file())
+
+    def test_cleanup_can_resume_after_deletion_before_cleaned_marker(self):
+        (self.attempt / "meta.json").unlink()
+        self.endpoint.write_text(self.endpoint.read_text().replace(
+            '    cleaned_tmp="$directory/.cleaned.json.tmp"',
+            '    [[ "${STOP_AFTER_DISCARD:-}" != 1 ]] || exit 69\n'
+            '    cleaned_tmp="$directory/.cleaned.json.tmp"', 1))
+        self.env["STOP_AFTER_DISCARD"] = "1"
+        interrupted = self.cleanup(discard_work={})
+        self.assertEqual(interrupted.returncode, 69, interrupted.stderr)
+        self.assertGreater(json.loads(interrupted.stdout)["discarded_work"][ATTEMPT], 0)
+        self.assertFalse(self.tree.exists())
+        self.assertFalse((self.attempt / "cleaned.json").exists())
+        del self.env["STOP_AFTER_DISCARD"]
+        finished = self.cleanup()
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertTrue((self.attempt / "cleaned.json").exists())
+
+    def test_earlier_attempt_refusal_reports_bytes_removed_from_newer_attempt(self):
+        for name in ("meta.json", "needs-finalize.json"):
+            (self.attempt / name).unlink()
+        self.tree.with_suffix(".isolated").unlink()
+        directory, tree = self.second_attempt()
+        (directory / "needs-finalize.json").write_text("{}")
+        (directory / "meta.json").write_text('{"state":"crashed","work_preserved":true}')
+        (directory / "terminal-1").mkdir()
+        (tree / "draft").write_text("discarded work")
+        finished = self.cleanup(index="2", discard_work={"2": [1]})
+        self.assertEqual(finished.returncode, 69, finished.stderr)
+        self.assertIn("legacy task worktree", finished.stderr)
+        self.assertFalse(tree.exists())
+        self.assertTrue(self.tree.is_dir())
+        self.assertGreater(json.loads(finished.stdout)["discarded_work"]["2"], len("discarded work"))
+
+    def test_discard_removes_undelivered_result_and_reports_bytes(self):
+        (self.attempt / "needs-finalize.json").unlink()
+        meta = self.attempt / "meta.json"
+        snapshot = self.attempt / "terminal-2"
+        snapshot.mkdir()
+        (snapshot / "result.patch").write_bytes(b"undelivered patch")
+        snapshot.chmod(0o500)
+        expected = sum(path.lstat().st_size for path in [
+            meta, snapshot / "result.patch", *self.tree.rglob("*"),
+        ] if not path.is_dir())
+
+        blocked = self.cleanup()
+        self.assertEqual(blocked.returncode, 69, blocked.stderr)
+        self.assertIn("preserved Codex work", blocked.stderr)
+        self.assertTrue(self.tree.is_dir())
+        self.assertTrue(meta.is_file())
+        self.assertTrue(snapshot.is_dir())
+
+        finished = self.cleanup(discard_work={})
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertEqual(json.loads(finished.stdout)["discarded_work"], {ATTEMPT: expected})
+        self.assertFalse(self.tree.exists())
+        self.assertFalse(meta.exists())
+        self.assertFalse(snapshot.exists())
+        self.assertFalse((self.attempt / "salvage-receipt.json").exists())
+
+        repeat = self.cleanup(discard_work={})
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        self.assertEqual(json.loads(repeat.stdout)["discarded_work"], {ATTEMPT: expected})
+
+    def test_expiry_with_discard_counts_undelivered_result_without_worktree(self):
+        (self.attempt / "needs-finalize.json").unlink()
+        self.tree.with_suffix(".isolated").unlink()
+        shutil.rmtree(self.tree)
+        snapshot = self.attempt / "terminal-2"
+        snapshot.mkdir()
+        (snapshot / "final.txt").write_bytes(b"undelivered final")
+        expected = (self.attempt / "meta.json").stat().st_size + len(b"undelivered final")
+
+        blocked = self.cleanup(expire_attempts={})
+        self.assertEqual(blocked.returncode, 69, blocked.stderr)
+        self.assertIn("unconfirmed result transfer", blocked.stderr)
+        self.assertTrue(snapshot.is_dir())
+
+        finished = self.cleanup(expire_attempts={}, discard_work={})
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        receipt = json.loads(finished.stdout)
+        self.assertTrue(receipt["attempts_expired"])
+        self.assertEqual(receipt["discarded_work"], {ATTEMPT: expected})
+        self.assertFalse(self.tree.exists())
+        self.assertFalse(self.attempt.exists())
+
+    def test_discard_preserves_delivered_result(self):
+        snapshot = self.attempt / "terminal-2"
+        snapshot.mkdir()
+        finished = self.cleanup(discard_work={ATTEMPT: [2]})
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertFalse(self.tree.exists())
+        self.assertTrue(snapshot.is_dir())
+        self.assertTrue((self.attempt / "meta.json").is_file())
+
+    def test_local_expiry_command_removes_an_existing_archive_and_receipt(self):
+        archived = self.cleanup(salvage=True)
+        self.assertEqual(archived.returncode, 0, archived.stderr)
+        records = json.loads(archived.stdout)["archives"]
+        archive = Path(records[0]["archive_path"])
+        old = time.time() - 86405
+        os.utime(archive, (old, old))
+        expired = subprocess.run([str(self.endpoint), "expire-salvage"], env=self.env,
+                                 text=True, capture_output=True, timeout=60)
+        self.assertEqual(expired.returncode, 0, expired.stderr)
+        self.assertFalse(archive.exists())
+        self.assertFalse((self.attempt / "salvage-receipt.json").exists())
+        self.assertTrue(self.tree.is_dir())
+        # A previously recorded archive no longer grants permission to delete.
+        blocked = self.cleanup(salvage=records)
+        self.assertEqual(blocked.returncode, 69, blocked.stderr)
+        self.assertIn("awaiting finalization", blocked.stderr)
+        self.assertTrue(self.tree.is_dir())
+        finished = self.cleanup(salvage=records, discard_work={ATTEMPT: [1]})
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertFalse(self.tree.exists())
+        self.assertFalse(archive.exists())
+
+    def test_signed_archive_then_cleanup_replays_after_lost_reply(self):
+        cleanup = self.cleanup
+        root, attempt, tree, env, git = self.root, self.attempt, self.tree, self.env, self.git
+        refused = cleanup()
+        self.assertEqual(refused.returncode, 69, refused.stderr)
+        self.assertIn("salvage", refused.stderr)
+        (attempt / "recovery.patch").write_bytes(b"preserved result")
+        imported_ref = f"refs/ai-link/import/{TASK_ID[5:]}/attempt-{ATTEMPT}"
+        imported_base = git("rev-parse", "HEAD")
+        (attempt / "import-base.json").write_text(json.dumps({
+            "base_sha": imported_base, "quarantine_ref": imported_ref,
+        }))
+        first = cleanup(salvage=True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        records = json.loads(first.stdout)["archives"]
+        self.assertEqual(len(records), 1)
+        archive = Path(records[0]["archive_path"])
+        self.assertEqual(sha256(archive.read_bytes()), records[0]["archive_sha256"])
+        self.assertTrue((tree / "untracked.txt").is_file())
+        replay = cleanup(salvage=True)
+        self.assertEqual(replay.returncode, 0, replay.stderr)
+        self.assertEqual(replay.stdout, first.stdout)
+        mismatch = cleanup(salvage=[dict(records[0], archive_sha256="0" * 64)])
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertTrue(tree.exists())
+        # Restore the registered checkout between archive and cleanup. Its
+        # quarantine ref can be the only durable name for the borrowed base.
+        project = root / "unregistered-projects" / "demo"
+        project.parent.mkdir(exist_ok=True)
+        subprocess.run(["/usr/bin/git", "clone", "-q", str(tree), str(project)], env=env, check=True)
+        subprocess.run(["/usr/bin/git", "-C", str(project), "update-ref", imported_ref, imported_base],
+                       env=env, check=True)
+        for _ in range(2):
+            finished = cleanup(salvage=records)
+            self.assertEqual(finished.returncode, 0, finished.stderr)
+            self.assertEqual(json.loads(finished.stdout)["state"], "cleaned")
+            self.assertFalse(tree.exists())
+            self.assertTrue(archive.is_file())
+        self.assertEqual(subprocess.check_output(
+            ["/usr/bin/git", "-C", str(project), "rev-parse", "--verify", imported_ref],
+            env=env, text=True).strip(), imported_base)
+        # Expiry of this failed attempt still has an unpublished patch.
+        self.assertNotEqual(cleanup(expire_attempts={}).returncode, 0)
+        self.assertTrue((attempt / "recovery.patch").exists())
+        expired = cleanup(salvage=records, expire_attempts={})
+        self.assertEqual(expired.returncode, 0, expired.stderr)
+        self.assertTrue(json.loads(expired.stdout)["attempts_expired"])
+        self.assertFalse(attempt.exists())
+        self.assertTrue(archive.exists())
+
+
+class SignedModelTests(unittest.TestCase):
+    def setUp(self):
+        from tests.test_astra62 import LiveCatalogEndpoint
+        fixture = LiveCatalogEndpoint()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.base = fixture.base
+        self.env = fixture.environment
+        self.endpoint = fixture.endpoint
+        # The attempt lock needs process identity even on sandboxed test hosts.
+        self.endpoint.write_text(self.endpoint.read_text()
+            .replace('/usr/sbin/sysctl -n kern.bootsessionuuid', 'echo fixture-boot')
+            .replace('ps -p "$1" -o lstart=', 'echo fixture-start'))
+        self.key, allowed = signing_material(fixture.root / "signing", test_endpoints.CODEX_MAC)
+        install_endpoint_verifier(fixture.home, allowed)
+        shutil.copyfile(fixture.home / ".local/bin/ai-link-verify-capability", fixture.root / "verify")
+        self.catalog = fixture.home / ".codex/models_cache.json"
+        self.catalog.parent.mkdir()
+        self.live = fixture.home / "live-models.json"
+        self.model = "gpt-8.10-astra"
+        self.catalog.write_text(json.dumps({"models": [{"slug": self.model}]}))
+
+    def invoke(self, verb, operands, *, replace_model=None):
+        payload = b"" if verb == "preflight" else b"fixture"
+        token = endpoint_token(self.key, "codex", test_endpoints.CODEX_MAC, verb, operands, payload)
+        if replace_model:
+            operands = [*operands[:-1], replace_model]
+        command = " ".join([verb, token, *operands])
+        return subprocess.run([str(self.endpoint)], input=payload, capture_output=True, timeout=30,
+                              env={**self.env, "SSH_ORIGINAL_COMMAND": command})
+
+    def test_signed_profile_and_model_are_rechecked_at_start(self):
+        for index, (suffix, mode, tail) in enumerate((
+            ("apply", "implement", ["--write"]),
+            ("investigate", "review", ["--read-only-base", self.base]),
+        )):
+            with self.subTest(mode=mode):
+                self.model = ("gpt-7-astra-pro", "gpt-6.4-astra-mini")[index]
+                self.live.write_text(json.dumps([self.model]))
+                self.catalog.write_text(json.dumps({"models": [{"slug": "gpt-8.9-astra"}]}))
+                task = f"task-{index:08d}-1234-4123-8123-123456789abc"
+                profile = f"codex-{suffix}-v1"
+                common = ["demo", task, ATTEMPT]
+                preflight = [*common, "d" * 64, self.base, mode, "e" * 64, "github.com/example/demo",
+                             profile, self.model]
+                start = [*common, sha256(b"fixture"), *tail, profile, self.model]
+                for verb, operands in (("preflight", preflight), ("start", start)):
+                    refused = self.invoke(verb, operands, replace_model="gpt-8.9-astra")
+                    self.assertEqual(refused.returncode, 65, refused.stderr)
+                    self.assertIn(b"remote capability refused", refused.stderr)
+                result = self.invoke("preflight", preflight)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                receipt = json.loads(result.stdout)
+                self.assertTrue(receipt["ok"], receipt)
+                self.assertEqual(receipt["features"]["generic_codex_profiles"], 1)
+                self.assertEqual(receipt["codex_models"], [self.model])
+                self.assertEqual(receipt["codex_models_source"], "model/list")
+                self.assertEqual(receipt["model"], self.model)
+                self.assertEqual(receipt["features"][f"astra_{suffix}"], 1)
+                self.live.write_text(json.dumps(["gpt-8.9-astra"]))
+                self.catalog.write_text(json.dumps({"models": [{"slug": self.model}]}))
+                refused = self.invoke("start", start)
+                self.assertEqual(refused.returncode, 69, refused.stderr)
+                self.assertIn(self.model.encode(), refused.stderr)
+                self.assertIn(b"absent from the local Codex catalog", refused.stderr)
+                directory = self.endpoint.parent / "endpoint-state/tasks" / task / f"attempt-{ATTEMPT}"
+                failure = json.loads((directory / "start.failed").read_text())
+                self.assertEqual(failure["classification"], "model-catalog")
+                self.assertIs(failure["retryable"], False)
+                self.assertIn(self.model, failure["reason"])
+                receipt = json.loads(self.invoke("preflight", preflight).stdout)
+                self.assertFalse(receipt["ok"])
+                self.assertEqual(receipt["codex_models"], ["gpt-8.9-astra"])
+                self.assertIn("model/list", receipt["facts"]["model_detail"])
+                self.assertFalse(receipt["checks"]["model_catalog"])
+                self.assertIn(self.model, receipt["facts"]["model_detail"])
+
+    def test_no_implicit_model_or_historical_override(self):
+        common = ["demo", TASK_ID, ATTEMPT, sha256(b"fixture"), "--write"]
+        for tail in (["codex-apply-v1"], ["codex-apply-v1", "gpt-5.3-codex-spark"],
+                     ["codex-apply-v1", "--flag"], ["sol62-apply-v1", self.model]):
+            with self.subTest(tail=tail):
+                result = self.invoke("start", [*common, *tail])
+                self.assertEqual(result.returncode, 65, result.stderr)
 
 
 class TargetedTestPolicyTests(unittest.TestCase):
@@ -298,6 +845,29 @@ class TargetedTestPolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
 
+    def test_combined_packet_checks_report_the_first_failure(self):
+        source = Path(__file__).with_name("ai-link-codex-task").read_text()
+        helper = source[source.index("test_policy_matches() {"):source.index("record_managed_launch() {")]
+        prompt = self.root / "prompt"
+        for data, limit, digest, expected in (
+            (b"", "512", "wrong", 2),
+            (b"packet", "5", "wrong", 3),
+            (b"packet", "6", "wrong", 4),
+            (b"packet", "6", sha256(b"packet"), 1),
+            (None, "", "wrong", 4),
+        ):
+            with self.subTest(data=data, limit=limit, expected=expected):
+                if data is None:
+                    prompt.unlink()
+                else:
+                    prompt.write_bytes(data)
+                result = subprocess.run(
+                    ["/bin/bash", "-ec", helper + '\ntest_policy_matches "$@"',
+                     "fixture", str(prompt), TASK_ID, "targeted-v1", limit, digest],
+                    env=self.environment, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_preflight_support_probe_requires_compatible_profile_and_verifier(self):
         source = Path(__file__).with_name("ai-link-codex-task").read_text()
         # The probe goes through the endpoint's own verifier dispatch.
@@ -356,7 +926,7 @@ class LiveProgressDeadlineTests(unittest.TestCase):
             (root / 'capacity.lease').write_text(str(lease) + '\n')
             for field, value in {'owner': 'fixture', 'start': 'birth', 'boot': canonical_boot}.items():
                 (lease / field).write_text(value + '\n')
-            common = '''
+            common = self.endpoint_functions('record_finalizer_admission') + '''
 directory="$1"; endpoint_platform=darwin; capacity_owner=fixture
 runner_start=birth; admission_wait_seconds=60
 sha256_text() { python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
@@ -370,6 +940,8 @@ claim_provider_slot() { printf claim > "$directory/claimed"; return 76; }
             for mismatch in (None, 'owner', 'pid', 'boot', 'start', 'missing'):
                 with self.subTest(mismatch=mismatch):
                     (root / 'claimed').unlink(missing_ok=True)
+                    marker = root / 'needs-finalize.json'
+                    marker.write_text('{"finalizer_attempts": 1}')
                     script = common + boot + '\ninitialize_boot_identity\nrunner_boot="$(boot_identity)"\n' + exported + '''
 [[ "$runner_boot" == "$2" && "$AI_LINK_PRO_CAPACITY_BOOT" == "$3" ]] || exit 99
 printf '%s\n' "$$" > "$directory/lease/pid"
@@ -383,6 +955,8 @@ printf '%s\n' "$$" > "$directory/lease/pid"
                                             capture_output=True, text=True, timeout=5)
                     self.assertEqual(result.returncode, 0 if mismatch is None else 75, result.stderr)
                     self.assertEqual((root / 'claimed').exists(), mismatch is not None)
+                    self.assertEqual(json.loads(marker.read_text())['finalizer_attempts'],
+                                     2 if mismatch is None else 1)
                     for field, value in {'owner': 'fixture', 'start': 'birth', 'boot': canonical_boot}.items():
                         (lease / field).write_text(value + '\n')
 
@@ -444,6 +1018,52 @@ printf '%s\n' "$$" > "$directory/lease/pid"
             (root / 'start.failed').write_text('{}')
             result = subprocess.run(['/bin/bash', '-c', script, 'test', directory], timeout=2)
             self.assertEqual(result.returncode, 1)
+
+    def test_waiting_for_admission_costs_one_process_and_sees_every_change(self):
+        endpoint = Path(__file__).with_name('ai-link-codex-task').read_text()
+        function = 'admission_change() {' + endpoint.split('admission_change() {', 1)[1].split('\n}', 1)[0] + '\n}'
+
+        def wait(directory, worker, change=None):
+            script = function + '\nadmission_change "$1" "$2"'
+            started = time.monotonic()
+            process = subprocess.Popen(['/bin/bash', '-c', script, 'test', directory, worker])
+            if change:
+                time.sleep(0.6)
+                change()
+            self.assertEqual(process.wait(timeout=8), 0)
+            return time.monotonic() - started
+
+        for record in ('acceptance.json', 'start.failed', 'runner.pid'):
+            with self.subTest(record), tempfile.TemporaryDirectory() as directory:
+                self.assertLess(wait(directory, '', Path(directory, record).touch), 1.8)
+        with tempfile.TemporaryDirectory() as directory:
+            worker = subprocess.Popen(['/bin/sleep', '30'])
+
+            def gone():
+                worker.kill()
+                worker.wait()
+
+            self.assertLess(wait(directory, str(worker.pid), gone), 1.8)
+            # Nothing to see: a full pause, never an instant return the caller would repeat.
+            self.assertGreater(wait(directory, str(worker.pid)), 1.9)
+            Path(directory, 'start.failed').touch()
+            self.assertGreater(wait(directory, ''), 1.9)
+            Path(directory, 'acceptance.json').touch()
+            self.assertLess(wait(directory, ''), 1.5)
+
+    def test_admission_queued_while_a_contender_is_awaited_returns_at_once(self):
+        endpoint = Path(__file__).with_name('ai-link-codex-task').read_text()
+        functions = ''.join(
+            name + '() {' + endpoint.split(name + '() {', 1)[1].split('\n}', 1)[0] + '\n}\n'
+            for name in ('admission_change', 'wait_for_admission'))
+        with tempfile.TemporaryDirectory() as directory:
+            script = ('runtime_alive() { echo probe >> "$1/probes"; return 1; }\nprocess_matches() { return 1; }\n'
+                      + functions + '\nwait_for_admission "$1" "999999999|boot|start"\n')
+            process = subprocess.Popen(['/bin/bash', '-c', script, 'test', directory])
+            time.sleep(0.7)
+            Path(directory, 'admission.waiting').touch()
+            self.assertEqual(process.wait(timeout=3), 75)
+            self.assertLess(len(Path(directory, 'probes').read_text().splitlines()), 6)
 
     def test_repeated_admission_is_running_without_publishing_local_deadline(self):
         endpoint = Path(__file__).with_name('ai-link-codex-task').read_text()
@@ -537,7 +1157,7 @@ printf '%s\n' "$$" > "$directory/lease/pid"
                          admitted=False, remove_during_read=False, accepted=True,
                          reused_pid=None):
         functions = self.endpoint_functions(
-            'json_field', 'admission_expired', 'print_admission_waiting', 'recover_attempt',
+            'json_field', 'admission_expired', 'print_admission_waiting', 'reconcile_finalizer_marker', 'recover_attempt',
             'attempt_processes_gone', 'recover_admission_waiter', 'observe_attempt',
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -1532,6 +2152,7 @@ if (directory / "crash.after.commit").exists() and count == 2:
         meta = payload["meta"]
         self.assertEqual(meta["state"], "done")
         self.assertEqual(meta["commit_count"], 1)
+        self.assertFalse(meta["work_preserved"])
         self.assertTrue(meta["single_non_merge_commit"])
         self.assertTrue(meta["exact_base_parent"])
         self.assertTrue(meta["branch_matches"])
@@ -2433,9 +3054,9 @@ class CancelDuringStartTests(StartLifecycleCase):
     def test_cancel_between_acceptance_and_launch_never_starts_a_provider(self):
         self.patch_endpoint(
             (
-                '    [[ "$mode_flag" == "--write" ]] && head_before="$(git_ro "$tree" rev-parse HEAD)"\n'
+                '    [[ "$mode_flag" == "--write" ]] && head_before="$(task_git "$project" "$tree" rev-parse HEAD)"\n'
                 '    started="$(date -u +%FT%TZ)"\n',
-                '    [[ "$mode_flag" == "--write" ]] && head_before="$(git_ro "$tree" rev-parse HEAD)"\n'
+                '    [[ "$mode_flag" == "--write" ]] && head_before="$(task_git "$project" "$tree" rev-parse HEAD)"\n'
                 '    started="$(date -u +%FT%TZ)"\n'
                 '    : > "$directory/test.pre-launch"\n'
                 "    sleep 3\n",

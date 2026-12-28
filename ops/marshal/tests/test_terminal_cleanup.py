@@ -53,6 +53,92 @@ class TerminalCleanupTests(TempCase):
         self.assertEqual(requested.terminal_cleanup["worktree"], state.repo)
         self.assertEqual(requested.terminal_cleanup["terminal_status"], "failed")
 
+    def test_historical_preservation_refusal_is_replayed_after_retention(self):
+        from fleet_marshal.remote_capability import expected_remote_request, validate_mint_request
+        from .test_endpoints import mint_request
+
+        for reason in ("refusing to clean up Codex work awaiting finalization",
+                       "refusing to clean up preserved Codex work",
+                       "retaining attempt with an unconfirmed result transfer"):
+            with self.subTest(reason=reason):
+                initial = self.engine()
+                old = self.engine(clock=lambda: initial._clock() + dt.timedelta(days=8))
+                state = self._historical_failed_macos(initial)
+                state = old._ensure_terminal_cleanup_requested(state.task_id)
+                message = (f"ai-link-codex-task: {reason}; "
+                           f"owner salvage is required: ai-link salvage {state.task_id} or use the owner console")
+                refused = old._finish_terminal_cleanup(
+                    state, state.terminal_cleanup, CommandOutcome(69, b"", message.encode()))
+                self.assertIn("seven days after the task ends", refused.detail)
+                blocked = old.task(state.task_id)
+                self.assertTrue(initial.cleanup_needs_owner(blocked))
+                self.assertFalse(initial._blocked_cleanup_replayable(blocked))
+                self.assertFalse(old.cleanup_needs_owner(blocked))
+                self.assertIn(state.task_id, [task.task_id for task in old.terminal_cleanup_pending(MAC_CODEX)])
+                version = "4" * 64
+                pending = old._ensure_terminal_cleanup_requested(state.task_id, version)
+                request = mint_request(expected_remote_request(pending, old.registry, "cleanup"))
+                self.assertNotIn("discard_work", validate_mint_request(request, pending, old.registry))
+                pending.failure["failed_at"] = "2000-01-01T00:00:00Z"
+                self.assertEqual(validate_mint_request(request, pending, old.registry)["discard_work"], {})
+                pending.unfinished_transfers.add(pending.attempt)
+                with self.assertRaisesRegex(AiLinkError, "transfer is unfinished"):
+                    validate_mint_request(request, pending, old.registry)
+                pending.unfinished_transfers.clear()
+                pending.failure["stage"] = "terminal-transfer"
+                self.assertNotIn("discard_work", validate_mint_request(request, pending, old.registry))
+                pending.failure["stage"] = "provider-start"
+                receipt = json.loads(self._codex_receipt(pending).stdout)
+                receipt["discarded_work"] = {"1": 456}
+                outcome = old._finish_terminal_cleanup(
+                    pending, pending.terminal_cleanup, CommandOutcome(0, json.dumps(receipt).encode()))
+                self.assertEqual(outcome.exit_code, 0)
+                record = old.ledger.read_verified()[-1]
+                self.assertEqual(record["event"], "terminal_cleanup_completed")
+                self.assertRegex(record["idempotency_key"], r"^terminal-cleanup-discard:\d+:attempts-1:456-bytes$")
+                self.assertEqual(old.task(state.task_id).terminal_cleanup["state"], "completed")
+
+    def test_discard_audit_survives_cleanup_failure_and_is_not_duplicated(self):
+        for code, reason, expected_state in (
+            (75, b"another attempt is busy", "pending"),
+            (69, b"legacy task worktree has no verified private identity; retained for inspection", "blocked"),
+        ):
+            with self.subTest(code=code):
+                initial = self.engine()
+                state = self._historical_failed_macos(initial)
+                old = self.engine(clock=lambda: initial._clock() + dt.timedelta(days=8))
+                state = old._ensure_terminal_cleanup_requested(state.task_id)
+                audited = {"discarded_work": {str(state.attempt): 123}}
+                partial = CommandOutcome(code, json.dumps(audited).encode(), reason)
+                old._finish_terminal_cleanup(state, state.terminal_cleanup, partial)
+                self.assertEqual(old.task(state.task_id).terminal_cleanup["state"], expected_state)
+                replay = old.retry_terminal_cleanup(state.task_id) if code == 69 else old.task(state.task_id)
+                reply = {**json.loads(self._codex_receipt(replay).stdout), **audited}
+                old._finish_terminal_cleanup(replay, replay.terminal_cleanup, CommandOutcome(0, json.dumps(reply).encode()))
+                records = [row for row in old.ledger.read_verified() if row["task_id"] == state.task_id
+                           and row["idempotency_key"].endswith(":123-bytes")]
+                self.assertEqual([row["event"] for row in records], ["terminal_cleanup_deferred"])
+
+    def test_preserved_work_retention_uses_terminal_time_for_each_status(self):
+        from fleet_marshal.state import pro_work_discard_due
+
+        engine = self.engine()
+        state = self._historical_failed_macos(engine)
+        terminal_at = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+        for status, field, stamp in (
+            ("completed", "result", "completed_at"),
+            ("cancelled", "cancellation", "cancelled_at"),
+            ("failed", "failure", "failed_at"),
+        ):
+            with self.subTest(status=status):
+                state.status = status
+                setattr(state, field, {stamp: terminal_at.isoformat()})
+                self.assertFalse(pro_work_discard_due(state, terminal_at + dt.timedelta(days=7)))
+                self.assertTrue(pro_work_discard_due(state, terminal_at + dt.timedelta(days=7, seconds=1)))
+                state.unfinished_transfers.add(state.attempt)
+                self.assertFalse(pro_work_discard_due(state, terminal_at + dt.timedelta(days=8)))
+                state.unfinished_transfers.clear()
+
     def test_owner_can_recheck_completed_macos_cleanup_with_same_receipt(self):
         initial = self.engine()
         state = self._historical_failed_macos(initial)
@@ -99,7 +185,7 @@ class TerminalCleanupTests(TempCase):
         self.assertEqual(retried.terminal_cleanup["failure_count"], 21)
         self.assertEqual([s.task_id for s in engine.terminal_cleanup_pending(MAC_CODEX)], [state.task_id])
         # The explicit owner retry runs immediately, despite previous backoff.
-        with mock.patch.object(engine, "_verified_pro_cleanup_command") as command:
+        with mock.patch.object(engine, "_verified_node_cleanup_command") as command:
             executor = mock.Mock()
             executor.run.return_value = self._codex_receipt(retried)
             self.assertEqual(engine.reconcile_terminal_cleanup(state.task_id, executor).exit_code, 0)
@@ -181,7 +267,21 @@ class TerminalCleanupTests(TempCase):
         for code, detail in ((65, 'this task attempt is bound to a different project'),
                              (65, 'earlier cleanup attempt is bound to a different project'),
                              (70, 'additional private commits are not retained'),
+                             (70, 'ai-link-codex-task: unbound private salvage tree 70'),
+                             (70, 'ambiguous salvage tree'),
+                             (70, 'missing read-only cleanup base'),
+                             (70, 'read-only Git metadata is not task-owned'),
+                             (70, 'ai-link-codex-task: attempt retention incomplete; exact retry is safe 70'),
                              (69, 'unknown repository: fixture-repo'),
+                             (69, 'no attempt work to archive; use cleanup-retry'),
+                             (69, 'retaining attempt with an unconfirmed result transfer; owner salvage is required'),
+                             (70, 'refusing cleanup: private HEAD differs from verified task branch'),
+                             (70, 'refusing cleanup: exact task commit is not retained in registered repository'),
+                             (70, 'refusing cleanup: an unchanged attempt still holds a commit outside its branch'),
+                             (70, 'refusing cleanup: task worktree has unsaved changes'),
+                             (70, 'read-only task worktree changed after execution'),
+                             (70, 'registered project is unavailable; owner salvage is required: '
+                                  'ai-link salvage task-xyz or use the owner console'),
                              (69, 'owner salvage is required'),
                              (65, 'ai-link-codex-task: this task attempt is already bound to a different project or payload 65'),
                              (69, 'AiLinkError: unknown repository: fixture-repo'),
@@ -190,8 +290,6 @@ class TerminalCleanupTests(TempCase):
                              (69, 'task finalization state changed before cleanup; owner salvage is required'),
                              (70, 'refusing cleanup: prepared base identity is missing; owner salvage is required'),
                              (69, 'legacy task worktree has no verified private identity; retained for inspection'),
-                             (70, 'ai-link-codex-task: corrupt attempt identity 70'),
-                             (69, 'ForbiddenError: cancellation replay requires the exact cancelling attempt'),
                              (70, 'refusing hidden private worktree modifications\n'
                                   'ai-link-codex-task: private task cleanup incomplete; preserved identity allows retry 70')):
             with self.subTest(code=code, detail=detail):
@@ -210,6 +308,95 @@ class TerminalCleanupTests(TempCase):
                 executor = FakeExecutor()
                 engine.reconcile_terminal_cleanup(saved.task_id, executor)
                 self.assertEqual(executor.calls, [])
+
+    def test_historical_signature_refusal_is_eligible_for_replay(self):
+        engine = self.engine()
+        task = self._historical_failed_macos(engine)
+        task.terminal_cleanup = {
+            "state": "blocked",
+            "detail": "terminal cleanup unavailable (exit 69): ForbiddenError: agent capability signature is invalid",
+        }
+        self.assertTrue(engine._blocked_cleanup_replayable(task))
+        task.terminal_cleanup["salvage"] = True
+        self.assertFalse(engine._blocked_cleanup_replayable(task))
+
+    def test_cleanup_after_retry_ignores_earlier_attempt_start_failure(self):
+        from fleet_marshal.remote_capability import require_pro_service_replay
+        engine = self.engine()
+        task = self._historical_failed_macos(engine)
+        task.attempt = 2
+        task.terminal_cleanup = {"state": "pending", "attempt": 2, "lane": task.lane,
+                                 "session_id": task.task_id, "worktree": "demo",
+                                 "terminal_status": task.status}
+        # The retried attempt finished; the record of the earlier failed start remains.
+        task.cancellation = {"kind": "provider-start-failure", "attempt": task.attempt - 1}
+        require_pro_service_replay(task, "cleanup")
+        task.cancellation = {"kind": "provider-start-failure", "attempt": task.attempt - 1,
+                             "remote_state": "unconfirmed"}
+        require_pro_service_replay(task, "cleanup")
+        # An unconfirmed cancellation of this very attempt still fences cleanup.
+        task.cancellation = {"kind": "owner", "attempt": task.attempt, "remote_state": "unconfirmed"}
+        with self.assertRaisesRegex(AiLinkError, "exact pending terminal attempt"):
+            require_pro_service_replay(task, "cleanup")
+
+    def test_blocked_identity_and_cancellation_replayed_once_per_wrapper_version(self):
+        initial = self.engine()
+        for code, message in ((70, b"ai-link-codex-task: corrupt attempt identity 70"),
+                              (69, b"ForbiddenError: cancellation replay requires the exact cancelling attempt")):
+            with self.subTest(message=message):
+                task = self._historical_failed_macos(initial)
+                now = initial._clock() + dt.timedelta(days=8)
+                clock = lambda: now
+                engine = self.engine(clock=clock)
+                task = engine._ensure_terminal_cleanup_requested(task.task_id)
+                refusal = CommandOutcome(code, b"", message)
+                engine._finish_terminal_cleanup(task, task.terminal_cleanup, refusal)
+                with engine.ledger.transaction(True) as txn:
+                    txn.append("terminal_cleanup_requested", task.task_id, {
+                        field: task.terminal_cleanup[field] for field in
+                        ("attempt", "lane", "session_id", "worktree", "terminal_status")
+                    }, f"pro-cleanup-replay:{task.attempt}")
+                    historical = txn.task(task.task_id)
+                engine._finish_terminal_cleanup(historical, historical.terminal_cleanup, refusal)
+                self.assertIn(task.task_id, [s.task_id for s in engine.terminal_cleanup_pending(MAC_CODEX)])
+                executor = FakeExecutor(responses={"codex-cleanup": refusal, "codex-health": CommandOutcome(0, b"{}")})
+                engine.reconcile_terminal_cleanup(task.task_id, executor)
+                self.assertEqual([call.purpose for call in executor.calls], ["codex-health"])
+                self.assertNotIn(task.task_id, [s.task_id for s in engine.terminal_cleanup_pending(MAC_CODEX)])
+
+                for version, expect_replay in (("a" * 64, True), ("a" * 64, False), ("b" * 64, True)):
+                    now += dt.timedelta(minutes=6)
+                    if not expect_replay:
+                        engine = self.engine(clock=clock)
+                    executor.calls.clear()
+                    executor.responses["codex-health"] = CommandOutcome(
+                        0, json.dumps({"endpoint_sha256": version}).encode())
+                    engine.reconcile_terminal_cleanup(task.task_id, executor)
+                    self.assertEqual([call.purpose for call in executor.calls],
+                                     ["codex-health", "codex-cleanup"] if expect_replay else ["codex-health"])
+                    saved = engine.task(task.task_id)
+                    self.assertIn(f"pro-cleanup-replay:{task.attempt}:{version}", saved.idempotency_keys)
+                    self.assertEqual(saved.terminal_cleanup["state"], "blocked")
+                    self.assertNotIn(task.task_id, [s.task_id for s in engine.terminal_cleanup_pending(MAC_CODEX)])
+
+    def test_unregistered_repository_uses_same_cleanup_operand_on_runner_and_issuer(self):
+        from fleet_marshal.remote_capability import expected_remote_request
+
+        initial = self.engine()
+        task = self._historical_failed_macos(initial)
+        engine = self.engine(clock=lambda: initial._clock() + dt.timedelta(days=8))
+        task = engine._ensure_terminal_cleanup_requested(task.task_id)
+        del engine.registry.repositories[task.repo]
+        task.cleanup_launch_sha256 = "2" * 64
+        request = expected_remote_request(task, engine.registry, "cleanup")
+        command = engine._verified_node_cleanup_command(task)
+        project = task.target_preflight["receipt"]["project"]
+        self.assertEqual(request["operands"], [project, task.task_id, str(task.attempt), "2" * 64])
+        self.assertIn(project, command.argv)
+        task.target_preflight = None
+        self.assertEqual(expected_remote_request(task, engine.registry, "cleanup")["operands"][0], task.repo)
+        with self.assertRaisesRegex(AiLinkError, "unknown repository"):
+            expected_remote_request(task, engine.registry, "start")
 
     def test_busy_and_transport_cleanup_refusals_remain_retryable(self):
         for code in (65, 69, 70, 75, 255):
@@ -326,7 +513,7 @@ class TerminalCleanupTests(TempCase):
         executor = mock.Mock()
         executor.run.return_value = CommandOutcome(0, b'{"state":"wrong"}')
         with mock.patch.object(engine, "_ensure_terminal_cleanup_requested", return_value=state), \
-             mock.patch.object(engine, "_verified_pro_cleanup_command"):
+             mock.patch.object(engine, "_verified_node_cleanup_command"):
             outcome = engine.reconcile_terminal_cleanup(state.task_id, executor)
         self.assertEqual(outcome.exit_code, 69)
         saved = engine.task(state.task_id).terminal_cleanup
@@ -345,7 +532,7 @@ class TerminalCleanupTests(TempCase):
             "state": "cleaned", "identity_retained": True, "branch_kept": branch,
         }).encode())
         with mock.patch.object(engine, "_ensure_terminal_cleanup_requested", return_value=state), \
-             mock.patch.object(engine, "_verified_pro_cleanup_command"):
+             mock.patch.object(engine, "_verified_node_cleanup_command"):
             outcome = engine.reconcile_terminal_cleanup(state.task_id, executor)
         self.assertEqual(outcome.exit_code, 0)
         saved = engine.task(state.task_id).terminal_cleanup
@@ -361,7 +548,7 @@ class TerminalCleanupTests(TempCase):
                 executor = mock.Mock()
                 executor.run.side_effect = error if failed_stage == "execute" else AssertionError("must not run")
                 with mock.patch.object(engine, "_ensure_terminal_cleanup_requested", return_value=state), \
-                     mock.patch.object(engine, "_verified_pro_cleanup_command", side_effect=error if failed_stage == "verify" else None):
+                     mock.patch.object(engine, "_verified_node_cleanup_command", side_effect=error if failed_stage == "verify" else None):
                     outcome = engine.reconcile_terminal_cleanup(state.task_id, executor)
                 self.assertEqual(outcome.exit_code, 69)
                 self.assertEqual(engine.task(state.task_id).terminal_cleanup["failure_count"], 1)
@@ -376,6 +563,17 @@ class TerminalCleanupTests(TempCase):
         from fleet_marshal.util import parse_iso
         retry = parse_iso(engine.task(state.task_id).terminal_cleanup["next_retry_at"])
         self.assertGreater((retry - engine._clock()).total_seconds(), 86390)
+
+    def test_a_cleanup_traceback_keeps_its_cause(self):
+        engine = self.engine()
+        state = self._completed(engine)
+        state.active_lane = MAC_CODEX
+        trace = (b'Traceback (most recent call last):\n  File "<stdin>", line 27, in <module>\n'
+                 + b'  File "/usr/lib/python3.9/pathlib.py", line 1, in x\n' * 6
+                 + b'FileNotFoundError: [Errno 2] No such file or directory: tree\n')
+        engine._finish_terminal_cleanup(state, state.terminal_cleanup, CommandOutcome(70, b'', trace))
+        detail = engine.task(state.task_id).terminal_cleanup.get('detail') or ''
+        self.assertIn('FileNotFoundError', detail)
 
     def test_busy_cpu_cleanup_rechecks_in_a_minute_even_after_many_deferrals(self):
         engine = self.engine()
@@ -484,11 +682,11 @@ class TerminalCleanupTests(TempCase):
         with mock.patch.object(engine.results, "load_from_cas"), \
              mock.patch.object(engine, "_codex_managed_launch") as launch:
             with self.assertRaisesRegex(AiLinkError, "no persisted patch"):
-                engine._verified_pro_cleanup_command(state)
+                engine._verified_node_cleanup_command(state)
             result["artifacts"] = [{"path": "result.patch"}]
             with mock.patch.object(engine.results, "verify_artifact_in_cas", side_effect=AiLinkError("corrupt artifact")):
                 with self.assertRaisesRegex(AiLinkError, "corrupt artifact"):
-                    engine._verified_pro_cleanup_command(state)
+                    engine._verified_node_cleanup_command(state)
             launch.assert_not_called()
 
     def test_unconfirmed_cancellation_does_not_restart_automatic_cleanup(self):

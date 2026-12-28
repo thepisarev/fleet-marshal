@@ -8,7 +8,8 @@ import json
 import re
 import tarfile
 
-from .linux_node_catalog import NODE_NAME_RE, ssh_pin_host, valid_ssh_host
+from .linux_node_catalog import LINUX_AGENTS, LOGIN_RE, NODE_NAME_RE, ssh_pin_host, valid_ssh_host
+from .node_contract import FAKE_API_KEY, MEM_AVAILABLE_KEY, MIN_TEST_STAND_MEM_MIB, valid_mem_available_floor
 
 TRANSFER_LIMIT = 128 * 1024
 ENROLLMENT_FILES = ("manifest.json", "allowed_signers", "transport.pub")
@@ -18,6 +19,14 @@ class InstallError(ValueError):
     def __init__(self, message, code=65):
         super().__init__(message)
         self.code = code
+
+
+def diagnostic(stderr):
+    lines = stderr.decode("utf-8", "replace").splitlines()
+    for line in reversed(lines):
+        if line.startswith("Fleet Marshal: "):
+            return "".join(char for char in line if char.isprintable())[:1600]
+    return " ".join("".join(char for char in line if char.isprintable()) for line in lines[-6:])[:1600]
 
 
 def json_bytes(value):
@@ -74,8 +83,50 @@ def named_transfer(node_name, release_sha):
     return {"name": node_name, "release_sha": release_sha}
 
 
-def verify_signers(node_name, signers):
-    principal = f"ai-link-control:{node_name}".encode()
+def agent_binding(agent, platform):
+    if agent == "codex":
+        return {}
+    if platform != "linux" or agent not in LINUX_AGENTS:
+        raise InstallError("Unknown node agent or unsupported platform.")
+    return {"agent": agent}
+
+
+def validate_enrollment_options(agent, share_login=None, install_cli=False, *, platform="linux"):
+    if type(install_cli) is not bool:
+        raise InstallError("Expected a boolean --install-cli option.")
+    if share_login is not None and agent != "claude":
+        raise InstallError("--share-login requires --agent claude.")
+    if install_cli and (platform != "linux" or agent not in ("claude", "codex")):
+        raise InstallError("--install-cli requires a Linux Claude or Codex executor.")
+    if share_login is not None and (
+        not isinstance(share_login, str) or not LOGIN_RE.fullmatch(share_login)
+        or share_login in ("root", "ai-link-claude")
+    ):
+        raise InstallError("--share-login requires an existing non-root human login.")
+    return {**({"share_login": share_login} if share_login is not None else {}),
+            **({"install_cli": True} if install_cli else {})}
+
+
+def test_stand_options(platform, agent, value, fake_api=False, *, share_login=None):
+    if fake_api is not False and (fake_api is not True or platform != "linux" or agent != "claude"
+                                  or not valid_mem_available_floor(value) or share_login is not None):
+        raise InstallError("--test-stand-fake-api requires a Linux Claude test stand declared with "
+                           "--test-stand-min-mem and a dedicated executor.")
+    if value is None:
+        return {}
+    if platform != "linux" or agent not in ("codex", "claude"):
+        raise InstallError("--test-stand-min-mem requires a Linux Codex or Claude node.")
+    if not valid_mem_available_floor(value):
+        raise InstallError(f"--test-stand-min-mem requires an integer of at least {MIN_TEST_STAND_MEM_MIB} MiB.")
+    return {MEM_AVAILABLE_KEY: value, **({FAKE_API_KEY: True} if fake_api else {})}
+
+
+def pair_name(node_name, agent):
+    return node_name if agent == "codex" else f"{node_name}-{agent}"
+
+
+def verify_signers(node_name, signers, agent="codex"):
+    principal = f"ai-link-control:{pair_name(node_name, agent)}".encode()
     _, separator, key = signers.partition(b" ")
     expected = principal + b" " + ed25519(key) + b"\n"
     if not separator or signers != expected:
@@ -83,16 +134,19 @@ def verify_signers(node_name, signers):
 
 
 def enrollment_bytes(host, port, signers, transport, *, node_name=None, release_sha=None,
-                     platform="linux"):
+                     platform="linux", agent="codex", share_login=None, install_cli=False,
+                     min_mem_available_mib=None, fake_api=False):
     endpoint(host, port)
     ed25519(transport)
     payload = {"allowed_signers": signers, "transport.pub": transport}
     manifest = {"schema_version": 1, "host": host, "port": port,
                 "sha256": {name: digest(data) for name, data in payload.items()}}
-    extra = platform_binding(platform)
+    extra = {**platform_binding(platform), **agent_binding(agent, platform)}
+    extra.update(validate_enrollment_options(agent, share_login, install_cli, platform=platform))
+    extra.update(test_stand_options(platform, agent, min_mem_available_mib, fake_api, share_login=share_login))
     if node_name is not None or release_sha is not None or extra:
         manifest.update(named_transfer(node_name, release_sha), schema_version=2, **extra)
-        verify_signers(node_name, signers)
+        verify_signers(node_name, signers, agent)
     result = io.BytesIO()
     with tarfile.open(fileobj=result, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         for name, data in {"manifest.json": json_bytes(manifest), **payload}.items():
@@ -112,6 +166,11 @@ class Enrollment:
     node_name: str | None = None
     release_sha: str | None = None
     platform: str = "linux"
+    agent: str = "codex"
+    share_login: str | None = None
+    install_cli: bool = False
+    min_mem_available_mib: int | None = None
+    fake_api: bool = False
 
 
 def parse_enrollment(raw):
@@ -133,22 +192,32 @@ def parse_enrollment(raw):
         manifest = json.loads(document)
     except (ValueError, UnicodeError):
         manifest = None
-    name = release = None
+    name = release = share_login = min_mem_available_mib = None
+    install_cli = fake_api = False
+    agent = "codex"
     platform = "linux"
     if isinstance(manifest, dict) and manifest.get("schema_version") == 2:
         platform = manifest.get("platform", "linux")
-        binding = platform_binding(platform)
+        agent = manifest.get("agent", "codex")
+        binding = {**platform_binding(platform), **agent_binding(agent, platform)}
+        share_login = manifest.get("share_login")
+        install_cli = manifest.get("install_cli", False)
+        binding.update(validate_enrollment_options(agent, share_login, install_cli, platform=platform))
+        min_mem_available_mib = manifest.get(MEM_AVAILABLE_KEY)
+        fake_api = manifest.get(FAKE_API_KEY, False)
+        binding.update(test_stand_options(platform, agent, min_mem_available_mib, fake_api, share_login=share_login))
         manifest = transfer_document(document, {"sha256", "name", "release_sha", *binding}, schema_version=2)
         name, release = manifest["name"], manifest["release_sha"]
         named_transfer(name, release)
-        verify_signers(name, contents["allowed_signers"])
+        verify_signers(name, contents["allowed_signers"], agent)
     else:
         manifest = transfer_document(document, {"sha256"})
     if manifest["sha256"] != {name: digest(data) for name, data in contents.items()}:
         raise InstallError("Enrollment member SHA-256 mismatch. Check and copy the archive again.")
     ed25519(contents["transport.pub"])
     return Enrollment(manifest["host"], manifest["port"], contents["allowed_signers"],
-                      contents["transport.pub"], name, release, platform)
+                      contents["transport.pub"], name, release, platform, agent, share_login, install_cli,
+                      min_mem_available_mib, fake_api)
 
 
 def read_enrollment(raw):
@@ -175,18 +244,18 @@ def platform_binding(platform):
 
 
 def receipt_bytes(host, port, host_key, *, node_name=None, release_sha=None, enrollment_sha=None,
-                  platform="linux"):
+                  platform="linux", agent="codex"):
     value = {"schema_version": 1, "host": host, "port": port,
              "known_hosts": host_pin(host, port, host_key).decode("ascii")}
-    extra = platform_binding(platform)
+    extra = {**platform_binding(platform), **agent_binding(agent, platform)}
     if any(item is not None for item in (node_name, release_sha, enrollment_sha)) or extra:
         value.update(receipt_binding(node_name, release_sha, enrollment_sha), schema_version=2, **extra)
     return json_bytes(value)
 
 
 def read_receipt(raw, host, port, *, node_name=None, release_sha=None, enrollment_sha=None,
-                 expected_pin=None, platform="linux"):
-    extra = platform_binding(platform)
+                 expected_pin=None, platform="linux", agent="codex"):
+    extra = {**platform_binding(platform), **agent_binding(agent, platform)}
     if any(item is not None for item in (node_name, release_sha, enrollment_sha, expected_pin)) or extra:
         binding = {**receipt_binding(node_name, release_sha, enrollment_sha), **extra}
         if not isinstance(expected_pin, bytes):

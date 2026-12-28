@@ -166,11 +166,14 @@ resume_clients
         result = subprocess.run(['bash', '-eu', '-c', script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
-        self.assertEqual(lines[:6], ['stop ' + unit for unit in (
+        self.assertEqual(lines[:8], ['stop ' + unit for unit in (
+            'ai-link-control-compaction.timer', 'ai-link-control-compaction.service',
             'ai-link-runner.service', 'ai-link-telegram-owner.service',
             'ai-link-owner.socket', 'ai-link-blob.socket',
             'ai-link-owner.service', 'ai-link-blob.service')])
-        self.assertIn('start ai-link-telegram-owner.service', lines[6:])
+        self.assertIn('start ai-link-telegram-owner.service', lines[8:])
+        self.assertIn('start ai-link-control-compaction.timer', lines[8:])
+        self.assertNotIn('start ai-link-control-compaction.service', lines[8:])
         # Optional Telegram is absent on a fresh install; inactive runner must
         # not become enabled/running merely because code was installed.
         script = script.replace('unit_enabled_before+=(enabled)', 'unit_enabled_before+=(not-found)')

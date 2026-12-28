@@ -9,7 +9,8 @@ if [[ -f "$HOME/.local/libexec/kzc-host.sh" ]]; then
     source "$HOME/.local/libexec/kzc-host.sh"
     set -- "${host_session_args[@]}" "$@"
 fi
-socket_dir="$HOME/.local/state/kzc/tmux"
+state_root="${KZC_STATE_DIR:-$HOME/.local/state/kzc}"
+socket_dir="$state_root/tmux"
 socket_path="$socket_dir/${session_id}.sock"
 tmux_conf="$HOME/.config/kzc/tmux.conf"
 claude_bin=${KZC_CLAUDE_BIN:-"$HOME/.local/bin/claude"}
@@ -34,8 +35,8 @@ chmod 700 "$socket_dir"
 rm -f "$socket_path"
 
 printf -v claude_command \
-    'exec env HOME=%q PATH=%q LANG=C.UTF-8 LC_ALL=C.UTF-8 COLORTERM=truecolor KZC_SESSION_ID=%q KZC_WORKDIR=%q' \
-    "$HOME" "$PATH" "$session_id" "$workdir"
+    'exec env HOME=%q PATH=%q LANG=C.UTF-8 LC_ALL=C.UTF-8 COLORTERM=truecolor KZC_SESSION_ID=%q KZC_WORKDIR=%q KZC_STATE_DIR=%q' \
+    "$HOME" "$PATH" "$session_id" "$workdir" "$state_root"
 if [[ -n "${KZC_TELEGRAM_DATA_DIR:-}" ]]; then
     printf -v claude_command '%s %q' "$claude_command" "KZC_TELEGRAM_DATA_DIR=$KZC_TELEGRAM_DATA_DIR"
 fi

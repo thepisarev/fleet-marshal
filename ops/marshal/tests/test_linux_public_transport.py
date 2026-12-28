@@ -362,6 +362,41 @@ class ExecutorProfileTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, refused.stderr)
             self.assertIn(reason, refused.stderr)
 
+    def test_one_verifier_selects_the_signer_for_each_enrolled_pair(self):
+        self.profile["executor_user"] = "fleet-runner"
+        key, _ = self.signers()
+        self.write_profile(self.verifier_profile)
+        contract = self.root / "usr/local/lib/ai-link/fleet_marshal/node_contract.py"
+        contract.parent.mkdir(parents=True)
+        contract.write_bytes((WORKER.parent / "marshal/fleet_marshal/node_contract.py").read_bytes())
+        contract.chmod(0o644)
+        agent = "claude"
+        endpoint = self.root / f"ai-link-{agent}-linux-task"
+        claude_key = self.root / "claude-key"
+        subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(claude_key)],
+                       check=True)
+        signers = self.root / "claude-signers"
+        signers.write_text("fleet:claude " + claude_key.with_suffix(".pub").read_text())
+        self.write_profile(endpoint.with_suffix(".json"), provider=agent, signer_principal="fleet:claude",
+                           endpoint_id="builder-3-claude-ssh", allowed_signers=str(signers))
+        command = [sys.executable, "-I", str(self.verifier)]
+        read = subprocess.run([*command, "--read-executor-profile", str(endpoint)], capture_output=True, text=True)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertIn("builder-3-claude-ssh", read.stdout)
+        for signer, expected in ((claude_key, 0), (key, 65)):
+            token = self.signed_status(signer, provider=agent, endpoint="builder-3-claude-ssh")
+            result = subprocess.run([*command, agent, self.profile["host_id"], "status", token,
+                                     "sha256:" + self.empty_sha, *self.operands], capture_output=True, text=True)
+            self.assertEqual(result.returncode, expected, result.stderr)
+
+        # A retained package generation may have a different wire contract.
+        # Profile operations remain fenced through an ambiguous transition.
+        contract.parent.with_name("ai_link").mkdir()
+        refused = subprocess.run([*command, "--read-executor-profile", str(endpoint)],
+                                 capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 65)
+        self.assertIn("one unambiguous installed node package", refused.stderr)
+
     def test_endpoint_refuses_missing_or_mismatched_profile_before_state_changes(self):
         source = (WORKER / "ai-link-codex-task").read_text()
         self.assertEqual(source.splitlines().count("# Fleet Marshal executor-profile-schema: 1"), 1)

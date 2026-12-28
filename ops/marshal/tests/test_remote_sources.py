@@ -16,7 +16,7 @@ from fleet_marshal.errors import AiLinkError
 from fleet_marshal.registry import load_registry
 from fleet_marshal.kz_capability import execution_paths
 from .harness import TempCase, PACKAGE_ROOT, BASE_SHA
-from .test_source_fetch_recovery import load_script, load_session
+from .test_source_fetch_recovery import load_script, load_session, write_source_pack
 
 
 class RemoteSourceTests(TempCase):
@@ -115,15 +115,15 @@ class RemoteSourceTests(TempCase):
             try:
                 self.assertFalse((Path(source['path']) / '.git/index').exists())
                 with mock.patch.object(endpoint, 'MAX_DIRTY_SNAPSHOT_ENTRIES', 1):
-                    snapshot = endpoint._source_export_snapshot(checkout, 'export-base', first, self.registry.identity('demo'))
+                    snapshot = endpoint._source_export_snapshot(checkout, 'export-base', self.registry.identity('demo'))
                 self.assertEqual(snapshot[0], first)
                 self.assertEqual(snapshot[1], ('absent',))
                 self.assertEqual(snapshot[2][0], b'')
                 with (self.root / 'exact.pack').open('w+b') as pack:
-                    endpoint._write_exact_pack(checkout, pack.fileno(), first)
+                    write_source_pack(endpoint, checkout, pack, first)
                     self.assertGreater(pack.tell(), 0)
                 self.assertEqual(snapshot, endpoint._source_export_snapshot(
-                    checkout, 'export-base', first, self.registry.identity('demo')))
+                    checkout, 'export-base', self.registry.identity('demo')))
                 git('read-tree', '--empty', cwd=source['path'])
                 self.assertNotEqual(snapshot[1], endpoint._source_index_snapshot(checkout))
                 index = Path(source['path']) / '.git/index'

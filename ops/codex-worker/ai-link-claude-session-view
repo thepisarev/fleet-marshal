@@ -1,0 +1,225 @@
+"""Ephemeral Claude config view. Only the session and its mkdir lock pass through."""
+import contextlib
+import ctypes
+import errno
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import sys
+import uuid
+
+SESSION = ".credentials.json"
+LOCK = ".oauth_refresh.lock"
+SCRATCH = re.compile(r"\.ai-link-view-[0-9a-f]{32}")
+
+
+def clean_stale(directory):
+    # Call under the config directory flock. Each live helper holds a separate
+    # flock on its scratch directory for the entire lifetime of the mount.
+    fixture = b"enrollment fixture"
+    for name in os.listdir(directory):
+        if SCRATCH.fullmatch(name):
+            try:
+                fd = os.open(name, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            except (NotADirectoryError, FileNotFoundError):
+                continue
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                path = Path(f"/proc/self/fd/{directory}", name)
+                if (path / ".session-view-v1").is_file():
+                    shutil.rmtree(path)
+            finally:
+                os.close(fd)
+        elif re.fullmatch(r"\.ai-link-probe-[0-9a-f]{32}", name):
+            # Older releases created the enrollment fixture in the real config.
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= len(fixture)):
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, "rb") as probe:
+                    if (os.path.samestat(info, os.fstat(fd))
+                            and fixture.startswith(probe.read(len(fixture) + 1))):
+                        os.unlink(name, dir_fd=directory)
+
+
+@contextlib.contextmanager
+def config_lock(directory):
+    fcntl.flock(directory, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        fcntl.flock(directory, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def scratch(directory):
+    root = Path(f"/proc/self/fd/{directory}")
+    with config_lock(directory):
+        clean_stale(directory)
+        # Keeping scratch on the session filesystem makes replacement with a
+        # completed private temporary file one atomic rename.
+        name = ".ai-link-view-" + uuid.uuid4().hex
+        path = root / name
+        path.mkdir(mode=0o700)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        (path / ".session-view-v1").touch(mode=0o600)
+        (path / "state").mkdir(mode=0o700)
+    try:
+        yield Path(f"/proc/self/fd/{fd}/state")
+    finally:
+        with config_lock(directory):
+            try:
+                shutil.rmtree(path)
+            finally:
+                os.close(fd)
+
+
+class SessionView:
+    # The kernel resolves components inside the FUSE tree. We support regular
+    # files and directories only. No client-created link can redirect an
+    # operation from scratch into the account's filesystem.
+    use_ns = True
+
+    def __init__(self, real, private):
+        self.real = real
+        self.private = private
+
+    def backing(self, path):
+        parts = path.split("/")[1:]
+        if path == "/":
+            return self.private
+        if not path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+            raise OSError(errno.EINVAL, "invalid session-view path")
+        if parts[0] in (SESSION, LOCK):
+            if len(parts) != 1:
+                raise OSError(errno.ENOENT, "private entry")
+            return self.real / parts[0]
+        return self.private.joinpath(*parts)
+
+    def getattr(self, path, fh=None):
+        s = os.fstat(fh) if isinstance(fh, int) and fh > 0 else self.backing(path).lstat()
+        if not (stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode)):
+            raise OSError(errno.EACCES, "unsupported session entry")
+        attrs = {key: getattr(s, key) for key in ("st_mode", "st_uid", "st_gid", "st_nlink", "st_size")}
+        for key in ("st_atime", "st_mtime", "st_ctime"):
+            attrs[key] = getattr(s, key + "_ns")
+        return attrs
+
+    def readdir(self, path, fh):
+        entries = [] if path == "/" + LOCK else os.listdir(self.backing(path))
+        if path == "/":
+            entries.extend(n for n in (SESSION, LOCK) if (self.real / n).exists())
+        return [".", "..", *entries]
+
+    def mkdir(self, path, mode):
+        if path == "/" + SESSION:
+            raise OSError(errno.EPERM, "invalid directory")
+        os.mkdir(self.backing(path), mode)
+
+    def rmdir(self, path):
+        os.rmdir(self.backing(path))
+
+    def open(self, path, flags):
+        if path == "/" + LOCK:
+            raise OSError(errno.EISDIR, "lock directory")
+        return os.open(self.backing(path), flags | os.O_NOFOLLOW, 0o600)
+
+    def create(self, path, mode, flags):
+        if path == "/" + LOCK:
+            raise OSError(errno.EISDIR, "lock directory")
+        return os.open(self.backing(path), flags | os.O_CREAT | os.O_NOFOLLOW, mode & 0o600)
+
+    def read(self, path, size, offset, fh):
+        return os.pread(fh, size, offset)
+
+    def write(self, path, data, offset, fh):
+        return os.pwrite(fh, data, offset)
+
+    def truncate(self, path, length, fh=None):
+        if fh is not None:
+            os.ftruncate(fh, length)
+        else:
+            fd = self.open(path, os.O_WRONLY)
+            try:
+                os.ftruncate(fd, length)
+            finally:
+                os.close(fd)
+
+    def chmod(self, path, mode):
+        if path == "/":
+            if stat.S_IMODE(mode) == 0o700:
+                return
+            raise OSError(errno.EPERM, "session view root is private")
+        os.chmod(self.backing(path), mode & 0o700, follow_symlinks=False)
+
+    def utimens(self, path, times=None):
+        if path == "/":
+            raise OSError(errno.EPERM, "session view root is private")
+        if times is None:
+            os.utime(self.backing(path), follow_symlinks=False)
+        else:
+            os.utime(self.backing(path), ns=times, follow_symlinks=False)
+
+    def rename(self, old, new):
+        if "/" + LOCK in (old, new):
+            raise OSError(errno.EPERM, "use mkdir/rmdir for the refresh lock")
+        source = self.backing(old)
+        if new == "/" + SESSION:
+            if not stat.S_ISREG(source.lstat().st_mode):
+                raise OSError(errno.EPERM, "session must be a regular file")
+            source.chmod(0o600)
+        os.replace(source, self.backing(new))
+
+    def unlink(self, path):
+        os.unlink(self.backing(path))
+
+    def fsync(self, path, datasync, fh):
+        os.fsync(fh)
+
+    def release(self, path, fh):
+        os.close(fh)
+
+
+def main():
+    import fusepy
+
+    parent, directory, ready = map(int, sys.argv[1:4])
+    mount = sys.argv[4]
+    # With auto_unmount, fusermount releases the host mount even if this
+    # process is SIGKILLed. A killed supervisor must not leave a session view.
+    if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:
+        raise RuntimeError("session view supervisor exited")
+
+    class Operations(SessionView, fusepy.Operations):
+        def init(self, path):
+            os.write(ready, b"1")
+            os.close(ready)
+
+    # fusepy's default create adapter drops fi.flags. Keep its numeric file
+    # handles for all callbacks and pass create the same flags open receives.
+    class Mount(fusepy.FUSE):
+        def create(self, path, mode, fip):
+            fi = fip.contents
+            fi.fh = self.operations("create", path.decode(self.encoding), mode, fi.flags)
+            return 0
+
+    with scratch(directory) as private:
+        Mount(Operations(Path(f"/proc/self/fd/{directory}"), private), mount,
+                    foreground=True, nothreads=True, auto_unmount=True, hard_remove=True,
+                    direct_io=True, default_permissions=True,
+                    attr_timeout="0", entry_timeout="0", negative_timeout="0")
+
+
+if __name__ == "__main__":
+    main()

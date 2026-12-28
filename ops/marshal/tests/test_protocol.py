@@ -60,6 +60,9 @@ class TransitionTests(TempCase):
             # deliberately leave terminal state a sink: completed/failed
             # descendants may receive an exact review/remediation child.
             # Accepting a result is a receipt on a finished task (7abf43f).
+            # A Dot late-reply lookup re-reads a completed room and records
+            # its request/finish receipts and the late reply it found (state.py
+            # refuses run_result_recorded on completed non-Dot tasks).
             expected = (
                 {"failed"} if spec.name in {"task_retry_requested", "remote_terminal_transfer_pending"}
                 else {"completed", "failed"}
@@ -67,6 +70,8 @@ class TransitionTests(TempCase):
                 else set(TERMINAL_STATES)
                 if spec.name.startswith("terminal_cleanup_")
                 or spec.name in {"task_child_completed", "result_accepted"}
+                else {"completed"}
+                if spec.name in {"dot_lookup_requested", "dot_lookup_finished", "run_result_recorded"}
                 else set()
             )
             self.assertEqual(

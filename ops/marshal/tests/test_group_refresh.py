@@ -21,8 +21,11 @@ class AssignedGroupRefreshTests(unittest.TestCase):
         entry = Path(__file__).resolve().parents[1] / "ai-link"
         real_stat, real_resolve = Path.stat, Path.resolve
         groups = {"ai-link-agent": 998, "ai-link-control-client": 997}
-        for verb, expected in (("agent-status", 998), ("status", 997), ("private text with spaces", 997)):
-            with self.subTest(verb=verb), tempfile.TemporaryDirectory() as raw:
+        for verb, agent, expected in (
+            ("agent-status", True, 998), ("stuck", True, 998), ("stuck", False, 997),
+            ("status", False, 997), ("private text with spaces", False, 997),
+        ):
+            with self.subTest(verb=verb, agent=agent), tempfile.TemporaryDirectory() as raw:
                 state = {"active": None}
                 original = [str(entry), verb, "task with ' quotes; $(false)"]
                 user = SimpleNamespace(pw_gid=2001, pw_name="claude", pw_dir=raw)
@@ -50,6 +53,8 @@ class AssignedGroupRefreshTests(unittest.TestCase):
                     mock.patch.object(Path, "resolve", lambda p, **kw: p if str(p) == "/usr/bin/sg" else real_resolve(p, **kw)),
                     mock.patch.object(Path, "stat", lambda p, **kw: SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | stat.S_ISUID | 0o755) if str(p) == "/usr/bin/sg" else real_stat(p, **kw)),
                     mock.patch("fleet_marshal.group_refresh.os.execve", side_effect=execute),
+                    mock.patch("fleet_marshal.config.load_config", return_value=SimpleNamespace(
+                        owner=None, agent={} if agent else None)),
                     mock.patch("fleet_marshal.cli.run_cli", side_effect=run_cli),
                     self.assertRaises(SystemExit) as result,
                 ):

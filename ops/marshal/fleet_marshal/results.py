@@ -873,6 +873,23 @@ class ResultStore:
             "provenance": payload.get("provenance"),
         }
 
+    def verify_compacted_cleanup(self, state) -> None:
+        """Recheck all content named by the terminal task's sealed CAS metadata."""
+        for name, entry in state.cleanup_blobs.items():
+            raw = self._cas_get("result", entry["sha256"], entry["bytes"])
+            if name == "meta":
+                meta = json.loads(raw)
+        if (meta["task_id"] != state.task_id or meta["result_id"] != state.result["result_id"]
+                or meta["attempt"] != state.attempt or meta["exit_code"] != 0):
+            raise AiLinkError("cleanup metadata belongs to a different terminal result")
+        if hash_object(meta["artifacts"]) != state.cleanup_artifacts_sha256:
+            raise AiLinkError("cleanup metadata differs from the sealed artifact manifest")
+        for artifact in meta["artifacts"]:
+            self.verify_artifact_in_cas(state.task_id, meta, artifact["path"])
+        if (state.mode == "implement" and state.cleanup_has_changes
+                and not any(a["path"] == "result.patch" for a in meta["artifacts"])):
+            raise AiLinkError("refusing cleanup: completed changes have no persisted patch")
+
     def load_artifact_from_cas(
         self, task_id: str, payload: dict[str, Any], artifact_path: str
     ) -> bytes:
@@ -917,46 +934,66 @@ class _GcProjection:
 
     def advance(self, connection):
         """Replay only the verified suffix; never retain the raw ledger in RAM."""
-        from .events import EVENT_SPECS
-        from .state import apply_event
-        from .util import CONTROL_PROJECTION_VERSION
+        from .compaction import SEGMENT_EVENTS
+        from .ledger import segment_start, validate_record_shape
+        from .state import apply_event, project
+        from .util import CONTROL_PROJECTION_VERSION, ZERO_HASH
 
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if not 0 <= version <= CONTROL_PROJECTION_VERSION:
             raise AiLinkError(f"unsupported control projection version {version}; refusing result GC")
+        reload = False
         if self.seq:
             anchor = connection.execute(
                 "SELECT record_sha256 FROM events WHERE seq = ?", (self.seq,)
             ).fetchone()
             if not anchor or anchor[0] != self.record_hash:
-                raise AiLinkError("control authority ledger changed since GC snapshot")
+                first = connection.execute(
+                    "SELECT seq,event FROM events ORDER BY seq LIMIT 1"
+                ).fetchone()
+                if not first or first[1] != "ledger_checkpoint" or first[0] <= self.seq:
+                    raise AiLinkError("control authority ledger changed since GC snapshot")
+                reload = True
+        seq, previous = (0, ZERO_HASH) if reload else (self.seq, self.record_hash)
         rows = connection.execute(
             "SELECT seq,event,event_id,task_id,idempotency_key,recorded_at,"
             "peer_uid,peer_role,previous_record_sha256,record_sha256,payload "
-            "FROM events WHERE seq > ? ORDER BY seq", (self.seq,)
+            "FROM events WHERE seq > ? ORDER BY seq", (seq,)
         )
-        touched = set()
-        for row in rows:
-            payload = json.loads(row[10])
-            record = {
-                "schema_version": 2, "seq": row[0], "event": row[1],
-                "event_id": row[2], "task_id": row[3],
-                "idempotency_key": row[4], "recorded_at": row[5],
-                "peer_uid": row[6], "peer_role": row[7],
-                "previous_record_sha256": row[8], "record_sha256": row[9],
-                "payload": payload,
-            }
-            unsigned = {k: v for k, v in record.items()
-                        if k not in {"peer_uid", "peer_role", "record_sha256"}}
-            if (record["seq"] != self.seq + 1 or row[8] != self.record_hash
-                    or hash_object(unsigned) != row[9]):
-                raise AiLinkError("control authority ledger chain is invalid")
-            if record["event"] not in EVENT_SPECS:
-                raise AiLinkError("control authority has an unknown event")
-            EVENT_SPECS[record["event"]].validate(payload)
-            apply_event(self.states, record)
-            self.seq, self.record_hash = row[0], row[9]
-            touched.add(record["task_id"])
+
+        def verified():
+            nonlocal seq, previous
+            for row in rows:
+                record = {
+                    "schema_version": 2, "seq": row[0], "event": row[1],
+                    "event_id": row[2], "task_id": row[3],
+                    "idempotency_key": row[4], "recorded_at": row[5],
+                    "previous_record_sha256": row[8], "payload": json.loads(row[10]),
+                }
+                expected = seq + 1 if seq else segment_start(record)
+                if (row[0] != expected or row[8] != previous or hash_object(record) != row[9]):
+                    raise AiLinkError("control authority ledger chain is invalid")
+                validate_record_shape(record, historical=True)
+                if (reload and seq == 0 and record["payload"]["old_seq"] == self.seq
+                        and record["payload"]["old_head"] != self.record_hash):
+                    raise AiLinkError("checkpoint refers to a different GC snapshot")
+                seq, previous = row[0], row[9]
+                yield {**record, "peer_uid": row[6], "peer_role": row[7], "record_sha256": previous}
+
+        if reload or (not self.states and not seq):
+            states = project(verified())
+            if reload and not self.states.keys() <= states.keys():
+                raise AiLinkError("checkpoint is missing tasks from GC snapshot")
+            self.states = states
+            touched = set(states)
+        else:
+            touched = set()
+            for record in verified():
+                if record["event"] in SEGMENT_EVENTS:
+                    raise AiLinkError("unexpected checkpoint record after GC snapshot")
+                apply_event(self.states, record)
+                touched.add(record["task_id"])
+        self.seq, self.record_hash = seq, previous
         return touched
 
 
@@ -1011,18 +1048,32 @@ def _gc_authority_states(control_db: Path) -> dict[str, Any]:
     return _gc_authority_snapshot(control_db).states
 
 
-def _result_expired(state, result_id, cutoff):
+def recovery_hold(state):
+    """A terminal task whose result or endpoint work may still need recovery."""
     from .state import terminal_cleanup_binding
 
-    if not state.is_terminal or state.unfinished_transfers:
-        return False
+    if (state.terminal_cleanup or {}).get("state") == "blocked":
+        return "blocked_cleanup"
+    if state.unfinished_transfers:
+        return "unfinished_transfer"
+    if (state.status == "failed" and (state.failure or {}).get("stage") == "terminal-transfer"
+            and state.terminal_transfer and f"transfer-rescue:{state.attempt}" not in state.idempotency_keys):
+        return "transfer_rescue"
     if (recorded_kind(state.lane, state.route_binding).codex_on_darwin()
             and terminal_cleanup_binding(state)
+            and (not state.compacted or getattr(state, "cleanup_launch_sha256", None)
+                 or "prompt" in getattr(state, "packet", {}))
             and (state.terminal_cleanup or {}).get("state") != "completed"):
-        return False  # The endpoint still needs CAS proof before removing its copy.
+        return "endpoint_cleanup"
+    if state.status == "cancelled" and (state.cancellation or {}).get("remote_state") == "unconfirmed":
+        return "unconfirmed_cancellation"
+    return None
+
+
+def _result_expired(state, result_id, cutoff):
+    if not state.is_terminal or recovery_hold(state):
+        return False
     if state.status == "cancelled":
-        if (state.cancellation or {}).get("remote_state") == "unconfirmed":
-            return False
         terminal = (state.cancellation or {}).get("cancelled_at")
     elif state.status == "failed":
         terminal = (state.failure or {}).get("failed_at")
@@ -1057,13 +1108,23 @@ def _result_digests(payload):
             | {entry["sha256"] for entry in payload["artifacts"]})
 
 
+def _gc_bindings(state):
+    from .compact_task import gc_digests
+    for result_id, payload in state.results.items():
+        yield result_id, payload["blobs"]["meta"]["sha256"], None, _result_digests(payload)
+    for result_id, packed in getattr(state, "compacted_gc", {}).items():
+        hashes = gc_digests(packed)
+        yield result_id, hashes[1], hashes[0], hashes[1:]
+
+
 def _gc_result_manifests(roots: tuple[Path, ...], states: dict[str, Any], cutoff):
     """Every local metadata file participates, including pre-append results."""
     expired, protected, candidates = [], set(), set()
     eligible_results = set()
+    sealed = {}
     for task_id, state in states.items():
-        for result_id, payload in state.results.items():
-            digests = _result_digests(payload)
+        for result_id, meta_hash, artifact_hash, digests in _gc_bindings(state):
+            sealed[task_id, result_id] = meta_hash, artifact_hash
             if _result_expired(state, result_id, cutoff):
                 eligible_results.add((task_id, result_id))
                 candidates.update(digests)
@@ -1104,15 +1165,18 @@ def _gc_result_manifests(roots: tuple[Path, ...], states: dict[str, Any], cutoff
                 digests = {item["sha256"] for item in artifacts}
                 state = states.get(task_dir.name)
                 ledger = state.results.get(directory.name) if state else None
-                if ledger is None:
+                key = (task_dir.name, directory.name)
+                if key not in sealed:
                     protected.update(digests)
                     protected.add(sha256(raw))
                     for name in ("stdout", "stderr", "final"):
                         limit = MAX_FINAL_BYTES if name == "final" else MAX_STREAM_BYTES
                         protected.add(_pending_stream_digest(directory / BLOB_FILES[name], limit))
                     continue
-                if (ledger["blobs"]["meta"] != {"sha256": sha256(raw), "bytes": len(raw)}
-                        or ledger["artifacts"] != artifacts):
+                meta_hash, artifact_hash = sealed[key]
+                if (meta_hash != sha256(raw) or (artifact_hash and artifact_hash != hash_object(artifacts))
+                        or (ledger is not None and (ledger["blobs"]["meta"]["bytes"] != len(raw)
+                                                    or ledger["artifacts"] != artifacts))):
                     raise AiLinkError(f"result metadata differs from ledger: {meta_path}")
                 if (task_dir.name, directory.name) in eligible_results:
                     for artifact in artifacts:
@@ -1204,9 +1268,9 @@ def gc_accepted_results(
                         raise AiLinkError("control authority database changed since GC snapshot")
                     for task_id in projection.advance(fence):
                         state = projection.states[task_id]
-                        for result_id, payload in state.results.items():
+                        for result_id, _, _, digests in _gc_bindings(state):
                             if not _result_expired(state, result_id, cutoff):
-                                candidates.difference_update(_result_digests(payload))
+                                candidates.difference_update(digests)
                                 protected_results.add((task_id, result_id))
                 yield
             finally:

@@ -33,7 +33,7 @@ from fleet_marshal.inventory import parse_inventory, render
 from fleet_marshal.memory import MemoryResult
 from fleet_marshal.naming import task_branch
 from fleet_marshal.result_transfer import TERMINAL_TRANSFER_BUSY_EXIT
-from fleet_marshal.scheduler import Scheduler, TickReport, read_status, single_instance
+from fleet_marshal.scheduler import PRO_MAX_STARTING, Scheduler, TickReport, read_status, single_instance
 from fleet_marshal.topology import build_topology, legacy_projection
 from fleet_marshal.util import hash_object, new_task_id, now_iso
 
@@ -56,9 +56,9 @@ class RunnerUnitRestartFenceTests(unittest.TestCase):
         engine = SimpleNamespace(topology=SimpleNamespace(lanes={}), control=None)
         scheduler = Scheduler(engine, lanes=[])
         with patch.object(scheduler, "_reap_loop"), patch.object(scheduler, "_publish"), \
-                patch.object(scheduler._stop, "wait") as idle:
+                patch.object(scheduler._stop, "wait", return_value=True) as idle:
             self.assertEqual(scheduler.serve(), 0)
-        idle.assert_called_once_with()
+        idle.assert_called_once_with(1)
 
 
 class BlockingExecutor(Executor):
@@ -559,17 +559,19 @@ class LaneIndependenceTests(TempCase):
         self.assertEqual(calls, ['preflight', 'authorize', 'execute'])
         self.assertEqual(engine.task(task.task_id).status, 'claimed')
 
-    def test_preauthorization_failure_stops_admission_chain(self):
+    def test_preauthorization_failure_does_not_block_queued_neighbor(self):
         engine = self.engine()
         task = self.approved(engine, prompt='queued alongside failed authorization').task
+        broken = self.submit(engine, prompt="another authorization").task
         scheduler = Scheduler(engine, lanes=[task.lane])
         with patch.object(engine, 'preflightable', return_value=[]), \
-                patch.object(engine, 'preauthorized_ready', return_value=[task]), \
+                patch.object(engine, 'preauthorized_ready', return_value=[broken]), \
                 patch.object(engine, 'finalize_preauthorized', side_effect=AiLinkError('fixture conflict')), \
-                patch.object(engine, 'claim') as claim:
+                patch.object(scheduler, '_execute') as execute:
             report = TickReport(started_at=now_iso())
             scheduler._drain_lane(task.lane, report)
-            claim.assert_not_called()
+            execute.assert_called_once()
+            self.assertEqual(engine.task(task.task_id).status, "claimed")
             self.assertEqual(report.errors[0]['stage'], 'preauthorize:'+task.lane)
 
     def test_running_task_polled_between_admission_stages(self):
@@ -577,7 +579,7 @@ class LaneIndependenceTests(TempCase):
         task = self.submit(engine).task
         scheduler = Scheduler(engine, lanes=[task.lane])
         calls = []
-        running = SimpleNamespace(task_id='existing-provider')
+        running = SimpleNamespace(task_id='existing-provider', mode='review')
         def preflight(task_id, executor):
             calls.append('preflight')
             self.target_preflight(engine, engine.task(task_id))
@@ -600,7 +602,8 @@ class LaneIndependenceTests(TempCase):
     def test_running_task_polled_once_without_admission_stages(self):
         engine = self.engine()
         scheduler = Scheduler(engine, lanes=[MAC_CODEX])
-        with patch.object(engine, 'resumable', return_value=[SimpleNamespace(task_id='running')]), \
+        with patch.object(engine, 'resumable',
+                          return_value=[SimpleNamespace(task_id='running', mode='review')]), \
                 patch.object(scheduler, '_execute') as execute:
             scheduler._drain_lane(MAC_CODEX, TickReport(started_at=now_iso()))
         self.assertEqual(execute.call_count, 1)
@@ -773,7 +776,7 @@ class LaneIndependenceTests(TempCase):
         options = dict(mode="review", target_agent="codex", target_host=CODEX_MAC,
                        source_host=COORDINATOR, memory_policy="clean")
         tasks = [self.approved(engine, prompt=f"batch review {index}", **options).task
-                 for index in range(12)]
+                 for index in range(PRO_MAX_STARTING)]
         scheduler = Scheduler(engine, lanes=[MAC_CODEX])
         release = threading.Event()
         entered = {task.task_id: threading.Event() for task in tasks}
@@ -908,11 +911,11 @@ class LaneIndependenceTests(TempCase):
     def test_idle_observation_wakes_only_for_new_pending_work(self):
         scheduler = Scheduler(self.engine(), lanes=[MAC_CODEX])
         old = SimpleNamespace(task_id="old", lane=MAC_CODEX, status="prepared",
-                              run_authorization={"owner": True})
+                              run_authorization={"owner": True}, mode="review", dot_lookup_seq=0)
         new = SimpleNamespace(task_id="new", lane=MAC_CODEX, status="prepared",
-                              run_authorization={"owner": True})
+                              run_authorization={"owner": True}, mode="review", dot_lookup_seq=0)
         running = SimpleNamespace(task_id="running", lane=MAC_CODEX, status="running",
-                                  run_authorization={"owner": True})
+                                  run_authorization={"owner": True}, mode="review", dot_lookup_seq=0)
         clock = [0.0]
         waits = []
 
@@ -933,7 +936,7 @@ class LaneIndependenceTests(TempCase):
     def test_idle_observation_keeps_full_delay_for_unchanged_work(self):
         scheduler = Scheduler(self.engine(), lanes=[MAC_CODEX])
         task = SimpleNamespace(task_id="old", lane=MAC_CODEX, status="prepared",
-                               run_authorization=None)
+                               run_authorization=None, mode="review", dot_lookup_seq=0)
         clock = [0.0]
         def wait(delay):
             clock[0] += delay
@@ -947,7 +950,7 @@ class LaneIndependenceTests(TempCase):
     def test_requeued_existing_task_does_not_shorten_retry_delay(self):
         scheduler = Scheduler(self.engine(), lanes=[MAC_CODEX])
         old = SimpleNamespace(task_id="retry", lane=MAC_CODEX, status="running",
-                              run_authorization={"owner": True})
+                              run_authorization={"owner": True}, mode="review", dot_lookup_seq=0)
         queued = SimpleNamespace(**{**vars(old), "status": "queued"})
         clock = [0.0]
         def wait(delay):
@@ -962,7 +965,8 @@ class LaneIndependenceTests(TempCase):
     def test_lane_loop_does_not_redrain_unchanged_pending_work_during_idle(self):
         scheduler = Scheduler(self.engine(), lanes=[MAC_CODEX])
         task = SimpleNamespace(task_id="old", lane=MAC_CODEX, status="prepared",
-                               run_authorization=None, prompt_accepted=False)
+                               run_authorization=None, prompt_accepted=False,
+                               mode="review", dot_lookup_seq=0)
         states = {"old": task}
         clock = [0.0]
         def wait(delay):
@@ -980,7 +984,7 @@ class LaneIndependenceTests(TempCase):
     def test_idle_observation_detects_authorization_on_existing_proposal(self):
         scheduler = Scheduler(self.engine(), lanes=[MAC_CODEX])
         before = SimpleNamespace(task_id="proposal", lane=MAC_CODEX, status="prepared",
-                                 run_authorization=None)
+                                 run_authorization=None, mode="review", dot_lookup_seq=0)
         after = SimpleNamespace(**{**vars(before), "run_authorization": {"owner": True}})
         with patch.object(scheduler._lane_wake[MAC_CODEX], "wait", return_value=False) as wait, \
                 patch.object(scheduler, "_coalesced_snapshot", return_value={"proposal": after}):
@@ -1130,13 +1134,21 @@ class LaneIndependenceTests(TempCase):
         working.outcomes.append(ExecutionOutcome(state.task_id, "running", None, None, "still working"))
         scheduler._pace_poll(state.task_id, state, working, False)
         self.assertFalse(scheduler._poll_due(state))
-        clock[0] += 27
+        clock[0] += 87
         self.assertFalse(scheduler._poll_due(state))
         state.live = {"attempt": state.attempt, "phase": "completed", "updated_at": now_iso()}
         self.assertTrue(scheduler._poll_due(state))  # the relay said the turn ended
         state.live = None
         clock[0] += 1
         self.assertTrue(scheduler._poll_due(state))  # within the 2 s slack of the deadline
+        # A node still saving the result of an ended turn is asked more often.
+        state.live = {"attempt": state.attempt, "phase": "completed", "updated_at": "2026-01-01T00:00:00Z"}
+        scheduler._pace_poll(state.task_id, state, working, False)
+        clock[0] += 27
+        self.assertFalse(scheduler._poll_due(state))
+        clock[0] += 1
+        self.assertTrue(scheduler._poll_due(state))
+        state.live = None
         moved = TickReport(started_at=now_iso())
         moved.outcomes.append(ExecutionOutcome(state.task_id, "REMOTE_TERMINAL_TRANSFER_PENDING", None, None, ""))
         scheduler._pace_poll(state.task_id, state, working, False)
@@ -1148,7 +1160,7 @@ class LaneIndependenceTests(TempCase):
         failed.errors.append({"stage": f"execute:{MAC_CODEX}", "detail": "AiLinkError: truncated"})
         scheduler._pace_poll(state.task_id, state, failed, False, started=clock[0])
         self.assertFalse(scheduler._poll_due(state))  # an overloaded macOS node is not hammered
-        clock[0] += 28
+        clock[0] += 88
         self.assertTrue(scheduler._poll_due(state))  # paced from the poll start, with slack
         scheduler._pace_poll(state.task_id, state, working, False)
         state.prompt_accepted = False
@@ -1818,6 +1830,60 @@ class MacPreparationWindowTests(TempCase):
             scheduler._drain_lane(self.lane, TickReport(now_iso()), background=True)
         self.assertEqual(requested, [("preflight", "urgent"), ("execute", "start-0")])
 
+    def test_preparations_enter_a_few_at_a_time_while_ready_tasks_start(self):
+        from fleet_marshal.scheduler import PRO_MAX_PREPARING
+        engine = self.engine(topology=self.generation())
+        seed, states = self.saturated(engine, busy=0, waiting=8)
+        receipt = {"attempt": seed.attempt + 1, "ok": True}
+        for i in range(4):
+            start = self.agent(seed, task_id=f"start-{i}", status="queued",
+                               target_preflight=receipt,
+                               enqueued_at=f"2026-12-02T11:00:{i:02d}Z")
+            states[start.task_id] = start
+        scheduler = Scheduler(engine, lanes=[self.lane])
+        requested, recording = self.recorder(scheduler, start_kinds=())
+
+        def claim(_lane, *, lease_seconds, task_id):
+            return replace(states[task_id], status="claimed")
+
+        with patch.object(scheduler, "_coalesced_snapshot", return_value=states), recording, \
+                patch.object(engine, "_require_target_preflight"), \
+                patch.object(engine, "claim", side_effect=claim):
+            scheduler._drain_lane(self.lane, TickReport(now_iso()), background=True)
+        kinds = [kind for kind, _task in requested]
+        self.assertEqual(kinds.count("preflight"), PRO_MAX_PREPARING)
+        self.assertEqual(kinds.count("execute"), 4)
+
+    def test_starts_enter_a_few_at_a_time_until_their_models_live(self):
+        engine = self.engine(topology=self.generation())
+        seed, states = self.saturated(engine, busy=0, waiting=0)
+        for i in range(9):
+            states[f"start-{i}"] = self.agent(
+                seed, task_id=f"start-{i}", status="queued",
+                target_preflight={"attempt": seed.attempt + 1, "ok": True},
+                enqueued_at=f"2026-12-02T11:00:{i:02d}Z")
+
+        def launch():
+            scheduler = Scheduler(engine, lanes=[self.lane])
+            requested, recording = self.recorder(scheduler, start_kinds=())
+
+            def claim(_lane, *, lease_seconds, task_id):
+                states[task_id] = replace(states[task_id], status="claimed")
+                return states[task_id]
+
+            with patch.object(scheduler, "_coalesced_snapshot", side_effect=lambda **_: dict(states)), recording, \
+                    patch.object(engine, "_require_target_preflight"), \
+                    patch.object(engine, "claim", side_effect=claim):
+                scheduler._drain_lane(self.lane, TickReport(now_iso()), background=True)
+            return [task for kind, task in requested if kind == "execute"]
+
+        self.assertEqual(launch(), [f"start-{i}" for i in range(PRO_MAX_STARTING)])
+        self.assertEqual(launch(), [], "none of them has shown life yet")
+        states["start-0"] = replace(states["start-0"], status="running",
+                                    live={"attempt": states["start-0"].attempt, "phase": "running"})
+        states["start-1"] = replace(states["start-1"], status="running", prompt_accepted=True)
+        self.assertEqual(launch(), ["start-4", "start-5"])
+
     def test_owner_card_gets_one_receipt_over_a_full_window(self):
         engine = self.engine(topology=self.generation())
         seed, states = self.saturated(engine, busy=14, waiting=5)
@@ -2330,6 +2396,42 @@ class RecoveryTests(TempCase):
             scheduler._lane_loop(COORDINATOR_CLAUDE, 1, {COORDINATOR_CLAUDE: 0})
         self.assertIsNone(engine.task(task.task_id).lease)
         self.assertEqual(engine.task(task.task_id).status, "queued")
+
+    def test_reap_survives_snapshot_outage_and_recovers_next_expiry(self):
+        engine = self.engine()
+        claimed = self.claimed(engine)
+        scheduler = Scheduler(engine, lanes=[], reap_interval=0.001)
+        snapshot = scheduler._coalesced_snapshot
+        calls = []
+
+        def flaky(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                engine._clock = lambda: dt.datetime.fromisoformat(claimed.lease["expires_at"]) + dt.timedelta(seconds=1)
+                raise AiLinkError("snapshot unavailable")
+            return snapshot(**kwargs)
+
+        def publish(**kwargs):
+            if len(calls) >= 2:
+                scheduler.request_stop()
+
+        with patch.object(scheduler, "_coalesced_snapshot", side_effect=flaky), \
+                patch.object(scheduler, "_publish", side_effect=publish):
+            scheduler._reap_loop()
+        self.assertEqual(engine.task(claimed.task_id).status, "queued")
+        self.assertEqual(scheduler._status["_reap"]["recovered"], 1)
+        self.assertTrue(scheduler._status["_reap"]["last_success_at"])
+
+    def test_serve_restarts_dead_reaper(self):
+        scheduler = Scheduler(self.engine(), lanes=[])
+        calls = []
+        def reap():
+            calls.append(1)
+            if len(calls) == 2:
+                scheduler.request_stop()
+        with patch.object(scheduler, "_reap_loop", side_effect=reap):
+            scheduler.serve()
+        self.assertEqual(len(calls), 2)
 
     def test_reaping_keeps_happening_while_a_lane_is_busy(self):
         """Recovery is global work; it must not sit behind a lane's turn."""

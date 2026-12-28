@@ -69,12 +69,16 @@ FILE_TARGETS = MARSHAL_TARGETS | {
     "/etc/ai-link/registry.json",
     "/etc/ai-link/deployment.json",
     "/etc/ai-link/served-lanes.json",
+    "/etc/marshal/node-add.json",
+    "/usr/local/lib/ai-link/marshal-release.tar",
     *{
         f"/etc/systemd/system/{unit}"
         for unit in (
             "ai-link-control.service",
             "ai-link-model-report.service",
             "ai-link-model-report.timer",
+            "ai-link-control-compaction.timer",
+            "ai-link-control-compaction.service",
             "ai-link-runner.service",
             "ai-link-blob.service",
             "ai-link-blob.socket",

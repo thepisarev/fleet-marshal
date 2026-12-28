@@ -83,10 +83,25 @@ def readonly_meta(directory, target, task, project, attempt, payload, token, mod
         write_record(handle, record)
 
 
+def collect_provider_output(directory, maximum):
+    directory = Path(directory)
+    for name in ("pgid", "child.pid", "child.boot", "child.start"):
+        (directory / name).unlink(missing_ok=True)
+    maximum = int(maximum)
+    for stream in ("stdout", "stderr"):
+        with (directory / f"{stream}.log").open("wb") as output:
+            with (directory / f"{stream}.raw").open("rb") as raw:
+                output.write(raw.read(maximum))
+    for stream in ("stdout", "stderr"):
+        (directory / f"{stream}.raw").unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "managed-launch":
         record_managed_launch(*sys.argv[2:])
     elif sys.argv[1] == "readonly-meta":
         readonly_meta(*sys.argv[2:])
+    elif sys.argv[1] == "collect-output":
+        collect_provider_output(*sys.argv[2:])
     else:
         raise SystemExit("unknown Codex record operation")

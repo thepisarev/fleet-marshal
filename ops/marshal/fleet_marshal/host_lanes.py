@@ -25,6 +25,7 @@ from .inventory import installation_visible, open_trusted
 from .lanes import REFUSED_LANES, SERVED_LIVE_LANES, lane_target
 
 SYSTEM_SERVED_LANES_PATH = Path("/etc/ai-link/served-lanes.json")
+NODE_AGENT_LANES_PATH = SYSTEM_SERVED_LANES_PATH.with_name("node-agent-lanes.json")
 SCHEMA_VERSION = 1
 MAX_BYTES = 16 * 1024
 MAX_LANES = 64
@@ -49,15 +50,10 @@ def parse_served_lanes(value: object, source: str) -> tuple[str, ...]:
     return tuple(lanes)
 
 
-def host_served_lanes(path: Path | None = None) -> tuple[str, ...]:
-    """The lanes this host may serve live, before intersecting with a generation."""
-    if path is None:
-        if not installation_visible():
-            return SERVED_LIVE_LANES
-        path = SYSTEM_SERVED_LANES_PATH
+def read_lane_list(path, default):
     descriptor = open_trusted(path, missing_ok=True)
     if descriptor is None:
-        return SERVED_LIVE_LANES
+        return default
     try:
         with os.fdopen(descriptor, "rb", closefd=True) as handle:
             data = handle.read(MAX_BYTES + 1)
@@ -70,6 +66,19 @@ def host_served_lanes(path: Path | None = None) -> tuple[str, ...]:
     except (UnicodeDecodeError, ValueError) as error:
         raise AiLinkError(f"invalid served-lanes JSON: {path}: {error}") from error
     return parse_served_lanes(value, str(path))
+
+
+def host_served_lanes(path: Path | None = None) -> tuple[str, ...]:
+    """An explicit path is one list. Live centers also read the Step B extension."""
+    if path is not None:
+        return read_lane_list(path, SERVED_LIVE_LANES)
+    if not installation_visible():
+        return SERVED_LIVE_LANES
+    legacy = read_lane_list(SYSTEM_SERVED_LANES_PATH, SERVED_LIVE_LANES)
+    extended = read_lane_list(NODE_AGENT_LANES_PATH, ())
+    if any(lane_target(lane)[0] != "claude" for lane in extended):
+        raise AiLinkError("the node agent lane extension contains an unsupported provider")
+    return tuple(dict.fromkeys((*legacy, *extended)))
 
 
 def served_now(generation_lanes: Iterable[str], path: Path | None = None) -> list[str]:

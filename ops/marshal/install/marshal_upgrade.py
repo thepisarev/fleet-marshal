@@ -54,7 +54,7 @@ def control_artifacts(receipt):
     system = {path for path in files if any(parent in path.parents for parent in EXECUTABLE_ROOTS)
               and LIB / "ai_link" not in path.parents}
     return system | {
-        FLEET, RECEIPT, REGISTRY, INVENTORY, LANES, CATALOG_PATH, NODE_ADD_CONFIG,
+        FLEET, RECEIPT, REGISTRY, INVENTORY, LANES, LANES.with_name("node-agent-lanes.json"), CATALOG_PATH, NODE_ADD_CONFIG,
         NODE_ADD_RELEASE, LIB / "marshal_node_add.py",
         Path("/usr/local/libexec/ai-link/node_profile.py"),
         *(RUNTIME / name for name in ("deployment.json", "roles.json", "config.json", "runner.json")),
@@ -246,7 +246,7 @@ def reversible(before, *, quiesce=lambda: None):
 
 
 class Maintenance(Installer):
-    def call(self, command, remedy, *, user=None, input=None, code=None):
+    def call(self, command, remedy, **options):
         # The lower-level diagnostic includes the task ID on a busy refusal.
         def showing_errors(args, *, input):
             result = self.run(args, input=input)
@@ -254,9 +254,7 @@ class Maintenance(Installer):
                 print(os.fsdecode(result.stderr).rstrip(), file=sys.stderr)
             return result
 
-        return Installer(showing_errors, self.directory).call(
-            command, remedy, user=user, input=input, code=code,
-        )
+        return Installer(showing_errors, self.directory).call(command, remedy, **options)
 
     def active(self, units):
         return tuple(unit for unit in units if

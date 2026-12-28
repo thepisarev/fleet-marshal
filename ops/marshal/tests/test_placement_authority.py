@@ -574,6 +574,20 @@ class PerNodeCapacityTests(MobilityCase):
         self.assertIsNone(engine.claim(self.worker_lane, task_id=third.task.task_id))
         self.assertEqual(engine.task(third.task.task_id).status, "queued")
 
+    def test_sibling_linux_executors_share_physical_capacity(self):
+        from types import SimpleNamespace
+
+        def member(agent, host):
+            return SimpleNamespace(node_id=host + agent, node=SimpleNamespace(
+                host=host, profile=agent + "-linux", lane=host + "-" + agent))
+
+        codex, claude, other = member("codex", "office"), member("claude", "office"), member("codex", "studio")
+        topology = SimpleNamespace(lane_nodes=lambda lane: [claude], nodes={
+            node.node_id: node for node in (codex, claude, other)})
+        states = [SimpleNamespace(status="claimed", lane=node.node.lane, task_id=node.node_id,
+                                  route_binding={"node_id": node.node_id}) for node in (codex, other)]
+        self.assertEqual(in_flight_by_node(states, claude.node.lane, topology=topology), {claude.node_id: 1})
+
     def test_in_flight_is_counted_per_node_from_the_ledger(self):
         self._add_worker_pair()
         engine = self.engine_on()

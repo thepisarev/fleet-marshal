@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fleet_marshal import cli, question_marks
 from fleet_marshal.delegation import MAC_CODEX
 
 from .harness import PACKAGE_ROOT
@@ -37,6 +38,9 @@ class AlinkWaitTests(unittest.TestCase):
         self.stack.enter_context(patch.object(self.alink, "load_config", return_value=self.config))
         self.stack.enter_context(patch.object(self.alink, "build_owner_client", return_value=None))
         self.stack.enter_context(patch.object(self.alink, "remote_client_session", return_value=self.nonce, create=True))
+        self.stack.enter_context(patch.object(question_marks, "remote_client_session", return_value=self.nonce))
+        self.stack.enter_context(patch.object(question_marks, "load_config", return_value=self.config))
+        self.stack.enter_context(patch.dict(os.environ, {question_marks.SESSION_ID_ENV: "s-current"}))
         self.out, self.err = StringIO(), StringIO()
         self.stack.enter_context(redirect_stdout(self.out))
         self.stack.enter_context(redirect_stderr(self.err))
@@ -105,6 +109,120 @@ class AlinkWaitTests(unittest.TestCase):
                 patch.object(self.alink, "run_cli", return_value=0) as run:
             self.assertEqual(self.alink.main(["find", "--dedupe-key=shared"]), 0)
         run.assert_called_once_with(["agent-children", "--dedupe-key=shared", "--repo", repo])
+
+    def test_list_and_status_surface_an_open_question_without_a_watch_or_marker(self):
+        task = {**self.task, "status": "waiting", "mode": "implement", "last_seq": 10, "questions": [
+            {"question_id": "q-answered", "kind": "clarification", "text": "Old?", "answer": "yes"},
+            {"question_id": "q-open", "kind": "clarification", "text": "Which file?", "answer": None},
+        ]}
+        for argv, operation, response, all_mine in (
+            (["list"], "children", {"children": [task]}, False),
+            (["list", "--all-mine"], "children", {"children": [task]}, True),
+            (["agent-status", self.task_id], "family_status", {"task": task}, False),
+        ):
+            with (
+                self.subTest(argv=argv),
+                patch.object(cli, "_agent_capability", return_value=None),
+                patch.object(cli, "_agent_client") as connect,
+            ):
+                client = connect.return_value
+                client.server_bound = True
+                client.call.return_value = response
+                self.out.seek(0)
+                self.out.truncate()
+                run = cli.run_cli if argv[0] == "agent-status" else self.alink.main
+                self.assertEqual(run(argv), 0)
+                client.call.assert_called_once()
+                self.assertEqual(client.call.call_args.args[0], operation)
+                flag = " --all-mine" if all_mine else ""
+                self.assertIn(f"ждёт ответа: q-open — alink answer {self.task_id} q-open{flag} 'ANSWER'",
+                              self.out.getvalue())
+                self.assertIn("Which file?", self.out.getvalue())
+                self.assertNotIn("q-answered", self.out.getvalue())
+                marker = self.root / f".questions-{self.nonce}.json"
+                self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+                saved = json.loads(marker.read_text())
+                self.assertEqual(saved["client_session"], self.nonce)
+                entry = saved["tasks"][self.task_id]
+                self.assertEqual(entry["last_seq"], 10)
+                self.assertEqual([item["question_id"] for item in entry["questions"]], ["q-open"])
+                self.assertIn(f"alink answer {self.task_id} q-open{flag}", entry["questions"][0]["notice"])
+        self.assertFalse(list(self.root.glob("*/areq-*")))
+
+    def test_scope_question_visible_in_list_status_and_watch(self):
+        task = {**self.task, "status": "waiting", "mode": "implement", "last_seq": 10, "questions": [
+            {"question_id": "q-scope", "kind": "expansion_request", "text": "May I edit docs/?", "answer": None},
+        ]}
+        for argv, code in ((["list"], 0), (["agent-status", self.task_id], 0), (["watch", self.task_id], 2)):
+            with (
+                self.subTest(argv=argv),
+                patch.object(cli, "_agent_capability", return_value=None),
+                patch.object(cli, "_agent_client") as connect,
+            ):
+                client = connect.return_value
+                client.server_bound = True
+                client.call.return_value = {"children": [task]} if argv == ["list"] else {"task": task}
+                self.out.seek(0)
+                self.out.truncate()
+                run = cli.run_cli if argv[0] == "agent-status" else self.alink.main
+                self.assertEqual(run(argv), code)
+                output = self.out.getvalue()
+                self.assertIn("ждёт ответа: q-scope", output)
+                self.assertIn("alink delegate codex", output)
+                self.assertIn("--scope", output)
+                self.assertNotIn("alink answer", output)
+                marker = self.root / f".questions-{self.nonce}.json"
+                entry = json.loads(marker.read_text())["tasks"][self.task_id]
+                self.assertIn("только новой задачей", entry["questions"][0]["notice"])
+
+    def test_newer_status_clears_question_and_wins_over_delayed_list(self):
+        task = {**self.task, "status": "waiting", "last_seq": 10, "questions": [
+            {"question_id": "q-open", "kind": "clarification", "text": "Which file?", "answer": None},
+        ]}
+        marker = self.root / f".questions-{self.nonce}.json"
+        question_marks.record_question_marks([task])
+        question_marks.record_question_marks([{**task, "last_seq": 11, "status": "queued"}])
+        question_marks.record_question_marks([task])
+        self.assertEqual(json.loads(marker.read_text())["tasks"][self.task_id],
+                         {"last_seq": 11, "questions": []})
+
+    def test_closed_question_seen_first_stays_closed_for_this_transcript(self):
+        question = {"question_id": "q-open", "kind": "clarification", "text": "Which file?", "answer": None}
+        waiting = {**self.task, "status": "waiting", "last_seq": 10, "questions": [question]}
+        answered = {**waiting, "status": "queued", "last_seq": 11,
+                    "questions": [{**question, "answer": "src/file"}]}
+        question_marks.record_question_marks([answered])
+        question_marks.record_question_marks([waiting])
+        other = "c" * 64
+        with patch.object(question_marks, "remote_client_session", return_value=other):
+            question_marks.record_question_marks([waiting])
+
+        def questions(nonce):
+            marker = self.root / f".questions-{nonce}.json"
+            return json.loads(marker.read_text())["tasks"][self.task_id]["questions"]
+
+        self.assertEqual(questions(self.nonce), [])
+        self.assertEqual([item["question_id"] for item in questions(other)], ["q-open"])
+
+    def test_pending_diagnostic_keeps_the_session_marker(self):
+        response = dict(task={**self.task, "status": "preflighting"}, admission_pending=True,
+                        refusal="source temporarily unavailable")
+        with patch.object(self.alink, "capture", return_value=json.dumps(response)), \
+             patch.object(self.alink, "auto_wait", return_value=False):
+            self.assertEqual(self.submit(), 0)
+            self.assertEqual(len(list(self.root.glob("*/areq-*"))), 1)
+
+    def test_terminal_failure_precedes_auto_wait_and_pending_flags(self):
+        for status in ("failed", "cancelled"):
+            for waiting in (False, True):
+                response = dict(task={**self.task, "status": status}, admission_pending=True)
+                with self.subTest(status=status, waiting=waiting), \
+                     patch.object(self.alink, "capture", return_value=json.dumps(response)), \
+                     patch.object(self.alink, "auto_wait", return_value=waiting), \
+                     patch.object(self.alink, "watch_family") as watch:
+                    self.assertEqual(self.submit(), 69)
+                    watch.assert_not_called()
+                    self.assertFalse(list(self.root.glob("*/areq-*")))
 
     def test_center_refusal_removes_marker_but_lost_reply_keeps_it(self):
         self.task["status"] = "refused"
@@ -513,6 +631,13 @@ class AlinkWaitTests(unittest.TestCase):
             self.assertEqual(self.alink.main(["get", self.task_id]), 65)
         self.assertEqual(list(self.root.glob("s-current/areq-*")), [])
         self.assertIn("source unavailable", self.out.getvalue())
+
+    def test_watch_all_mine_reads_completed_summary(self):
+        task = dict(task_id=self.task_id, status="completed", lane=MAC_CODEX, repo="demo",
+                    compacted=True, prompt_available=False, result_available=False)
+        with patch.object(self.alink, "capture", return_value=json.dumps({"task": task})) as status:
+            self.assertEqual(self.alink.main(["watch", self.task_id, "--all-mine"]), 0)
+        status.assert_called_once_with(["agent-status", self.task_id, "--json", "--all-mine"])
 
     def test_get_all_mine_passes_flag_to_status_and_result_reads(self):
         for no_result in (False, True):

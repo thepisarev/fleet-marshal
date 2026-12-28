@@ -18,7 +18,6 @@ The engine does not care which one it has; `ai-link doctor` reports it, and
 from __future__ import annotations
 
 import base64
-import copy
 import errno
 import json
 import socket
@@ -29,10 +28,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .errors import AiLinkError, ConflictError, ControlTransportError, ForbiddenError, UnavailableError
-from .ledger import Ledger, validate_record_shape
+from .ledger import Ledger, segment_start, validate_idempotency_key, validate_record_shape
+from .compaction import original_record
 from .roles import UNRESTRICTED, authorize
-from .state import TaskState, apply_event, project
-from .util import TASK_ID_RE, TOKEN_RE, ZERO_HASH, canonical_json, hash_object, sha256
+from .state import TaskState, extend_projection, project
+from .util import SHA_RE, TASK_ID_RE, ZERO_HASH, canonical_json, hash_object, sha256
 
 
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -43,6 +43,18 @@ TAIL_WINDOW = 4096
 #: Long enough for a real append under load, short enough that a wedged service
 #: is a visible failure rather than a minute of silence.
 CALL_TIMEOUT = 20.0
+
+
+def task_history(records):
+    """Expose the original event IDs and cursors retained in a verified segment."""
+    for physical in records:
+        logical = original_record(physical)
+        if logical is not None:
+            yield logical
+
+
+class SegmentChanged(AiLinkError):
+    """The authority replaced the pinned history while paging it."""
 
 
 class ControlBackend:
@@ -142,7 +154,7 @@ class LocalLedgerBackend(ControlBackend):
         idempotency_key: str,
         expected: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        authorize(self.role, event)
+        authorize(self.role, event, idempotency_key)
         with self.ledger.transaction(True) as txn:
             return txn.append(event, task_id, payload, idempotency_key)
 
@@ -335,20 +347,29 @@ class BrokerBackend(ControlBackend):
             raise AiLinkError("invalid history head sequence")
         if not isinstance(head_sha, str):
             raise AiLinkError("invalid history head hash")
-        last = None
+        segment = head.get("segment_sha256")
+
+        def invalid_page(detail: str) -> None:
+            if self._call({"op": "head"}).get("segment_sha256") != segment:
+                raise SegmentChanged("control history rotated during paging")
+            raise AiLinkError(detail)
+
         while since < until:
             page = self._call({"op": "read", "since": since, "until": until,
                                "max_bytes": HISTORY_PAGE_BYTES}).get("records")
             if not isinstance(page, list) or not page:
-                raise AiLinkError("history page ended before its pinned head")
+                invalid_page("history page ended before its pinned head")
             for record in page:
                 seq = record.get("seq") if isinstance(record, dict) else None
+                if (isinstance(record, dict) and record.get("event") == "ledger_checkpoint"
+                        and record is page[0] and since < segment_start(record)):
+                    since = segment_start(record) - 1
                 if type(seq) is not int or seq != since + 1 or seq > until:
-                    raise AiLinkError("history page sequence differs from its pinned head")
+                    invalid_page("history page sequence differs from its pinned head")
                 since += 1
             last = page[-1]
             if since == until and last.get("record_sha256") != head_sha:
-                raise AiLinkError("history page head hash changed during reading")
+                invalid_page("history page head hash changed during reading")
             yield page
 
     def question_expiry_ttl(self) -> int | None:
@@ -364,6 +385,7 @@ class BrokerBackend(ControlBackend):
         payload: dict[str, Any],
         idempotency_key: str,
         expected: dict[str, Any] | None = None,
+        queue_after_approval: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if expected is None:
             states = project(
@@ -381,6 +403,8 @@ class BrokerBackend(ControlBackend):
                 "payload": payload,
                 "idempotency_key": idempotency_key,
                 "expected": expected,
+                **({"queue_after_approval": queue_after_approval}
+                   if queue_after_approval is not None else {}),
             }
         )
         # A duplicate is the server telling us this exact request already
@@ -441,6 +465,16 @@ class BrokerBackend(ControlBackend):
             )
         except (ValueError, KeyError) as error:
             raise AiLinkError("control service returned a malformed agent capability") from error
+
+    def pro_service_digest(self, task_id: str, attempt: int, verb: str) -> str:
+        response = self._call({
+            "op": "pro_service_digest",
+            "request": {"task_id": task_id, "attempt": attempt, "verb": verb},
+        })
+        digest = response.get("digest")
+        if not isinstance(digest, str) or not SHA_RE.fullmatch(digest):
+            raise AiLinkError("control service returned a malformed Pro service digest")
+        return digest
 
     def claim_agent_admission(self, source_host: str) -> dict[str, Any] | None:
         response = self._call(
@@ -505,12 +539,23 @@ class ControlTransaction:
     def __init__(self, ledger: "ControlLedger", exclusive: bool) -> None:
         self.ledger = ledger
         self.exclusive = exclusive
-        self.records: list[dict[str, Any]] = []
         self.states: dict[str, TaskState] = {}
         self.refresh()
 
     def refresh(self) -> None:
-        self.records, self.states = self.ledger._read_snapshot()
+        self._window, self.states = self.ledger._read_snapshot()
+        self._records: list[dict[str, Any]] | None = None
+
+    @property
+    def records(self) -> list[dict[str, Any]]:
+        """Recent events under their original identities.
+
+        Restoring them decompresses and hashes every retained record of the
+        window, which most transactions never look at: do it on first use.
+        """
+        if self._records is None:
+            self._records = list(task_history(self._window))
+        return self._records
 
     def task(self, task_id: str) -> TaskState:
         state = self.states.get(task_id)
@@ -601,6 +646,7 @@ class ControlTransaction:
         idempotency_key: str,
         *,
         recorded_at: str | None = None,
+        queue_after_approval: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         if not self.exclusive:
             raise AiLinkError("append requires an exclusive control transaction")
@@ -608,14 +654,16 @@ class ControlTransaction:
             raise AiLinkError("the control service, not its client, assigns recorded_at")
         if not TASK_ID_RE.fullmatch(task_id):
             raise AiLinkError(f"invalid task id: {task_id}")
-        if not TOKEN_RE.fullmatch(idempotency_key):
-            raise AiLinkError("idempotency key must match " + TOKEN_RE.pattern)
+        validate_idempotency_key(idempotency_key)
         record = self.ledger.backend.append(
             event=event,
             task_id=task_id,
             payload=payload,
             idempotency_key=idempotency_key,
             expected=expected_state(self.states.get(task_id)),
+            **({"queue_after_approval": queue_after_approval}
+               if queue_after_approval is not None and isinstance(self.ledger.backend, BrokerBackend)
+               else {}),
         )
         self.refresh()
         return record
@@ -634,6 +682,7 @@ class ControlLedger:
         self._states: dict[str, TaskState] | None = None
         self._head_seq = 0
         self._head_sha = ZERO_HASH
+        self._first_seq = 1
         self._lock = threading.RLock()
 
     @contextmanager
@@ -642,29 +691,50 @@ class ControlLedger:
 
     def read_verified(self) -> list[dict[str, Any]]:
         """The whole verified journal, fetched on demand (diagnostics, tests)."""
-        return self._verify_records(self.backend.records(), 1, ZERO_HASH)
+        try:
+            records = self.backend.records()
+        except SegmentChanged:
+            records = self.backend.records()
+        verified = self._verify_records(records, segment_start(records[0]) if records else 1, ZERO_HASH)
+        project(verified)
+        return verified
 
     def task_events(self, task_id: str, since_seq: int, limit: int) -> list[dict[str, Any]]:
         """Verified events of one task after ``since_seq``, oldest first."""
         with self._lock:
-            window, _states = self._read_snapshot()
-            if not window or window[0]["seq"] <= since_seq + 1:
-                source = window
-            else:
-                # Older than the window: fetch and authenticate it against the
-                # verified window. The hash chain links backwards, so a fetched
-                # run whose internal chain holds and whose record at the window
-                # start equals the verified one is itself authentic.
-                fetched = self.backend.records(since=since_seq)
+            for attempt in range(2):
+                window, _states = self._read_snapshot()
+                logical = list(task_history(window))
+                if (not window or window[0]["seq"] == self._first_seq
+                        or (logical and logical[0]["seq"] <= since_seq + 1)):
+                    source = logical
+                    break
+                # An older logical cursor may precede the checkpoint. In that
+                # case the broker serves the segment starting at the checkpoint.
+                try:
+                    fetched = self.backend.records(since=since_seq)
+                except SegmentChanged:
+                    if attempt:
+                        raise
+                    continue
                 if not fetched:
                     raise AiLinkError("control history ended before the verified window")
-                source = self._verify_records(
-                    fetched, since_seq + 1, str(fetched[0].get("previous_record_sha256")))
-                joint = next((record for record in source if record["seq"] == window[0]["seq"]), None)
+                start = (segment_start(fetched[0]) if fetched[0]["event"] == "ledger_checkpoint"
+                         else since_seq + 1)
+                first_hash = ZERO_HASH if fetched[0]["event"] == "ledger_checkpoint" else fetched[0]["previous_record_sha256"]
+                verified = self._verify_records(fetched, start, first_hash)
+                joint = next((r for r in verified if r["seq"] == window[0]["seq"]), None)
                 if joint is None or joint["record_sha256"] != window[0]["record_sha256"]:
+                    if attempt == 0 and fetched[0]["event"] == "ledger_checkpoint" and start > self._head_seq:
+                        continue
                     raise AiLinkError("fetched control history does not join the verified window")
-        return [record for record in source
-                if record["task_id"] == task_id and record["seq"] > since_seq][:limit]
+                # The joint authenticates the fetched prefix. The separately
+                # fetched suffix may already belong to a newer head and has
+                # not passed the cached projection's transition checks.
+                prefix = [r for r in verified if r["seq"] < window[0]["seq"]]
+                source = list(task_history([*prefix, *window]))
+                break
+            return [r for r in source if r["task_id"] == task_id and r["seq"] > since_seq][:limit]
 
     def _read_snapshot(self) -> tuple[list[dict[str, Any]], dict[str, TaskState]]:
         """Return the full verified history and its cached projection.
@@ -681,11 +751,18 @@ class ControlLedger:
             if self._records is None:
                 received = None
             else:
-                received = self.backend.records(since=max(self._head_seq - 1, 0))
+                try:
+                    received = self.backend.records(since=max(self._head_seq - 1, 0))
+                except SegmentChanged:
+                    received = None
             try:
                 if received is None or not self._anchor_matches(received):
+                    old_head = self._head_seq, self._head_sha
                     self._clear_cache()
-                    self._load_full()
+                    try:
+                        self._load_full(old_head)
+                    except SegmentChanged:
+                        self._load_full(old_head)
                 else:
                     self._load_tail(received[1:] if self._head_seq else received)
             except Exception:
@@ -713,7 +790,7 @@ class ControlLedger:
                 raise AiLinkError(f"control record chain mismatch at {expected}")
             signature = record.get("record_sha256")
             unsigned = {key: value for key, value in record.items() if key != "record_sha256"}
-            validate_record_shape(unsigned)
+            validate_record_shape(unsigned, historical=True)
             if signature != hash_object(unsigned):
                 raise AiLinkError(f"control record hash mismatch at {expected}")
             logical.append(record)
@@ -722,7 +799,7 @@ class ControlLedger:
 
     def _anchor_matches(self, received: list[dict[str, Any]]) -> bool:
         if not self._head_seq:
-            return True  # An empty cached history has no prefix to protect.
+            return not received or received[0].get("event") != "ledger_checkpoint"
         anchor = received[0] if received else None
         return (
             isinstance(anchor, dict)
@@ -730,7 +807,7 @@ class ControlLedger:
             and anchor.get("record_sha256") == self._head_sha
         )
 
-    def _load_full(self) -> None:
+    def _load_full(self, old_head: tuple[int, str]) -> None:
         pages = getattr(self.backend, "record_pages", None)
         source = pages() if pages is not None else iter([self.backend.records()])
         window: deque[dict[str, Any]] = deque(maxlen=TAIL_WINDOW)
@@ -738,6 +815,14 @@ class ControlLedger:
 
         def verified() -> Iterator[dict[str, Any]]:
             for page in source:
+                if page and not head["seq"]:
+                    first = page[0]
+                    self._first_seq = segment_start(first)
+                    if (first["event"] == "ledger_checkpoint"
+                            and first["payload"]["old_seq"] == old_head[0]
+                            and first["payload"].get("old_head") != old_head[1]):
+                        raise AiLinkError("control checkpoint refers to a different verified head")
+                    head["seq"] = self._first_seq - 1
                 for record in self._verify_records(page, head["seq"] + 1, head["sha"]):
                     head["seq"], head["sha"] = record["seq"], record["record_sha256"]
                     window.append(record)
@@ -756,14 +841,7 @@ class ControlLedger:
         )
         if not tail:
             return
-        states = dict(self._states)
-        copied: set[str] = set()
-        for record in tail:
-            task_id = record["task_id"]
-            if task_id in states and task_id not in copied:
-                states[task_id] = copy.deepcopy(states[task_id])
-                copied.add(task_id)
-            apply_event(states, record)
+        states = extend_projection(self._states, tail)
         self._records = [*self._records, *tail][-TAIL_WINDOW:]
         self._states = states
         self._head_seq = tail[-1]["seq"]
@@ -774,11 +852,12 @@ class ControlLedger:
         self._states = None
         self._head_seq = 0
         self._head_sha = ZERO_HASH
+        self._first_seq = 1
 
     def digest(self) -> dict[str, Any]:
         with self._lock:
             _window, states = self._read_snapshot()
-            return {"records": self._head_seq, "head_sha256": self._head_sha, "tasks": len(states)}
+            return {"records": self._head_seq - self._first_seq + 1, "head_sha256": self._head_sha, "tasks": len(states)}
 
 
 def expected_state(state: TaskState | None) -> dict[str, Any]:

@@ -387,6 +387,17 @@ class OwnerProtocolTests(unittest.TestCase):
                 request_id=first.request_id,
             )
 
+    def test_exact_codex_model_is_bound_by_the_owner_signature(self):
+        value = {**draft(), "target_agent": "codex", "target_host": CODEX_MAC,
+                 "execution_profile": "codex-investigate-v1", "scope": ["src"],
+                 "model": "gpt-6.10-nova"}
+        request = build_submit_request(value, source_report(), dedupe_key=None)
+        signed = encode_request(request, KEY)
+        self.assertEqual(decode_request(signed, KEY), request)
+        self.assertIn(b"gpt-6.10-nova", signed)
+        with self.assertRaises(AiLinkError):
+            decode_request(signed.replace(b"gpt-6.10-nova", b"gpt-6.11-nova"), KEY)
+
     def test_legacy_draft_without_execution_profile_keeps_packet_review_meaning(self) -> None:
         request = build_submit_request(draft(), source_report(), dedupe_key=None)
         self.assertNotIn("execution_profile", json.loads(request.body)["draft"])

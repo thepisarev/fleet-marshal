@@ -37,7 +37,8 @@ from fleet_marshal.ledger import Store  # noqa: E402
 from fleet_marshal.kz_capability import kz_result_generation  # noqa: E402
 from fleet_marshal.memory import ClaudeProjectMemory  # noqa: E402
 from fleet_marshal.registry import load_registry  # noqa: E402
-from fleet_marshal.util import hash_object, sha256_text  # noqa: E402
+from fleet_marshal.result_transfer import TerminalManifest, TransferFile  # noqa: E402
+from fleet_marshal.util import canonical_json, hash_object, sha256, sha256_text  # noqa: E402
 
 
 CLI = PACKAGE_ROOT / "ai-link"
@@ -54,6 +55,43 @@ FAKE_CHANGED_FILES = ["src/report.ts"]
 
 LEGACY_CODEX_LANES = {MAC_CODEX, LINUX_CODEX}
 LEGACY_REMOTE_LANES = {COORDINATOR_CLAUDE, COORDINATOR_GROK}
+CODEX_RESULT_PURPOSES = frozenset({"codex-get", "codex-result-chunk"})
+
+
+def terminal_reply(command, *, meta, final="", patch="", agent_result="", transport_stderr=b""):
+    """Serve a terminal manifest and its requested byte ranges in fake endpoint tests."""
+    files = {"meta": canonical_json(meta), "final": final.encode(),
+             "patch": patch.encode(), "agent_result": agent_result.encode()}
+    verb, _, task_id, attempt, digest, generation, *operands = command.argv[3:]
+    if verb == "manifest":
+        manifest = TerminalManifest(
+            task_id, int(attempt), int(generation), digest, "done",
+            tuple(TransferFile(name, len(data), sha256(data)) for name, data in files.items()),
+        )
+        return CommandOutcome(0, manifest.bytes(), transport_stderr)
+    if verb == "chunk":
+        name, offset, length = operands
+        start = int(offset)
+        return CommandOutcome(0, files[name][start:start + int(length)])
+    raise AssertionError(f"unexpected result verb {verb}")
+
+
+def configure_owner_checkout(repo: Path, hooks: Path) -> Path:
+    """A normal developer checkout with a visible post-checkout hook."""
+    hooks.mkdir()
+    hook = hooks / "post-checkout"
+    hook.write_text('#!/bin/sh\n: > "$(dirname "$0")/called"\n')
+    hook.chmod(0o755)
+    for key, value in (
+        ("core.sshCommand", "ssh -o BatchMode=yes"),
+        ("lfs.repositoryformatversion", "0"),
+        ("http.postBuffer", "524288000"),
+        ("core.hooksPath", str(hooks)),
+        ("branch.main.vscode-merge-base", "origin/main"),
+        ("remote.origin.prune", "true"),
+    ):
+        subprocess.run(["git", "-C", str(repo), "config", "--local", key, value], check=True)
+    return hooks / "called"
 
 
 def require_setgid_filesystem(test: unittest.TestCase, base: Path) -> None:
@@ -210,7 +248,7 @@ class TempCase(unittest.TestCase):
         self.target_preflight(engine, outcome.task)
         return engine.approve(outcome.task.task_id, outcome.task.packet_sha256)
 
-    def target_preflight(self, engine: Engine, task) -> None:
+    def target_preflight(self, engine: Engine, task, *, features=None) -> None:
         if engine._requires_target_preflight(task):
             packet = task.packet
             scope_sha = hash_object(list(packet["scope"]))
@@ -257,6 +295,8 @@ class TempCase(unittest.TestCase):
                         "worktree": f"/tmp/worktrees/{task.task_id.removeprefix('task-')}/attempt-{attempt}",
                     }
                 )
+            if features is not None:
+                receipt.setdefault("features", {}).update(features)
             encoded = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
             engine.target_preflight(
                 task.task_id,

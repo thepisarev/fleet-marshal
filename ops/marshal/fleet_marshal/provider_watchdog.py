@@ -54,14 +54,14 @@ def expire_provider(directory: str, pid: int, started: str) -> None:
             time.sleep(10)
 
 
-def watch_provider(directory: str, limit: int, pid: int, started: str) -> None:
+def watch_provider(directory: str, limit: int, pid: int, started: str, *, fixed: bool = False) -> None:
     """One persistent timer process that never spawns a sleep child. The
     Darwin endpoint uses it when /bin/ksh is missing; the 2026-12 package also
     keeps it importable for runners started before the shell timer existed."""
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, lambda *_: sys.exit(0))
     time.sleep(limit)
-    while True:
+    while not fixed:
         delay = provider_progress_delay(directory, limit)
         if not delay:
             break
@@ -74,7 +74,8 @@ if __name__ == "__main__":
     if operation == "delay":
         print(provider_progress_delay(directory, int(arguments[0])))
     elif operation == "watch":
-        watch_provider(directory, int(arguments[0]), int(arguments[1]), arguments[2])
+        watch_provider(directory, int(arguments[0]), int(arguments[1]), arguments[2],
+                       fixed=arguments[3:] == ["fixed"])
     elif operation == "expire":
         expire_provider(directory, int(arguments[0]), arguments[1])
     else:

@@ -5,7 +5,7 @@ from hashlib import sha256
 from io import StringIO
 from unittest.mock import patch
 
-from fleet_marshal.adapters.codex_pro import CodexProAdapter, expected_model, _verify_model
+from fleet_marshal.adapters.codex_pro import ASTRA_MODELS, CodexProAdapter, expected_model, _verify_model
 from fleet_marshal.core_profile import CODEX_MAC
 from fleet_marshal.errors import AiLinkError, ForbiddenError
 from fleet_marshal.investigator import MODEL_PROFILES, READ_PROFILES, WRITE_PROFILES, profile_for
@@ -32,8 +32,35 @@ class ModelSelectionTests(TempCase):
                 with self.assertRaises(AiLinkError):
                     _verify_model({"model": wrong}, profile, "test")
 
-    def test_62_profiles_are_exact_and_legacy_profiles_stay_pinned(self):
-        for family, model in (("sol62", "gpt-6.2-sol"), ("astra62", "gpt-6.2-astra"),
+    def test_claude_selectors_match_the_exact_ids_on_both_command_surfaces(self):
+        from fleet_marshal.cli import build_parser
+
+        wrapper = _load_script("claude_model_wrapper", ALINK)
+        for switch, model in (("--opus", "claude-opus-5-5"), ("--sonnet", "claude-sonnet-5-5"),
+                              ("--haiku", "claude-haiku-5-5"), ("--fable", "claude-fable-5-2"),
+                              ("--model=claude-opus-6-0", "claude-opus-6-0")):
+            with self.subTest(switch=switch):
+                args = build_parser().parse_args(["submit", "--mode", "ask", "--target-agent", "claude",
+                                                   "--base-sha", "a" * 40, "--prompt", "Task", switch])
+                self.assertEqual(args.model, model)
+                with patch.object(wrapper, "submit_alias") as submit:
+                    wrapper.dispatch(["claude", switch, "Task"])
+                    submit.assert_called_once_with("claude", "Task", ["--model", model])
+                for command in ("consult", "delegate"):
+                    with patch.object(wrapper, "submit_named") as submit:
+                        wrapper.dispatch([command, "claude", "Task", switch])
+                        submit.assert_called_once_with(command, "claude", "Task", ["--model", model])
+        for args, detail in (
+            (["consult", "claude", "Task", "--sol"], "Codex model selectors"),
+            (["delegate", "codex", "Task", "--opus"], "Claude model selectors"),
+            (["claude", "Task", "--sonnet", "--fable"], "exactly one"),
+        ):
+            with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+                wrapper.dispatch(args)
+            self.assertIn(detail, stderr.getvalue())
+
+    def test_new_profiles_are_exact_and_legacy_profiles_stay_pinned(self):
+        for family, model in (("astra63", "gpt-6.3-astra"), ("sol62", "gpt-6.2-sol"), ("astra62", "gpt-6.2-astra"),
                               ("sol61", "gpt-6.1-sol")):
             for suffix, profiles in (("investigate", READ_PROFILES), ("apply", WRITE_PROFILES)):
                 profile = f"{family}-{suffix}-v1"
@@ -44,11 +71,11 @@ class ModelSelectionTests(TempCase):
         self.assertEqual(expected_model("astra-investigate-v1"), "gpt-6-astra")
         self.assertEqual(expected_model("astra-apply-v1"), "gpt-6-astra")
 
-    def test_remote_preflight_accepts_62_and_refuses_unknown_profiles(self):
+    def test_remote_preflight_accepts_known_and_refuses_unknown_profiles(self):
         remote = _load_script("models_remote_preflight", ROOT / "ops/marshal/bin/ai-link-remote")
         common = ["demo", "task-12345678-1234-4123-8123-123456789abc", "1", "a" * 64,
                   "b" * 40, "review", "c" * 64, "github.com/owner/demo"]
-        for family in ("sol62", "astra62", "sol61", "astra"):
+        for family in ("sol62", "astra63", "astra62", "sol61", "astra"):
             for suffix in ("investigate", "apply"):
                 with self.subTest(family=family, suffix=suffix):
                     remote.validate("codex", "preflight", [*common, f"{family}-{suffix}-v1"])
@@ -103,7 +130,12 @@ class ModelSelectionTests(TempCase):
         alink = _load_script("models_alink", ALINK)
         remote = _load_script("models_remote", ROOT / "ops/marshal/bin/ai-link-remote")
         keys = set()
-        for flag, family in (("--sol", "sol62"), ("--astra", "astra62"), ("--sol61", "sol61"), ("--astra6", "astra"), ("--terra", "terra61"), ("--luna", "luna6"), ("--sol6", "sol6"), ("--terra56", "terra")):
+        selectors = (
+            ("--astra", "astra63"), ("--astra62", "astra62"), ("--astra6", "astra"),
+            ("--sol", "sol62"), ("--sol61", "sol61"), ("--sol6", "sol6"),
+            ("--terra", "terra61"), ("--terra56", "terra"), ("--luna", "luna6"),
+        )
+        for flag, family in selectors:
             for verb, suffix in (("consult", "investigate"), ("delegate", "apply")):
                 profile = f"{family}-{suffix}-v1"
                 with patch.object(alink, "submit_shape", return_value=0) as submit:
@@ -116,7 +148,7 @@ class ModelSelectionTests(TempCase):
                 remote.validate("codex","start",start+tail)
                 wrong = ["--read-only-base","b"*40,profile] if suffix == "apply" else ["--write",profile]
                 with self.assertRaises(SystemExit): remote.validate("codex","start",start+wrong)
-        self.assertEqual(len(keys), 16)
+        self.assertEqual(len(keys), 2 * len(selectors))
         with self.assertRaises(SystemExit): alink.main(["codex","--sol","--luna","prompt","--scope","ops"])
 
     def test_astra_read_cannot_launder_new_model_write_authority(self):
@@ -153,7 +185,7 @@ class ModelSelectionTests(TempCase):
             task.attempt = 0
             receipt = spark.SparkApplyContractTests.receipt(self,engine,task,profile=profile,model=MODEL_PROFILES[profile])
             receipt["features"] = {"exact_base_import":1,"model_selection":1}
-            if profile == "astra62-apply-v1":
+            if MODEL_PROFILES[profile] in ASTRA_MODELS:
                 receipt["features"]["astra_apply"] = 1
             engine._validate_target_receipt(task,receipt,1,receipt["scope_sha256"])
             with self.assertRaises(AiLinkError):

@@ -23,7 +23,7 @@ for package_root in (Path(__file__).resolve().parent.parent, Path("/usr/local/li
 
 from .linux_node_catalog import (
     FORCED_COMMAND, LEGACY_ENDPOINT, LINUX_GATE, PENDING_CATALOG_PATH, PENDING_HEALTH_ENV,
-    ROUTE_DIGEST_ENV, codex_node_for_endpoint, load_candidate_catalog, load_linux_nodes, validate_ssh,
+    ROUTE_DIGEST_ENV, node_agent_for_endpoint, load_candidate_catalog, load_linux_nodes, validate_ssh,
     ssh_pin_host,
 )
 
@@ -37,11 +37,13 @@ VERBS = {"health", "preflight", "prepare", "import-base", "export-base", "restor
          "start", "status", "get", "manifest", "chunk", "cancel", "cleanup"}
 
 
-def ssh_command(route, argv, *, endpoint=ENDPOINT, signed_health=False):
+def ssh_command(route, argv, *, endpoint=ENDPOINT, signed_health=False, enrollment=False):
     if len(argv) < 2 or argv[0] != endpoint or argv[1] not in VERBS:
         raise ValueError("only the pinned Codex endpoint and its verbs are served")
     if argv[1] == "health":
-        if len(argv) != (3 if signed_health else 2):
+        if enrollment and argv[2:] != ["enrollment"]:
+            raise ValueError("unexpected enrollment health operands")
+        if len(argv) != (3 if signed_health or enrollment else 2):
             raise ValueError("unexpected health operands")
     if argv[1] != "health" or signed_health:
         if len(argv) < 3 or not re.fullmatch(r"[A-Za-z0-9_.-]{32,8192}", argv[2]):
@@ -93,14 +95,16 @@ def main():
         if pending and sys.argv[2] != "health":
             raise ValueError("a pending enrollment route is available only for health")
         catalog = load_candidate_catalog(PENDING_CATALOG_PATH) if pending else load_linux_nodes()
-        node = codex_node_for_endpoint(catalog, endpoint)
+        node, pair = node_agent_for_endpoint(catalog, endpoint)
         if sys.argv[1] != ENDPOINT or ROUTE_DIGEST_ENV in os.environ:
-            if os.environ.get(ROUTE_DIGEST_ENV) != node.route_digest:
+            digest = node.route_digest if pair.agent == "codex" else pair.route_digest
+            if os.environ.get(ROUTE_DIGEST_ENV) != digest:
                 raise ValueError("Linux node SSH route changed or was not bound by the helper"
                                  if node.serves_linux_codex else "macOS node SSH route changed")
-        forced = endpoint_path(node.forced_command)
-        command = ssh_command(node.ssh, [forced, *sys.argv[2:]],
-                              endpoint=forced, signed_health=node.serves_macos_codex)
+        forced = endpoint_path(node.forced_command if pair.agent == "codex" else pair.forced_command)
+        command = ssh_command(pair.ssh, [forced, *sys.argv[2:]],
+                              endpoint=forced, signed_health=node.serves_macos_codex,
+                              enrollment=pending and pair.agent == "claude")
         os.execve(command[0], command, {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
     except (OSError, TypeError, ValueError) as error:
         print(f"{PROGRAM}: {error}", file=sys.stderr)
