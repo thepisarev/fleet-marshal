@@ -549,7 +549,7 @@
     {
       "path": "ops/marshal/fleet_marshal/host_git.py",
       "mode": "0644",
-      "sha256": "b64a1a2b4cb5a9a2681b50048bbef70a88e2d5d2d021c639292c62a3a4476e9b"
+      "sha256": "92ca76d2286ab7c72623b087dc7f64588ce37b993a7dd21fdb56ff4b04d1cc5e"
     },
     {
       "path": "ops/marshal/fleet_marshal/host_lanes.py",
@@ -2069,7 +2069,7 @@
     {
       "path": "ops/marshal/tests/test_host_git.py",
       "mode": "0644",
-      "sha256": "b67eaff5c88fc6a67785db50d21a69393453c55a8cf8dcdb8a50d62c63a3255d"
+      "sha256": "4c108f0a7e02980844b550d2415c000205da29a0e1f2ba66403805cd0a842133"
     },
     {
       "path": "ops/marshal/tests/test_host_lanes.py",

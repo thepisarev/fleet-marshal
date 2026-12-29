@@ -1009,6 +1009,12 @@ def run_task_git(tree, *args, binary="/usr/bin/git", discover=False, expected_al
 def review_source_snapshot(project):
     """Keep the digest format of snapshots already stored by the endpoint."""
     head = run_trusted_git(project, "rev-parse", "--verify", "HEAD", capture_output=True)
+    if head.returncode and Path(project).name.startswith("p-"):
+        # A project registered on demand holds only imported commits: its own branch stays
+        # unborn, as import-base already allows. The branch name then stands for the head.
+        branch = run_trusted_git(project, "symbolic-ref", "HEAD", capture_output=True)
+        if branch.stdout.startswith(b"refs/heads/"):
+            head = branch
     head.check_returncode()
     status = run_trusted_git(project, "status", "--porcelain=v1", "-z",
                              "--untracked-files=all", capture_output=True)

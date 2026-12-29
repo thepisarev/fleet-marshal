@@ -81,6 +81,23 @@ class HostGitTests(unittest.TestCase):
         self.assertEqual(self.trusted("config", "demo.first"), b"a b\n")
         self.assertNotIn(b"demo.last", self.trusted("config", "--list"))
 
+    def test_read_only_snapshot_accepts_a_project_registered_on_demand(self):
+        project = self.home / "p-lazy"
+        subprocess.run(["/usr/bin/git", "init", "-q", "--template=", str(project)], check=True)
+        before = host_git.review_source_snapshot(project)
+        self.assertEqual(before, host_git.review_source_snapshot(project))
+        (project / "stray").write_text("changed\n")
+        self.assertNotEqual(before, host_git.review_source_snapshot(project))
+        (project / "stray").unlink()
+        (project / ".git" / "HEAD").write_text("ref: refs/heads/other\n")
+        self.assertNotEqual(before, host_git.review_source_snapshot(project))
+        for broken in ("0" * 39 + "1\n", "ref: refs/tags/missing\n"):
+            (project / ".git" / "HEAD").write_text(broken)
+            with self.subTest(head=broken), self.assertRaises(subprocess.CalledProcessError):
+                host_git.review_source_snapshot(project)
+        with self.assertRaises(subprocess.CalledProcessError):
+            host_git.review_source_snapshot(self.tree)  # unborn, but the owner's own checkout
+
     def test_owner_config_cannot_enable_signature_verifiers(self):
         overrides = {"log.showSignature": ("true", b"false"),
                      "gpg.program": ("configured-verifier", b"/dev/null"),
