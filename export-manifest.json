@@ -174,7 +174,7 @@
     {
       "path": "ops/marshal/INVENTORY-ENDPOINT.md",
       "mode": "0644",
-      "sha256": "6c8a505c3e292aa17c33fefcfa76927bea7ce8ab4ded8023cc99a6a15986ac14"
+      "sha256": "a595e9be4b01200a724e9bbdfabb680fdd263d02f2689aaf1227b5c0a3a2b9a6"
     },
     {
       "path": "ops/marshal/README.md",
@@ -269,7 +269,7 @@
     {
       "path": "ops/marshal/bin/ai-link-session",
       "mode": "0755",
-      "sha256": "c22386b2c355cf8990a6f200ab9f3ff81285d1dcdfc709212789bb86722a405f"
+      "sha256": "97e75d9adee1b0cbda350349f234704c5d666ff65e79af1a08efa17ae67b7f26"
     },
     {
       "path": "ops/marshal/bin/ai-link-session-agent",
@@ -304,7 +304,7 @@
     {
       "path": "ops/marshal/bin/marshal-local-session",
       "mode": "0755",
-      "sha256": "5395dfcdc1f367adb7cbba3dba51101bba8f6196085a4fd7b9f025b3031a499b"
+      "sha256": "9b0423a93c8188172a266d6c5aac88e46f1109af21f106d2ee8fa7788781d8bc"
     },
     {
       "path": "ops/marshal/bin/node_profile.py",
@@ -549,7 +549,7 @@
     {
       "path": "ops/marshal/fleet_marshal/host_git.py",
       "mode": "0644",
-      "sha256": "275c006ccb20cc5b6495234ea92200df29d8bdca6fc4785503a9ee3aeb4969a8"
+      "sha256": "b64a1a2b4cb5a9a2681b50048bbef70a88e2d5d2d021c639292c62a3a4476e9b"
     },
     {
       "path": "ops/marshal/fleet_marshal/host_lanes.py",
@@ -2034,7 +2034,7 @@
     {
       "path": "ops/marshal/tests/test_endpoints.py",
       "mode": "0644",
-      "sha256": "26e8cf781f2884d65230687df32e96daa2406d8cb5d51a2f034858ed59d122b5"
+      "sha256": "19788edc7ed8f8df04c698de54f32ed3d7957f40d3129236c4fc1ad8e4741db2"
     },
     {
       "path": "ops/marshal/tests/test_engine_round2.py",
@@ -2124,7 +2124,7 @@
     {
       "path": "ops/marshal/tests/test_kz_boundary.py",
       "mode": "0644",
-      "sha256": "2bb95dd0bdc0ea72ccb8befb43de96a5abbbbed567e7b7ff4593f620d3b7392d"
+      "sha256": "cd7d6ba8c8787d6cef7a4b329accdd13d151c6ceee49c9b14ca15089fe2930b4"
     },
     {
       "path": "ops/marshal/tests/test_kzc_wait.py",
@@ -2259,7 +2259,7 @@
     {
       "path": "ops/marshal/tests/test_node_add_release.py",
       "mode": "0644",
-      "sha256": "a5551a6f47ecb6603b393d465fdefb937e6e1519ffb9ab1252dd89d52a6bf4e8"
+      "sha256": "03b7a948a612cc79cc2bfd37fa3cc6a64bfb8e476cfa8d9356d90b68c8e20486"
     },
     {
       "path": "ops/marshal/tests/test_node_books.py",

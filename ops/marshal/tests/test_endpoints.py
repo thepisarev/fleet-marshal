@@ -4238,12 +4238,20 @@ class CodexBaseImportLifecycleTests(TempCase):
                 ["git", "-C", str(self.source), "status", "--porcelain=v1", "-z"]
             ),
         )
+        # The runner's own directory is closed to the account that owns the checkout.
+        closed, started_in = self.root / "service", os.getcwd()
+        closed.mkdir()
+        os.chdir(closed)
+        closed.chmod(0)
         try:
             sys.stdout, sys.stderr = stdout, stderr
             code = helper.exact_base_transfer("export-base", operands, capability)
         finally:
             sys.stdout, sys.stderr = saved
+            closed.chmod(0o700)
+            os.chdir(started_in)
         self.assertEqual(code, 0, stderr.buffer.getvalue())
+        self.assertEqual(stderr.buffer.getvalue(), b"")
         raw_receipt = stdout.buffer.getvalue()
         import fleet_marshal.base_import as base_import
 

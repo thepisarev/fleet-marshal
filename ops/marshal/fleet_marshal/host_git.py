@@ -430,7 +430,10 @@ class BasePackLimit(ValueError):
 
 
 MAX_PACK_OBJECTS = 250_000
-MAX_INFLATED_PACK_BYTES = 1024 * 1024 * 1024
+# All versions of all files of a project, unpacked. Nothing writes them out: this bounds the
+# work an archive bomb can cause. Real projects pass 1 GiB; the disk is guarded by the
+# checkout bound below and by the size of the pack itself.
+MAX_INFLATED_PACK_BYTES = 4 * 1024 * 1024 * 1024
 MAX_PACK_OBJECT_BYTES = 128 * 1024 * 1024
 MAX_CHECKOUT_ENTRIES = 100_000
 MAX_CHECKOUT_BYTES = 1024 * 1024 * 1024

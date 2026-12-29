@@ -191,6 +191,19 @@ class NamedProtocolTests(unittest.TestCase):
                 base_import.build_initial_pack(source, (*REPO[:2], base), output)
             self.assertEqual(output.tell(), 0)
 
+    def test_a_long_history_of_ordinary_files_is_accepted(self):
+        from fleet_marshal import host_git
+
+        def closure(objects):  # as many 10 MiB objects, reported by a stand-in for Git
+            script = f"i=0; while [ $i -lt {objects} ]; do echo 10485760; i=$((i+1)); done"
+            with tempfile.TemporaryFile() as manifest:
+                host_git.check_closure_sizes(["/bin/sh", "-c", script], manifest, env={"PATH": "/usr/bin:/bin"},
+                                             timeout=30)
+
+        closure(140)  # 1.4 GiB: a real project of two years
+        with self.assertRaisesRegex(host_git.BasePackLimit, "expanded byte bound"):
+            closure(410)
+
     def test_pack_limit_accounts_for_the_resolved_delta(self):
         from fleet_marshal import host_git
         import random

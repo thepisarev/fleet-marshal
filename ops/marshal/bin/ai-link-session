@@ -2342,12 +2342,17 @@ def _source_export_have(history_git, env, credentials, base_sha, candidate_sha):
             return None
         closure = subprocess.run(
             [*history_git, "rev-list", "--objects", "--no-object-names", "--missing=error", have_sha],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             timeout=HAVE_PROOF_TIMEOUT, **credentials,
         )
-        return have_sha if closure.returncode == 0 else None
-    except (subprocess.TimeoutExpired, UnicodeDecodeError):
-        return None
+        if closure.returncode == 0:
+            return have_sha
+        reason = _one_line(closure.stderr.decode("utf-8", "replace")) or closure.returncode
+    except (subprocess.TimeoutExpired, UnicodeDecodeError) as error:
+        reason = type(error).__name__
+    # The whole history still arrives, but it is slow and may exceed the target's bound: say why.
+    print(f"incremental base refused, sending the full history: {reason}", file=sys.stderr)
+    return None
 
 
 def _source_index_snapshot(checkout: PinnedDirectory) -> tuple:
@@ -2865,7 +2870,9 @@ def exact_base_transfer(verb: str, operands: list[str], capability: dict) -> int
             )
             identity = pwd.getpwnam(AGENT_USER) if os.geteuid() == 0 else None
             git_path = _fd_path(checkout.fd) if Path("/proc/self/fd").is_dir() else str(checkout.path)
-            credentials = {"pass_fds": (checkout.fd,)}
+            # The service calls from a directory this account may not enter, and Git then
+            # fails in rev-list: every transfer became the whole history of the project.
+            credentials = {"pass_fds": (checkout.fd,), "cwd": "/"}
             if identity is not None:
                 credentials.update(user=identity.pw_uid, group=identity.pw_gid, extra_groups=[])
             with host_git.source_history(

@@ -70,7 +70,7 @@ only as callees.
 |---|---|---|---|---|---|---|
 | C1 | Repository identity of the checkout equals the approved one (5025, 5324-5326, 5836-5838) | The right commit id is served from, or imported into, another project | T | pre imp | 2-3 | N-accept |
 | C2 | Base present with its **complete** closure; nothing is fetched (`base_facts`; 5195-5200) | The model starts in a broken tree; the node reaches the network | C | pre prep | 2-3 | N-accept, once per base; then only existence |
-| C3 | Base within limits: 100 000 entries, 1 GiB, 128 MiB per object; before checkout and again on the written tree (720-726, 903, 923-927, 5202, 5268-5271) | A checkout fills the disk | H (d9dc1a19) T | pre prep det | 3-4 | N-accept (objects), N-launch (written tree) |
+| C3 | Base within limits: checkout of 100 000 entries and 1 GiB, history of 4 GiB unpacked, 128 MiB per object; before checkout and again on the written tree (720-726, 903, 923-927, 5202, 5268-5271) | A checkout fills the disk | H (d9dc1a19) T | pre prep det | 3-4 | N-accept (objects), N-launch (written tree) |
 | C4 | Import: signed byte count and digest, one extra byte refused, deadlines for receiving and verification, no project lock while receiving (5310-5323, 5552-5588) | Truncated, extended or stalled source; one stalled sender blocks the project | C T | imp | 0-1 | N-accept, wherever the base arrives (gap 3) |
 | C5 | Pack limits before `index-pack` inflates (`check_pack_limits`) | A small pack inflates without bound | C T | imp | 0-1 | N-accept (gap 3) |
 | C6 | Quarantine store; object set equals exactly "base minus what we have"; the advertised commit is an ancestor (5608-5690) | Foreign objects enter the owner's repository | T C | imp | 0-1 | N-accept (gap 3) |

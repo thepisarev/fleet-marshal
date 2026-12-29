@@ -2447,6 +2447,13 @@ class SessionEndpointTests(BoundaryCase):
 
     def test_v2_cleanup_allows_v1_export_for_the_same_attempt(self):
         operands, common, _status, _index = self.prepare_private_source()
+        # The runner calls from its own directory, closed to the account of the checkout.
+        closed = self.root / "service"
+        closed.mkdir()
+        self.addCleanup(closed.chmod, 0o700)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(closed)
+        closed.chmod(0)
         (self.checkout / "approved.txt").write_text("approved base\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.checkout), "add", "approved.txt"], check=True)
         subprocess.run(
@@ -2468,6 +2475,7 @@ class SessionEndpointTests(BoundaryCase):
         incremental_receipt = json.loads(incremental[1])
         self.assertEqual(incremental_receipt["schema_version"], 2)
         self.assertEqual(incremental_receipt["have_sha"], common)
+        self.assertEqual(incremental[2], b"")
 
         cleanup_operands = operands[:6]
         cleanup = self.call(
